@@ -8,6 +8,8 @@
 //   and the pieces the builder hands out: BuildViscosityBuffers takes one piece for each array, in the order of the
 //   estimate, from the RunMemory that the entry's `where` names. The buffers also keep the validity mark of the rate
 //   points they hold and, on the GPU, the status record in which a failing item offers its failure key.
+//   On the GPU the build also reserves the per-thread stack of the module's GPU functions, once, before any piece is
+//   taken (BuildViscosityStackEstimate), so no launch has to grow it.
 //   The batched layout (max_loaded_blocks above 0) is not built: it fails before any piece is taken.
 //
 // Words:
@@ -23,8 +25,10 @@
 //          (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers (base/stable_order.h), CellValues and
 //          FaceValues (grid/grid_values.h), DeformationRatePoint and FaceCoefficient (viscosity/deformation_rate.h),
 //          ViscosityFailure (viscosity/viscosity_error.h), ViscosityStatusRecord (viscosity/viscosity_status_record.h)
-// Implementation uses: BuildViscosityMemoryEstimate (viscosity/viscosity_memory_estimate.h), CheckCanRunOn
-//          (base/check_can_run_on.h), ToViscosityFailure (viscosity/failure_mapping.h)
+// Implementation uses: BuildViscosityMemoryEstimate, BuildViscosityStackEstimate
+//          (viscosity/viscosity_memory_estimate.h), CheckCanRunOn (base/check_can_run_on.h), ToViscosityFailure
+//          (viscosity/failure_mapping.h) and, in a build with GPU code, the stack reservation of
+//          viscosity/viscosity_stack_gpu.h
 // Used by: the memory estimate of the viscosity module, the rate point builder and the viscous solve
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity>
 
@@ -139,6 +143,9 @@ struct ViscosityArrays {
   // blocks + 1 entries, non-decreasing. The points of block b are [first_point_of_block[b], first_point_of_block[b +
   // 1]).
   Buffer<std::uint32_t> first_point_of_block;
+  // The power lost partial of each cell block, W: block b at b, written by ComputePowerLostToViscosity, which adds them
+  // in the fixed tree. One entry for each cell block of the buffers' cell count, on the buffers' processor.
+  Buffer<double> power_partials;
   grid::FaceValues<double> face_inertia;  // kg.
   grid::FaceValues<double> velocity_diagonal;
   grid::FaceValues<double> base_momentum;
@@ -294,11 +301,14 @@ class ViscosityBuffers {
 //                           negative or above kMaxRatePointsPerCell per cell, max_coefficient_count is negative or
 //                           above kMaxFacesPerRatePoint per rate point, a count above what a 32-bit index holds, or
 //                           max_solids or max_ingredients above what an int holds; nothing is taken
-//        kRunOnCallFailed   CheckCanRunOn(settings.run_on) failed (nothing is taken), or the write of the status
-//                           record on the GPU failed (the pieces were taken; the caller discards the blocks)
-//        kOutOfMemory       a piece does not fit its block; magnitude = the bytes asked for that piece, before
-//                           rounding. Earlier pieces stay counted in handed_out_bytes(); the caller discards the
-//                           blocks
+//        kRunOnCallFailed   CheckCanRunOn(settings.run_on) failed (nothing is taken), the stack of the viscosity GPU
+//                           functions could not be set on the GPU for another reason than memory (nothing is taken),
+//                           or the write of the status record on the GPU failed (the pieces were taken; the caller
+//                           discards the blocks)
+//        kOutOfMemory       the GPU could not provide the stack of the viscosity GPU functions (magnitude = its bytes
+//                           for every thread the GPU holds at once; nothing is taken); or a piece does not fit its
+//                           block; magnitude = the bytes asked for that piece, before rounding. Earlier pieces stay
+//                           counted in handed_out_bytes(); the caller discards the blocks
 //        kInternalFault     a buffer error no input causes, or the pieces taken differ from the estimate
 //        On failure nothing is returned.
 // Read: docs/method-paper/fluidity-method.typ <sec-viscosity>

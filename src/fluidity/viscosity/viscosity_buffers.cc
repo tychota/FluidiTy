@@ -27,6 +27,11 @@
 #include "fluidity/viscosity/viscosity_memory_estimate.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
 
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/viscosity/viscosity_stack_gpu.h"
+#endif
+
 namespace fluidity::viscosity {
 namespace {
 
@@ -140,6 +145,28 @@ std::uint64_t ComputeBytesHandedOut(const RunMemory& memory, std::size_t before)
   return memory.handed_out_bytes() - before;
 }
 
+#if defined(FLUIDITY_HAS_GPU)
+// Reserves the per-thread stack that the viscosity GPU functions need (BuildViscosityStackEstimate), taken from the
+// driver now so that a GPU too full for it fails at setup. kOutOfMemory reports the bytes the driver would hold: the
+// stack of every thread the GPU can run at once.
+std::expected<void, ViscosityFailure> ReserveGpuStack() {
+  const std::expected<MemoryEstimateEntry, ViscosityFailure> stack_entry = BuildViscosityStackEstimate(RunOn::kGpu);
+  if (!stack_entry.has_value()) {
+    return std::unexpected(stack_entry.error());
+  }
+  const RunOnCallStatus reserved = ReserveViscosityStackOnGpu(stack_entry->bytes_each);
+  if (reserved == RunOnCallStatus::kOutOfMemory) {
+    const double stack_bytes =
+        static_cast<double>(stack_entry->bytes_each) * static_cast<double>(stack_entry->given_count);
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kOutOfMemory, .magnitude = stack_bytes});
+  }
+  if (reserved != RunOnCallStatus::kDone) {
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kRunOnCallFailed});
+  }
+  return {};
+}
+#endif
+
 }  // namespace
 
 std::uint64_t ComputeViscosityBufferBytes(const ViscosityBufferSettings& settings) {
@@ -171,7 +198,17 @@ BuildViscosityBuffers(const ViscosityBufferSettings& settings, RunMemory& run_me
   assert(settings.run_on == run_memory.run_on());
   assert(cpu_run_memory.run_on() == RunOn::kCpu);
 
-  // Step 2: the estimate of these limits, then the build that checks itself against it.
+  // Step 2: on the GPU, the stack of the viscosity functions, before any piece is taken.
+#if defined(FLUIDITY_HAS_GPU)
+  if (settings.run_on == RunOn::kGpu) {
+    const std::expected<void, ViscosityFailure> stack_reserved = ReserveGpuStack();
+    if (!stack_reserved.has_value()) {
+      return std::unexpected(stack_reserved.error());
+    }
+  }
+#endif
+
+  // Step 3: the estimate of these limits, then the build that checks itself against it.
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
   return BuildViscosityBuffersFromEstimate(settings, run_memory, cpu_run_memory, estimate);
 }
@@ -222,6 +259,7 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
   arrays.grouping_item_order = taker.TakeBuffer<std::uint32_t>(coefficients);
   arrays.point_rate = taker.TakeBuffer<double>(points);
   arrays.first_point_of_block = taker.TakeBuffer<std::uint32_t>(std::uint64_t{block_count} + 1);
+  arrays.power_partials = taker.TakeBuffer<double>(block_count);
   arrays.face_inertia = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
   arrays.velocity_diagonal = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
   arrays.base_momentum = taker.TakeValues<FaceDoubles>(block_count, build_face_values);

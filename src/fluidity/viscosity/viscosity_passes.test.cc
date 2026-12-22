@@ -237,6 +237,9 @@ TEST(ComputePowerLostToViscosity, PartialsPerBlockThenTree_NotOneSumInPlaceOrder
   const std::expected<double, ViscosityFailure> power = ComputePowerLostToViscosity(buffers, velocity->values);
   ASSERT_TRUE(power.has_value());
   EXPECT_EQ(*power, 10000000000000002.0);
+  // The partials stay in the buffers: 1e16 for block 0, 2 for block 1.
+  EXPECT_EQ(arrays.power_partials.data()[0], 1.0e16);
+  EXPECT_EQ(arrays.power_partials.data()[1], 2.0);
 }
 
 TEST(ComputePowerLostToViscosity, FourBlockPartialsAddedByTheTree_NotByARunningSum) {

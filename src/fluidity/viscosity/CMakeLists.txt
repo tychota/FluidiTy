@@ -14,6 +14,8 @@ fluidity_add_headers(
   viscosity_memory_estimate.h
   viscosity_pass_steps.h
   viscosity_passes.h
+  viscosity_passes_gpu.h
+  viscosity_stack_gpu.h
   viscosity_status_record.h
 )
 
@@ -28,11 +30,17 @@ target_sources(
     viscosity_memory_estimate.cc
     viscosity_passes_cpu.cc
 )
-fluidity_add_gpu_sources(rate_points_gpu.cu)
+fluidity_add_gpu_sources(rate_points_gpu.cu viscosity_passes_gpu.cu viscosity_stack_gpu.cu)
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
-# with CUDA shows the stack the GPU functions keep against the driver's default (rate_points_gpu.h). Source properties
-# are seen only in the folder that made the target, so the line names the library's folder.
-set_source_files_properties(rate_points_gpu.cu TARGET_DIRECTORY fluidity PROPERTIES COMPILE_OPTIONS "-Xptxas=-v")
+# with CUDA shows the stack the GPU functions keep against the driver's default (rate_points_gpu.h,
+# viscosity_passes_gpu.h). Source properties are seen only in the folder that made the target, so the line names the
+# library's folder.
+set_source_files_properties(
+  rate_points_gpu.cu
+  viscosity_passes_gpu.cu
+  TARGET_DIRECTORY fluidity
+  PROPERTIES COMPILE_OPTIONS "-Xptxas=-v"
+)
 
 fluidity_add_test(viscosity_failure_mapping_test SOURCES failure_mapping.test.cc LABEL cpu)
 fluidity_add_test(viscosity_error_message_test SOURCES viscosity_error_message.test.cc LABEL cpu)
@@ -72,6 +80,12 @@ fluidity_add_test(
 fluidity_add_test(
   viscosity_rate_points_no_gpu_test
   SOURCES rate_points.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_viscosity_test_support
+)
+fluidity_add_test(
+  viscosity_passes_no_gpu_test
+  SOURCES viscosity_passes.no_gpu.test.cc
   LABEL no_gpu
   LINKS fluidity_viscosity_test_support
 )

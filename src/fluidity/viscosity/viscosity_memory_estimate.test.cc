@@ -2,8 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <string_view>
 #include <vector>
 
@@ -11,7 +13,11 @@
 #include "fluidity/base/ordered_sums.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
+#include "fluidity/viscosity/rate_points_gpu.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
+#include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscosity_passes_gpu.h"
+#include "fluidity/viscosity/viscosity_stack_gpu.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -54,7 +60,7 @@ ExpectedEntry BuildExpectedEntry(
   return {.name = name, .given_count = given_count, .bytes_each = bytes_each, .copies = copies, .where = where};
 }
 
-// The 24 entries that come before the sum buffers: one for each array or group of identical arrays.
+// The 25 entries that come before the sum buffers: one for each array or group of identical arrays.
 std::vector<ExpectedEntry> BuildExpectedEntries() {
   return {
       BuildExpectedEntry("viscosity: cell viscosity", 640, 8, 1, kInRunMemory),
@@ -69,6 +75,7 @@ std::vector<ExpectedEntry> BuildExpectedEntries() {
       BuildExpectedEntry("viscosity: grouping item order", 300, 4, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: rate point rates", 100, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: first point of block", 11, 4, 1, kInRunMemory),
+      BuildExpectedEntry("viscosity: power lost partials", 10, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: face inertia", 2400, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: face vectors", 2400, 8, 8, kInRunMemory),
       BuildExpectedEntry("viscosity: sealed gas blob vectors", 140, 8, 1, kInRunMemory),
@@ -111,7 +118,7 @@ const MemoryEstimateEntry* FindEntry(const std::vector<MemoryEstimateEntry>& est
 TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheCpu) {
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(BuildTenBlockSettings(RunOn::kCpu));
   const std::vector<ExpectedEntry> expected = BuildExpectedEntries();
-  // The 24 above, then the sum buffers and the order buffers; a CPU run has no status record.
+  // The 25 above, then the sum buffers and the order buffers; a CPU run has no status record.
   ASSERT_EQ(estimate.size(), expected.size() + 2);
   for (std::size_t index = 0; index < expected.size(); ++index) {
     CheckEntryIs(estimate[index], expected[index]);
@@ -176,7 +183,7 @@ TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheGpu) {
           kInRunMemory
       )
   );
-  // This list has no entry for the GPU stack of the viscosity functions.
+  // This list has no entry for the GPU stack of the viscosity functions: BuildViscosityStackEstimate gives it apart.
   for (const MemoryEstimateEntry& entry : estimate) {
     EXPECT_NE(entry.where, MemoryWhere::kDriverStack) << entry.name;
   }
@@ -248,16 +255,17 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
   //   grouping destination and item order, 4 each                         13,000,000 x 8         104,000,000
   //   push partials (7,813 x 1 x 6), push on solids and its CPU copy      (46,878 + 6 + 6) x 8       375,120
   //   first point of block, 4 each                                        7,814 x 4                   31,256
-  //   sum                                                                                        1,234,932,908
+  //   power lost partials, 8 each                                         7,813 x 8                   62,504
+  //   sum                                                                                        1,234,995,412
   // On the GPU the table has two more arrays, the first point and the first coefficient of each cell (cells + 1 =
   // 500,033 entries of 4 bytes each, the scan of the rate point build): 4,000,264 bytes, and the GPU copies of the
   // caller's spans: one solid (200 bytes), its slip length (8) and one ingredient viscosity (8): 216 bytes.
-  // 1,238,933,388 in all.
+  // 1,238,995,892 in all.
   // Beyond the table: the status record (40), the sum buffers (14 x 7,813 + 128 = 109,510) and the order buffers
-  // (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,646 bytes, 1,317,047,034 unrounded. Each piece rounds up to 256
-  // bytes (the first point of block rounds 31,256 up to 31,488, each scan array 2,000,132 up to 2,000,384, each of the
-  // three copies of spans up to 256), which gives 1,317,050,368. On the CPU, which has no scan array, the order
-  // buffers take 4 bytes an item: 1,286,942,976.
+  // (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,646 bytes, 1,317,109,538 unrounded. Each piece rounds up to 256
+  // bytes (the first point of block rounds 31,256 up to 31,488, the power lost partials 62,504 up to 62,720, each scan
+  // array 2,000,132 up to 2,000,384, each of the three copies of spans up to 256), which gives 1,317,113,088. On the
+  // CPU, which has no scan array, the order buffers take 4 bytes an item: 1,287,005,696.
   constexpr std::int64_t kBlockCount = 7813;
   ViscosityBufferSettings settings = {
       .run_on = RunOn::kGpu,
@@ -273,10 +281,10 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
       .max_ingredients = 1,
   };
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
-  EXPECT_EQ(ComputeTableBytes(estimate), 1238933388U);
-  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1317050368U);
+  EXPECT_EQ(ComputeTableBytes(estimate), 1238995892U);
+  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1317113088U);
   settings.run_on = RunOn::kCpu;
-  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1286942976U);
+  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1287005696U);
 
   // The kept directions and responses are 512 bytes a cell of it: 32 + 32 vectors of 8 bytes.
   const MemoryEstimateEntry* const kept = FindEntry(estimate, "viscosity: kept directions");
@@ -318,6 +326,45 @@ TEST(BuildViscosityMemoryEstimate, BadCounts_GiveNoEntries) {
   EXPECT_TRUE(BuildViscosityMemoryEstimate(settings).empty());
   settings.max_ingredients = 2147483647U;
   EXPECT_FALSE(BuildViscosityMemoryEstimate(settings).empty());
+}
+
+TEST(BuildViscosityStackEstimate, OnCpu_CountsNothing) {
+  const std::expected<MemoryEstimateEntry, ViscosityFailure> entry = BuildViscosityStackEstimate(RunOn::kCpu);
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_EQ(entry->name, "viscosity: GPU stack of the viscosity functions");
+  EXPECT_EQ(entry->counted_per, CountedPer::kGivenCount);
+  EXPECT_EQ(entry->where, MemoryWhere::kDriverStack);
+  EXPECT_EQ(entry->kept_for, KeptFor::kWholeRun);
+  EXPECT_EQ(entry->given_count, 0U);
+  EXPECT_EQ(entry->bytes_each, 0U);
+  EXPECT_EQ(ComputeMemoryBytes(std::vector<MemoryEstimateEntry>{*entry}, MemoryCounts{}), 0U);
+}
+
+// The stack the GPU functions of every viscosity file may use. The rate point file's frame is what ptxas sized in the
+// CUDA container for sm_86 (7,736 bytes, the frame of the count pass; the three-architecture CUDA check reports the
+// largest over the preset's architectures). The passes' constant is a first value: no frame of that file is measured
+// yet, so its measured bytes here are 0, a lower bound that holds for any frame, and the number the CUDA check reports
+// replaces it. The stack reserved for every resident thread is the largest of the constants, so no launch
+// of any viscosity GPU function needs the driver to grow it.
+struct MeasuredFileFrame {
+  std::string_view file;
+  std::uint64_t constant_bytes;
+  std::uint64_t measured_bytes;
+};
+
+TEST(ViscosityStack, EntryIsAtLeastTheFrameOfEveryGpuFile) {
+  const std::vector<MeasuredFileFrame> frames = {
+      {.file = "rate_points_gpu", .constant_bytes = kRatePointStackBytes, .measured_bytes = 7736},
+      {.file = "viscosity_passes_gpu", .constant_bytes = kViscosityPassStackBytes, .measured_bytes = 0},
+  };
+  std::uint64_t largest_measured_bytes = 0;
+  for (const MeasuredFileFrame& frame : frames) {
+    EXPECT_GE(frame.constant_bytes, frame.measured_bytes) << frame.file;
+    EXPECT_GE(kViscosityStackBytes, frame.constant_bytes) << frame.file;
+    EXPECT_GE(kViscosityStackBytes, frame.measured_bytes) << frame.file;
+    largest_measured_bytes = std::max(largest_measured_bytes, frame.measured_bytes);
+  }
+  EXPECT_EQ(kViscosityStackBytes, largest_measured_bytes);
 }
 
 }  // namespace

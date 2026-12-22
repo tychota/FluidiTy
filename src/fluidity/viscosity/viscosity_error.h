@@ -62,8 +62,9 @@ enum class ViscosityError : std::uint8_t {
   kSolveInBatchesNotSupported,  // BuildViscosityBuffers: max_loaded_blocks > 0. A viscous scene must fit in one piece.
   // A state no input produces: a fault in FluidiTy, not in the scene. Report it with the scene.
   kInternalFault,
-  // BuildViscosityBuffers could not take a piece of its RunMemory (BufferError::kRunMemoryTooSmall); or, on the GPU,
-  // a pressure piece the joint solve calls could not allocate its one-entry failure record. magnitude = bytes asked.
+  // BuildViscosityBuffers could not take a piece of its RunMemory (BufferError::kRunMemoryTooSmall) or, on the GPU,
+  // could not reserve the stack of the viscosity GPU functions; or, on the GPU, a pressure piece the joint solve calls
+  // could not allocate its one-entry failure record. magnitude = bytes asked.
   // Last value.
   kOutOfMemory,
 };

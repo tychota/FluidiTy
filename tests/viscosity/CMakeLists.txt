@@ -140,3 +140,39 @@ fluidity_add_test(
   LINKS
   fluidity_viscosity_test_support
 )
+
+fluidity_add_test(
+  viscosity_passes_steps_in_every_thread_order_functional_test
+  SOURCES
+  viscosity_passes_steps_in_every_thread_order.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  viscosity_passes_on_gpu_functional_test
+  SOURCES
+  viscosity_passes_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  viscosity_stack_on_gpu_functional_test
+  SOURCES
+  viscosity_stack_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)

@@ -92,6 +92,7 @@ std::vector<std::uint64_t> BuildArrayBytes(const ViscosityArrays& arrays) {
       ComputeBufferByteCount(arrays.grouping_item_order),
       ComputeBufferByteCount(arrays.point_rate),
       ComputeBufferByteCount(arrays.first_point_of_block),
+      ComputeBufferByteCount(arrays.power_partials),
       ComputeBufferByteCount(arrays.face_inertia),
       face_vector_bytes,
       ComputeBufferByteCount(arrays.sealed_gas_blob_vectors),
@@ -168,6 +169,7 @@ TEST(BuildViscosityBuffers, IntoRunMemory_HandsOutExactlyTheEstimate) {
   // Each array has the bytes of its entry, in the entry's order.
   EXPECT_EQ(BuildArrayBytes(built->arrays()), BuildEntryBytes(estimate));
   EXPECT_EQ(built->arrays().status_record.size(), 0U);
+  EXPECT_EQ(built->arrays().power_partials.size(), 10U);
   EXPECT_EQ(built->arrays().kept_directions.size(), 32U);
   EXPECT_EQ(built->arrays().kept_responses.size(), 32U);
   EXPECT_EQ(built->arrays().face_inertia.buffer().size(), 2400U);

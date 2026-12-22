@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "fluidity/base/check_can_run_on.h"
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/ordered_sums.h"
 #include "fluidity/base/run_on.h"
@@ -17,6 +18,11 @@
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/viscosity/viscosity_stack_gpu.h"
+#endif
 
 namespace fluidity::viscosity {
 namespace {
@@ -114,6 +120,7 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
       BuildEntry("viscosity: grouping item order", coefficients, kElementBytes<std::uint32_t>),
       BuildEntry("viscosity: rate point rates", points, kDoubleBytes),
       BuildEntry("viscosity: first point of block", blocks + 1, kElementBytes<std::uint32_t>),
+      BuildEntry("viscosity: power lost partials", blocks, kDoubleBytes),
 
       // Step 3: the face arrays. Face inertia is the output of pressure's ComputeFaceInertia; the other eight are the
       // vectors of the velocity solve.
@@ -190,6 +197,36 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
     estimate.push_back(entry);
   }
   return estimate;
+}
+
+std::expected<MemoryEstimateEntry, ViscosityFailure> BuildViscosityStackEstimate(RunOn run_on) {
+  MemoryEstimateEntry entry = {
+      .name = "viscosity: GPU stack of the viscosity functions",
+      .counted_per = CountedPer::kGivenCount,
+      .given_count = 0,
+      .bytes_each = 0,
+      .copies = 1,
+      .kept_for = KeptFor::kWholeRun,
+      .where = MemoryWhere::kDriverStack,
+  };
+  if (run_on == RunOn::kCpu) {
+    return entry;
+  }
+  if (!CheckCanRunOn(run_on).has_value()) {
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kRunOnCallFailed});
+  }
+#if defined(FLUIDITY_HAS_GPU)
+  std::uint64_t resident_threads = 0;
+  if (ComputeViscosityResidentThreadsOnGpu(&resident_threads) != RunOnCallStatus::kDone) {
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kRunOnCallFailed});
+  }
+  entry.given_count = resident_threads;
+  entry.bytes_each = static_cast<std::uint32_t>(kViscosityStackBytes);
+  return entry;
+#else
+  // Without GPU code CheckCanRunOn never accepts the GPU, so no caller reaches this.
+  return std::unexpected(ViscosityFailure{.error = ViscosityError::kRunOnCallFailed});
+#endif
 }
 
 }  // namespace fluidity::viscosity

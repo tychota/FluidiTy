@@ -24,10 +24,15 @@
 //                 the plain rate, without rate_from_solids
 //   given face    a face whose inertia is 0: it is not solved, and its momentum is 0
 // Owns:    kPassPointRates, kPassFaceMomentum, kPassPowerBlocks, ComputeScaledPointRate, ComputeMomentumOfFace,
-//          ComputePowerOfPoint, ComputePowerOfBlock, FindBlockOfPoint
-// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::Sqrt (base/scalar_math.h), DeformationRatePoint,
-//          FaceCoefficient, RatePointUse (viscosity/deformation_rate.h)
-// Used by: the viscosity passes (viscosity/viscosity_passes_cpu.cc) and the tests of the steps
+//          ComputePowerOfPoint, ComputePowerOfBlock, FindBlockOfPoint, ViscosityPassCall, ApplyPointRateAt,
+//          ApplyFaceMomentumAt, ApplyPowerPartialAt, ComputePointRateFailureKey, ComputeFaceMomentumFailureKey,
+//          BuildPointNotFiniteFailure, BuildFaceNotFiniteFailure, FindPassFailureOfKey
+// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::Sqrt and math::IsFinite (base/scalar_math.h),
+//          ToCellCoord, ToCellPlaceIndex (grid/grid_ids.h), DeformationRatePoint, FaceCoefficient, RatePointUse
+//          (viscosity/deformation_rate.h), ViscosityFailure (viscosity/viscosity_error.h), ToViscosityFailureKey
+//          (viscosity/viscosity_status_record.h)
+// Used by: the viscosity passes (viscosity/viscosity_passes_cpu.cc), their GPU half
+//          (viscosity/viscosity_passes_gpu.cu) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-solve>
 
 #pragma once
@@ -36,7 +41,10 @@
 
 #include "fluidity/base/cpu_and_gpu.h"
 #include "fluidity/base/scalar_math.h"
+#include "fluidity/grid/grid_ids.h"
 #include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscosity_status_record.h"
 
 namespace fluidity::viscosity {
 
@@ -149,6 +157,129 @@ FindBlockOfPoint(const std::uint32_t* first_point_of_block, std::uint32_t block_
     }
   }
   return low;
+}
+
+// What the two passes and the power lost read and write, as plain pointers on one processor: the CPU loops and the GPU
+// functions of one call share it, so both run the same items on the same arrays. The pointers are the buffers' arrays
+// and the caller's velocity and momentum; the call owns none of them.
+struct ViscosityPassCall {
+  const DeformationRatePoint* points = nullptr;  // point_count entries.
+  const FaceCoefficient* coefficients = nullptr;  // The stored coefficients the points name.
+  const RatePointUse* point_uses = nullptr;  // The list by face.
+  const std::uint32_t* first_use_of_face = nullptr;  // face_place_count + 1 entries.
+  const std::uint32_t* first_point_of_block = nullptr;  // block_count + 1 entries.
+  const double* face_inertia = nullptr;  // kg, face_place_count entries.
+  const double* velocity = nullptr;  // m/s along +axis, face_place_count entries.
+  double* point_rate = nullptr;  // Written by ApplyPointRateAt: point_count entries.
+  double* momentum = nullptr;  // Written by ApplyFaceMomentumAt: face_place_count entries.
+  double* block_power = nullptr;  // Written by ApplyPowerPartialAt: block_count entries.
+  double step_duration = 0.0;  // s, above 0.
+  std::uint32_t point_count = 0;
+  std::uint32_t face_place_count = 0;
+  std::uint32_t block_count = 0;
+};
+
+// Writes the scaled rate of rate point `point_index` to call.point_rate, and says whether it is finite.
+FLUIDITY_CPU_AND_GPU inline bool ApplyPointRateAt(const ViscosityPassCall& call, std::uint32_t point_index) {
+  const double scaled_rate = ComputeScaledPointRate(call.points[point_index], call.coefficients, call.velocity);
+  call.point_rate[point_index] = scaled_rate;
+  return math::IsFinite(scaled_rate);
+}
+
+// Writes the momentum of face place `face_place` to call.momentum, from the point rates the point pass wrote, and says
+// whether it is finite.
+FLUIDITY_CPU_AND_GPU inline bool ApplyFaceMomentumAt(const ViscosityPassCall& call, std::uint32_t face_place) {
+  const std::uint32_t first_use = call.first_use_of_face[face_place];
+  const std::uint32_t use_count = call.first_use_of_face[face_place + 1] - first_use;
+  const double face_momentum = ComputeMomentumOfFace(
+      call.face_inertia[face_place],
+      call.velocity[face_place],
+      call.point_uses + first_use,
+      use_count,
+      call.point_rate
+  );
+  call.momentum[face_place] = face_momentum;
+  return math::IsFinite(face_momentum);
+}
+
+// Writes the power partial of cell block `block` to call.block_power: ComputePowerOfBlock over the block's points.
+FLUIDITY_CPU_AND_GPU inline void ApplyPowerPartialAt(const ViscosityPassCall& call, std::uint32_t block) {
+  call.block_power[block] = ComputePowerOfBlock(
+      call.first_point_of_block,
+      block,
+      call.points,
+      call.coefficients,
+      call.velocity,
+      call.step_duration
+  );
+}
+
+// The failure key of the scaled rate of rate point `point_index`: the pass kPassPointRates and the point's index.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ComputePointRateFailureKey(std::uint32_t point_index) {
+  return ToViscosityFailureKey(kPassPointRates, point_index, 0, 1);
+}
+
+// The failure key of the momentum of face place `face_place`: the pass kPassFaceMomentum and the face place.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ComputeFaceMomentumFailureKey(std::uint32_t face_place) {
+  return ToViscosityFailureKey(kPassFaceMomentum, face_place, 0, 1);
+}
+
+// The failure of rate point `point_index` whose scaled rate `rate` is not finite: kNotFinite at the point's cell place,
+// found from the block that holds the point and the cell's coordinate, magnitude the rate.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the point index and the rate are different quantities that the call sites name.
+FLUIDITY_CPU_AND_GPU inline ViscosityFailure
+BuildPointNotFiniteFailure(const ViscosityPassCall& call, std::uint32_t point_index, double rate) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const std::uint32_t block = FindBlockOfPoint(call.first_point_of_block, call.block_count, point_index);
+  ViscosityFailure failure;
+  failure.error = ViscosityError::kNotFinite;
+  failure.cell_index = grid::ToCellPlaceIndex({.value = block}, grid::ToCellCoord(call.points[point_index].cell));
+  failure.magnitude = rate;
+  return failure;
+}
+
+// The failure of face place `face_place` whose momentum is not finite: kNotFinite at the face place, magnitude the
+// momentum.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the face place and the momentum are different quantities that the call sites name.
+FLUIDITY_CPU_AND_GPU inline ViscosityFailure BuildFaceNotFiniteFailure(std::uint32_t face_place, double face_momentum) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  ViscosityFailure failure;
+  failure.error = ViscosityError::kNotFinite;
+  failure.face_piece_index.value = face_place;
+  failure.magnitude = face_momentum;
+  return failure;
+}
+
+// Finds again the failure of the item whose key is `failure_key`, from the arrays the passes wrote: the point whose
+// stored rate is not finite, or the face whose stored momentum is not finite. Gives kInternalFault when the key names
+// no such item: a pass that is none of the two, an item at or past the count, or an item whose value is finite.
+//
+// Requires: call.point_rate and call.momentum hold what the passes wrote; the call's counts as for the passes. Nothing
+//   is written.
+FLUIDITY_CPU_AND_GPU inline ViscosityFailure
+FindPassFailureOfKey(const ViscosityPassCall& call, std::uint64_t failure_key) {
+  // Step 1: the pass and the item of the key.
+  const auto pass = static_cast<std::uint32_t>(failure_key >> 56U);
+  const std::uint64_t item = failure_key & (kFailureKeyItemLimit - 1);
+  // Step 2: the item of the pass, when its value is not finite.
+  if (pass == kPassPointRates && item < call.point_count) {
+    const double rate = call.point_rate[item];
+    if (!math::IsFinite(rate)) {
+      return BuildPointNotFiniteFailure(call, static_cast<std::uint32_t>(item), rate);
+    }
+  }
+  if (pass == kPassFaceMomentum && item < call.face_place_count) {
+    const double face_momentum = call.momentum[item];
+    if (!math::IsFinite(face_momentum)) {
+      return BuildFaceNotFiniteFailure(static_cast<std::uint32_t>(item), face_momentum);
+    }
+  }
+  // Step 3: no item holds the key.
+  ViscosityFailure fault;
+  fault.error = ViscosityError::kInternalFault;
+  return fault;
 }
 
 }  // namespace fluidity::viscosity
