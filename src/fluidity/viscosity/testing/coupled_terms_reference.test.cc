@@ -816,11 +816,10 @@ int ComputePointCountAwayFromNearFaceAndFreeSolid(const CoupledTermsReference& r
   return count;
 }
 
-// The open twin with the free plate (the face between cells 1 and 3 open, no material, the plate still a free solid)
-// is what BuildRatePoints builds today. Every
-// hand point that touches neither the near face nor the free solid, and every hand face inertia (none of them is the
-// near face or a face of the plate), equals the builder's on the twin. The cell and axes of a point stand for its
-// position, which DeformationRatePoint does not have.
+// The open twin with the free plate (the face between cells 1 and 3 open, no material, the plate still a free solid) is
+// what BuildRatePoints builds today. Every hand point that touches neither the near face nor the free solid, and every
+// hand face inertia (none of them is the near face or a face of the plate), equals the builder's on the twin. The cell
+// and axes of a point stand for its position, which DeformationRatePoint does not have.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(CoupledTermsReference, HandTable_IsTheTableOfBuildRatePointsOnTheOpenTwinWithTheFreePlate) {
   const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});

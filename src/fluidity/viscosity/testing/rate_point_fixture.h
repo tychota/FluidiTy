@@ -75,8 +75,8 @@ struct HeldBuffers {
 // How many rate points and coefficients a set of buffers has room for; a count of 0 gives the room for
 // kMaxRatePointsPerCell points in every cell and kMaxFacesPerRatePoint coefficients in every point. The solids and the
 // ingredients have the room of the fixture's scenes (4 solids, 1 ingredient) unless a count is given;
-// BuildRatePointFixture gives the room of its scene: its solids, its one ingredient and its sealed gas blobs (none
-// unless a count is given).
+// BuildRatePointFixture gives the room of its scene: its solids, its one ingredient and its sealed gas blobs. The
+// sealed gas blobs of a direct call of BuildHeldBuffers are none unless a count is given.
 struct HeldBufferLimits {
   std::int64_t max_rate_point_count = 0;
   std::int64_t max_coefficient_count = 0;

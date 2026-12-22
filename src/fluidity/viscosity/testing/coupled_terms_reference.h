@@ -38,18 +38,18 @@
 //   solid: 18 unknowns. Seven cells and the blob have a pressure: 8 pressures.
 //   The face inertia is pressure's rule (ComputeFaceInertia): density x open area x pressure distance, 1 kg for a
 //   whole face between liquid cells and 0.5 kg for a connection of the blob (half a cell).
-//   Rate points: the full list that BuildRatePoints gives on the open twin of the scene (the plate driven, in the
-//   twin that is_open_twin builds), 66 of them (21 stretch points,
-//   3 for each liquid cell, and 45 shear points at the edges of the grid), each with the rule that makes it written in
-//   its `source`. The reference does not copy the builder: it applies the rules of design 06 steps 2 and 3, (M), the
-//   four missing-face cases, (a) and (b), to a small table of the faces of the scene. The shear points that read the
-//   near face count the liquid quarters around their edge for their weight: four between cells 1, 3, 5 and 7, three at
-//   the corner of cells 0 to 3, beside the blob. A free solid's stretch part is read at its motion before the pressure
-//   step, as for a material: the viscous normal force of the change of the motion in the step is left out of the
-//   liquid, and not given to the solid. This lag gives the liquid at each stretch point that touches the solid in plug
-//   motion an extra inertia of 2 mu dt V / h^2, with V the cell volume and h the cell width, where the exact term is 0.
-//   Example: the velocity operator's entry for the near face with itself is the face mass 0.12 plus the sum over the
-//   rate points of dt x weight x coefficient^2 (see the test).
+//   Rate points: the full list that BuildRatePoints gives on the open twin of the scene (the plate driven, in the twin
+//   that is_open_twin builds), 66 of them (21 stretch points, 3 for each liquid cell, and 45 shear points at the edges
+//   of the grid), each with the rule that makes it written in its `source`. The reference does not copy the builder: it
+//   applies the rules of design 06 steps 2 and 3, (M), the four missing-face cases, (a) and (b), to a small table of
+//   the faces of the scene. The shear points that read the near face count the liquid quarters around their edge for
+//   their weight: four between cells 1, 3, 5 and 7, three at the corner of cells 0 to 3, beside the blob. A free
+//   solid's stretch part is read at its motion before the pressure step, as for a material: the viscous normal force of
+//   the change of the motion in the step is left out of the liquid, and not given to the solid. This lag gives the
+//   liquid at each stretch point that touches the solid in plug motion an extra inertia of 2 mu dt V / h^2, with V the
+//   cell volume and h the cell width, where the exact term is 0. Example: the velocity operator's entry for the near
+//   face with itself is the face mass 0.12 plus the sum over the rate points of dt x weight x coefficient^2 (see the
+//   test).
 //
 // How the table is checked against the builder: each point records whether it touches the near face or the free solid
 //   (a face it reads, or one that its rules look at). The scene's twin, with the face between cells 1 and 3 open and

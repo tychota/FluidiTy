@@ -1,5 +1,6 @@
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -295,8 +296,9 @@ double ComputeBlobDot(const double* first, const double* second, std::uint32_t b
 
 // The dot product of two vectors of the joint unknowns (the cells and the blobs): the cell part, then the blob part,
 // added once in that order (design 06 step 11). A call without a blob gives the cell part alone, so its bytes are those
-// of the cell dot. NOLINTBEGIN(bugprone-easily-swappable-parameters) clang-tidy: a dot product is symmetric, so the two
-// vectors may be given in either order.
+// of the cell dot.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a dot product is symmetric, so the two vectors may be given in either order.
 double ComputeJointDot(
     const SolveContext& context,
     const double* first_cells,
@@ -723,8 +725,10 @@ std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
 std::expected<BlobWork, ViscosityFailure> BindBlobWork(ViscosityBuffers& buffers, std::uint32_t blob_count) {
   ViscosityArrays& arrays = buffers.arrays();
   const std::uint32_t max_blob_count = buffers.settings().max_sealed_gas_blobs;
-  const bool is_every_blob_held =
-      blob_count <= max_blob_count && arrays.sealed_gas_blob_vectors.size() == kSealedGasBlobVectors;
+  // BuildViscosityBuffers always takes kSealedGasBlobVectors vectors; a debug assertion states it, and no test can
+  // reach a buffer set that holds another count.
+  assert(arrays.sealed_gas_blob_vectors.size() == kSealedGasBlobVectors);
+  const bool is_every_blob_held = blob_count <= max_blob_count;
   if (!is_every_blob_held) {
     ViscosityFailure failure = BuildFailure(ViscosityError::kBuffersTooSmall);
     failure.magnitude = static_cast<double>(blob_count);

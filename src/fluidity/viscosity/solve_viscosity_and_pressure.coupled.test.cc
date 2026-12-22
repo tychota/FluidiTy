@@ -83,10 +83,13 @@ std::unique_ptr<BlobRun> BuildBlobRun(const testing::CoupledTermsSceneSettings& 
 // 7.55e-8 m3/(Pa s), measured with a dense eigenvalue solve (the full scene's is 9.9e-7, not the twin's), so its
 // inverse has 2-norm 1.3e7 Pa s/m3 and a stop that accepts can leave the pressures off by at most 1.3e7 x 2.8e-14 =
 // 3.7e-7 Pa, whichever iteration it stops at. The comparison bound is kLimitRelative = 1e-8 of the largest dense
-// pressure (232 Pa), 2.3e-6 Pa: 6 times above that reach. The velocities follow through the inner solve, whose
-// tolerance is 1e-12 of the largest momentum entry (kInnerTolerance); a volume error of e over a face area of 0.01 m2
-// is 1e-12 m/s, well below 1e-8 of the largest dense velocity (0.028 m/s). The step measured 3.9e-15 m/s and 6.6e-11
-// Pa. A difference that a pressure taken one step late makes is of the order of the pressure itself (checked below).
+// pressure (232 Pa), 2.3e-6 Pa: 6 times above that reach. The velocities follow from the pressure error through the
+// push of the pressure difference on a face, dt A dp / m, with dt = 0.01 s, a face area A = 0.01 m2 and the smallest
+// face inertia m = 0.5 kg (a connection of the blob): 7.4e-11 m/s for a dp of 3.7e-7 Pa. The two cells of a face
+// make a difference of at most 2 dp, so a face moves by at most 1.5e-10 m/s. That is 1.9 times below the bound of 1e-8
+// of the largest dense velocity (0.028 m/s), 2.8e-10 m/s. The inner solve's tolerance (kInnerTolerance, 1e-12 of the
+// largest momentum entry) adds less than that. The step measured 3.9e-15 m/s and 6.6e-11 Pa. A difference that a
+// pressure taken one step late makes is of the order of the pressure itself (checked below).
 constexpr double kAcceptanceRate = 1e-11;  // 1/s.
 constexpr double kInnerTolerance = 1e-12;
 constexpr double kLimitRelative = 1e-8;
@@ -217,7 +220,7 @@ void CheckOutputsAreTheDenseStep(
 // twin, the plate's motion given. The outer count is pinned: the pressure unknowns number 8 (7 cells and the blob), and
 // each correction of the outer loop is orthogonal to the ones before it in the joint dot product (cells plus blob), so
 // the loop needs at most 8 corrections. A Gram-Schmidt overlap that leaves the blob out loses that orthogonality and
-// takes more (235 of the 256 in the check of the mutant).
+// takes more (236 of the 256 in the check of the mutant).
 TEST(SolveViscosityAndPressureWithBlob, OneStep_IsTheDenseReferencesStep) {
   const std::unique_ptr<BlobRun> run = BuildBlobRun(BuildBlobSceneSettings());
   ASSERT_NE(run, nullptr);

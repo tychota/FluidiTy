@@ -471,8 +471,11 @@ double FindLargestAbsolutePressure(const std::vector<double>& pressures) {
 // step starts from the first step's velocity and from its blob pressure q_1 as the carried one, and it is the dense
 // reference's second step: the reference with x_before and the carried pressure taken from the dense first step. The
 // scene's blob holds q_1 to the bit after the run, and the second step's pressures (7 cells and the blob) are the dense
-// ones within 1e-8 of the largest. The bound is the one of the unit tests of the coupled solve: the stop rule of
-// 1e-11 1/s over 1e-3 m3 leaves at most 3.7e-7 Pa, against 2.3e-6 Pa here.
+// ones within 1e-8 of the largest of step 2 (307.9 Pa), 3.1e-6 Pa. The scene has no gravity (the dense step 2 adds no
+// -g dt to the velocity, as ApplyStepStart would), which the test checks. The stop rule of 1e-11 1/s over 1e-3 m3
+// leaves at most 3.7e-7 Pa in one step (the unit tests' derivation). Step 2 carries step 1's error in q_1 and in the
+// velocities through the squeeze and the momentum; it stays a few times that reach, and the measured whole difference
+// is 2.4e-10 Pa, against the bound of 3.1e-6 Pa.
 TEST(RunViscousSceneSteps, TwoStepsOfTheBlobScene_CarryTheBlobPressure) {
   constexpr double kViscosity = 50;  // Pa s, the coupled terms scene's.
   testing::CoupledTermsSceneSettings scene_settings;
@@ -483,6 +486,7 @@ TEST(RunViscousSceneSteps, TwoStepsOfTheBlobScene_CarryTheBlobPressure) {
   testing::ApplyLiquidViscosity(*run->fixture, kViscosity);
   run->solved = testing::BuildHeldSolvedArrays(run->fixture->staggered_grid(), 1);
   ASSERT_NE(run->solved, nullptr);
+  ASSERT_EQ(run->fixture->scene->gravity, 0.0);
   ViscositySettings settings;
   settings.pressure_acceptance.max_volume_error_rate = 1e-11;
   settings.velocity_solve.tolerance = 1e-12;

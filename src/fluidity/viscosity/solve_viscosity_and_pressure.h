@@ -149,19 +149,21 @@ struct ViscosityResult {
 //   before pressure); the volume error is pressure::ComputeVolumeError with the given terms included; and
 //   pressure::CheckFlowImbalance accepts or not. On acceptance go to step 8; when the iteration is the
 //   max_pressure_iterations-th without acceptance, fail.
-//   Step 7 corrects the pressure: direction = volume error / pressure diagonal; pressure::ApplyZeroMeanToSealedBlobs
-//   on its cell entries (the blob entries are left alone: a liquid blob at a blob connection has an air end, so it is
-//   never sealed, and a sealed gas blob has no mean to remove); a velocity solve with no base momentum and no pressure
-//   but the direction's push (given terms left out); the response is its volume error with the given terms left out;
-//   the response is made orthogonal to the kept responses, in the order they were kept, the direction taking the same
-//   combination; both are divided by the norm of the response; the pressure goes down by (volume error . response) x
-//   direction; the pair is kept, and all pairs are dropped when kept_response_count are held. Every dot product is one
-//   partial for each cell block, then math::TreeSum over the blocks in block order. Go back to step 6. Step 8 finds the
-//   power lost at the accepted velocity (ComputePowerLostToViscosity) and applies pressure::ApplyPressureOffset to the
-//   accepted pressure. Step 9 writes the outputs: the pressure, then the velocity after pressure (the accepted velocity
-//   at a solved face, the velocity before pressure at every other place), then the accepted q_j of each blob into
-//   outputs.sealed_gas_pressure (this step's, never the carried one), then the mark outputs.step_try = the equations'
-//   step_try. Nothing is written before this step, and nothing after the mark.
+//   Step 7 corrects the pressure: direction = volume error / pressure diagonal; pressure::ApplyZeroMeanToSealedBlobs on
+//     its cell entries (the blob entries are left alone: a liquid blob at a blob connection has an air end, so it is
+//     never sealed, and a sealed gas blob has no mean to remove); a velocity solve with no base momentum and no
+//     pressure but the direction's push (given terms left out); the response is its volume error with the given terms
+//     left out; the response is made orthogonal to the kept responses, in the order they were kept, the direction
+//     taking the same combination; both are divided by the norm of the response; the pressure goes down by (volume
+//     error . response) x direction; the pair is kept, and all pairs are dropped when kept_response_count are held.
+//     Every dot product is one partial for each cell block, then math::TreeSum over the blocks in block order. Go back
+//     to step 6.
+//   Step 8 finds the power lost at the accepted velocity (ComputePowerLostToViscosity) and applies
+//     pressure::ApplyPressureOffset to the accepted pressure.
+//   Step 9 writes the outputs: the pressure, then the velocity after pressure (the accepted velocity at a solved face,
+//     the velocity before pressure at every other place), then the accepted q_j of each blob into
+//     outputs.sealed_gas_pressure (this step's, never the carried one), then the mark outputs.step_try = the equations'
+//     step_try. Nothing is written before this step, and nothing after the mark.
 // Outputs: outputs.pressure (Pa, 0 in a cell without an equation), outputs.velocity_after_pressure (m/s along +axis,
 //   every face place) and outputs.sealed_gas_pressure (Pa above the atmosphere, one value for each sealed gas blob of
 //   the equations, in blob order), the two arrays bound to the equations' grid version, distinct from every input and
