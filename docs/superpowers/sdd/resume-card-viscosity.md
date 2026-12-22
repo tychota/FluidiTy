@@ -126,3 +126,8 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   FloatingCube units (~60 ms) to a functional test in Task 13's next commit. Ruling 63 carries the buffers' status
   record to a shared header, the grouped-array layout and the work arrays the design's table misses to Task 19 /
   the first task that uses each. Task 14 brief ready.
+- 2026-12-22 (session 2, handover 6): Tasks 0-14 complete (12: 32e72b2f; 13: 88ed4b22; 14: 853987ec). Task 14a
+  (2d46418c + fix 41103ce6) Needs fix round 2 per Rulings 69-71 (open connection = the rebuild's wet set; a
+  derivative with no face pair contributes nothing, kNoFacePairForShear not returned; ties by the pair's lower face)
+  — dispatch after Task 15's commit. Task 15 (stretch points) implementer running, BASE 41103ce6. Owner items at
+  module end now also: Rulings 69-70 (edge rule (b) departs from main). Rulings 63-71 in the ledger.
