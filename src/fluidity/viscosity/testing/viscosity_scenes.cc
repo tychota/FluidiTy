@@ -157,7 +157,9 @@ struct SceneParts {
   pressure::SolidNormalVelocityFunction given_velocity = nullptr;  // Null: every solid at rest.
   const void* given_velocity_context = nullptr;
   double density = 0;  // kg/m3.
-  std::function<double(Vec3 cell_centre)> viscosity_at;  // Pa s, asked at the centre of each cell of content kLiquid.
+  // Pa s, asked at the centre of each cell with filled_volume > 0: kLiquid cells and kAir surface cells that hold
+  // liquid.
+  std::function<double(Vec3 cell_centre)> viscosity_at;
   double step_duration = 0;  // s.
   double gravity = 0;  // m/s2.
 };
@@ -283,7 +285,7 @@ SceneResult BuildAssembledScene(SceneParts parts) {
   for (std::size_t place = 0; place < cell_place_count; ++place) {
     const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
     if (grid::ComputeIsActiveCellPlace(tables, cell)
-        && pressure_scene.geometry.cells->data()[place].content == pressure::CellContent::kLiquid) {
+        && pressure_scene.geometry.cells->data()[place].filled_volume > 0) {
       scene->cell_viscosity[place] = parts.viscosity_at(grid::ComputeCellCenter(tables, cell));
     }
   }

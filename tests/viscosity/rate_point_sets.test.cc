@@ -42,6 +42,9 @@ constexpr std::size_t kCheckedGridCount = 100;
 // The smallest cell width of the random grids: 1 m cells halved 3 times.
 constexpr double kSmallestCellWidth = 0.125;
 
+// A cell whose centre is this near a box (two smallest cells) is beside it.
+constexpr double kBesideBoxDistance = 0.25;
+
 constexpr double kSurfaceTiltRadians = 20.0 * std::numbers::pi / 180.0;
 constexpr double kBoxTurnRadians = 30.0 * std::numbers::pi / 180.0;
 
@@ -87,6 +90,25 @@ struct SolidBoxes {
   TurnedBox aligned;
 };
 
+// The two boxes. The aligned box: x from 2.0875 to 2.5875 m, y from 0.9125 to 1.5375 m, z from 0.5375 to 1.0375 m; each
+// plane is 0.3 x 0.125 m from the nearest lattice plane k x 0.125 m.
+SolidBoxes BuildSolidBoxes() {
+  const double off_plane = 0.3 * kSmallestCellWidth;
+  return {
+      .turned =
+          {
+              .centre = {.x = 1.1, .y = 1.4, .z = 1.0},
+              .half_size = {.x = 0.45, .y = 0.3, .z = 0.4},
+              .turn_radians = kBoxTurnRadians,
+          },
+      .aligned = {
+          .centre = {.x = 2.3 + off_plane, .y = 1.1875 + off_plane, .z = 0.75 + off_plane},
+          .half_size = {.x = 0.25, .y = 0.3125, .z = 0.25},
+          .turn_radians = 0.0,
+      },
+  };
+}
+
 double ComputeDistanceToSolidBoxes(Vec3 position, const void* context) {
   const SolidBoxes& boxes = *static_cast<const SolidBoxes*>(context);
   return std::min(
@@ -95,9 +117,11 @@ double ComputeDistanceToSolidBoxes(Vec3 position, const void* context) {
   );
 }
 
-// Two ingredients split by a plane: viscosity 1 Pa s on one side of x + 0.3 y = 1.7 m, 0 on the other.
+// Two ingredients split by a plane: viscosity 1 Pa s on one side of x + 0.3 y = 2.6 m, 0 on the other. The plane
+// passes beside the aligned box (x 2.09 to 2.59, y 0.91 to 1.54), so viscous liquid lies next to it and next to the
+// turned box.
 double ComputeViscosityAt(Vec3 position) {
-  return position.x + (0.3 * position.y) < 1.7 ? 1.0 : 0.0;
+  return position.x + (0.3 * position.y) < 2.6 ? 1.0 : 0.0;
 }
 
 // The liquid geometry of one random grid, with the arrays it points into.
@@ -116,18 +140,7 @@ std::optional<GridGeometry> BuildGridGeometry(const grid::StaggeredGrid& stagger
       .point = {.x = 1.5, .y = 1.5, .z = 1.45},
       .unit_normal = {.x = -std::sin(kSurfaceTiltRadians), .y = 0.0, .z = std::cos(kSurfaceTiltRadians)},
   };
-  const double off_plane = 0.3 * kSmallestCellWidth;
-  const TurnedBox turned_box = {
-      .centre = {.x = 1.1, .y = 1.4, .z = 1.0},
-      .half_size = {.x = 0.45, .y = 0.3, .z = 0.4},
-      .turn_radians = kBoxTurnRadians,
-  };
-  const TurnedBox aligned_box = {
-      .centre = {.x = 2.3 + off_plane, .y = 1.15 + off_plane, .z = 0.75 + off_plane},
-      .half_size = {.x = 0.25, .y = 0.375, .z = 0.25},
-      .turn_radians = 0.0,
-  };
-  const SolidBoxes boxes = {.turned = turned_box, .aligned = aligned_box};
+  const SolidBoxes boxes = BuildSolidBoxes();
   auto surface = pressure::BuildSurfaceFromFunction(staggered_grid, ComputeDistanceToTiltedPlane, &plane, 0.0);
   auto solid = pressure::BuildSolidFromFunction(staggered_grid, ComputeDistanceToSolidBoxes, nullptr, &boxes);
   if (!surface.has_value() || !solid.has_value()) {
@@ -177,7 +190,7 @@ std::optional<GridGeometry> BuildGridGeometry(const grid::StaggeredGrid& stagger
   for (std::size_t place = 0; place < cell_place_count; ++place) {
     const grid::CellPlaceIndex cell_place{static_cast<std::uint32_t>(place)};
     if (grid::ComputeIsActiveCellPlace(tables, cell_place)
-        && geometry.snapshot.cells->data()[place].content == pressure::CellContent::kLiquid) {
+        && geometry.snapshot.cells->data()[place].filled_volume > 0) {
       geometry.cell_viscosity[place] = ComputeViscosityAt(grid::ComputeCellCenter(tables, cell_place));
     }
   }
@@ -218,6 +231,9 @@ struct Totals {
   std::size_t stretch_count = 0;
   std::size_t edge_count = 0;
   std::size_t fitted_count = 0;
+  std::size_t fitted_point_of_air_cell_count = 0;  // Fitted points of a kAir cell that holds liquid.
+  std::size_t fitted_near_turned_box_count = 0;  // Fitted points of cells whose centre is within 0.25 m of the box.
+  std::size_t fitted_near_aligned_box_count = 0;
   std::size_t liquid_cell_of_zero_viscosity_count = 0;
 };
 
@@ -296,10 +312,25 @@ TEST(RatePointSets, ReferenceOnRandomGridsWithTiltedSurfaceSolidsAndTwoViscositi
   const grid::RandomGridsWithCheckers& built = grid::FindRandomGridsWithCheckers();
   ASSERT_GE(built.grids.size(), kCheckedGridCount);
   Totals totals;
+  // Each plane of the aligned box lies 0.3 of the smallest cell width from the nearest lattice plane.
+  const SolidBoxes plane_boxes = BuildSolidBoxes();
+  for (const double plane : {
+           plane_boxes.aligned.centre.x - plane_boxes.aligned.half_size.x,
+           plane_boxes.aligned.centre.x + plane_boxes.aligned.half_size.x,
+           plane_boxes.aligned.centre.y - plane_boxes.aligned.half_size.y,
+           plane_boxes.aligned.centre.y + plane_boxes.aligned.half_size.y,
+           plane_boxes.aligned.centre.z - plane_boxes.aligned.half_size.z,
+           plane_boxes.aligned.centre.z + plane_boxes.aligned.half_size.z,
+       }) {
+    const double lattice_units = plane / kSmallestCellWidth;
+    const double fraction = lattice_units - std::floor(lattice_units);
+    EXPECT_NEAR(std::min(fraction, 1.0 - fraction), 0.3, 1e-9) << "plane " << plane;
+  }
   VariantCounts empty_cell_counts;
   VariantCounts size_change_counts;
   VariantCounts crossed_counts;
   VariantCounts zero_weight_counts;
+  VariantCounts owner_counts;
   for (std::size_t grid_number = 0; grid_number < kCheckedGridCount; ++grid_number) {
     const grid::StaggeredGrid& staggered_grid = built.grids[grid_number].grid;
     const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
@@ -337,7 +368,13 @@ TEST(RatePointSets, ReferenceOnRandomGridsWithTiltedSurfaceSolidsAndTwoViscositi
     std::set<EdgeKey> edge_keys;
     std::set<EdgeKey> fitted_keys;
     const int size_level_count = tables.frame.size_level_count;
+    const SolidBoxes boxes = BuildSolidBoxes();
     for (const RatePointReference& point : reference) {
+      const pressure::CellGeometry& owner_geometry = geometry.cells[grid::FindCellPlace(tables, point.cell).value];
+      if (point.kind == RatePointKind::kFittedShear && owner_geometry.filled_volume > 0
+          && owner_geometry.content == pressure::CellContent::kAir) {
+        ++totals.fitted_point_of_air_cell_count;
+      }
       switch (point.kind) {
         case RatePointKind::kStretch:
           ++stretch_here;
@@ -368,6 +405,12 @@ TEST(RatePointSets, ReferenceOnRandomGridsWithTiltedSurfaceSolidsAndTwoViscositi
             }
           }
           EXPECT_GT(geometry.cell_viscosity[grid::FindCellPlace(tables, point.cell).value], 0.0);
+          // A fitted point has positive weight (the reference leaves out the others): count those beside each box.
+          const Vec3 fitted_centre = grid::ComputeCellCenter(tables, grid::FindCellPlace(tables, point.cell));
+          totals.fitted_near_turned_box_count +=
+              ComputeDistanceToTurnedBox(fitted_centre, boxes.turned) <= kBesideBoxDistance ? 1 : 0;
+          totals.fitted_near_aligned_box_count +=
+              ComputeDistanceToTurnedBox(fitted_centre, boxes.aligned) <= kBesideBoxDistance ? 1 : 0;
           break;
       }
     }
@@ -379,11 +422,12 @@ TEST(RatePointSets, ReferenceOnRandomGridsWithTiltedSurfaceSolidsAndTwoViscositi
     }
 
     // Each wrong rule against the reference.
-    const std::array<WrongRule, 4> wrong_rules = {
+    const std::array<WrongRule, 5> wrong_rules = {
         WrongRule{.rule = {.stretch_for_empty_cells = true}, .counts = &empty_cell_counts},
         WrongRule{.rule = {.edge_across_size_change = true}, .counts = &size_change_counts},
         WrongRule{.rule = {.edge_beside_crossed_cell = true}, .counts = &crossed_counts},
         WrongRule{.rule = {.point_of_zero_weight = true}, .counts = &zero_weight_counts},
+        WrongRule{.rule = {.edge_owned_by_lowest_wet_cell = true}, .counts = &owner_counts},
     };
     for (const auto& wrong_rule : wrong_rules) {
       const std::vector<RatePointReference> wrong_points = BuildRatePointSetsReference(geometry, wrong_rule.rule);
@@ -393,11 +437,14 @@ TEST(RatePointSets, ReferenceOnRandomGridsWithTiltedSurfaceSolidsAndTwoViscositi
     }
   }
 
+  std::cout << "fitted shear points of kAir cells with liquid: " << totals.fitted_point_of_air_cell_count << "\n";
   std::cout << "rate point sets over " << kCheckedGridCount << " grids: " << totals.cell_count << " cells, "
             << totals.liquid_cell_count << " with liquid (" << totals.air_cell_with_liquid_count
             << " of them with air at the centre), " << totals.crossed_cell_count << " crossed by a solid, "
             << totals.liquid_cell_of_zero_viscosity_count << " liquid cells of viscosity 0; " << totals.stretch_count
-            << " stretch, " << totals.edge_count << " edge shear, " << totals.fitted_count << " fitted shear points\n";
+            << " stretch, " << totals.edge_count << " edge shear, " << totals.fitted_count << " fitted shear points ("
+            << totals.fitted_near_turned_box_count << " within 0.25 m of the turned box, "
+            << totals.fitted_near_aligned_box_count << " within 0.25 m of the aligned box)\n";
   std::cout << "wrong rules, grids that differ / extra stretch, edge, fitted / missing stretch, edge, fitted:\n"
             << "  stretch for an empty cell " << empty_cell_counts.differing_grid_count << " / "
             << empty_cell_counts.extra_stretch << ", " << empty_cell_counts.extra_edge << ", "
@@ -414,7 +461,11 @@ TEST(RatePointSets, ReferenceOnRandomGridsWithTiltedSurfaceSolidsAndTwoViscositi
             << "  rate point of zero weight " << zero_weight_counts.differing_grid_count << " / "
             << zero_weight_counts.extra_stretch << ", " << zero_weight_counts.extra_edge << ", "
             << zero_weight_counts.extra_fitted << " / " << zero_weight_counts.missing_stretch << ", "
-            << zero_weight_counts.missing_edge << ", " << zero_weight_counts.missing_fitted << "\n";
+            << zero_weight_counts.missing_edge << ", " << zero_weight_counts.missing_fitted << "\n"
+            << "  edge owned by the lowest cell with liquid " << owner_counts.differing_grid_count << " / "
+            << owner_counts.extra_stretch << ", " << owner_counts.extra_edge << ", " << owner_counts.extra_fitted
+            << " / " << owner_counts.missing_stretch << ", " << owner_counts.missing_edge << ", "
+            << owner_counts.missing_fitted << "\n";
 
   // The scene has every case the reference names.
   EXPECT_GT(totals.liquid_cell_count, 0U);
@@ -423,6 +474,11 @@ TEST(RatePointSets, ReferenceOnRandomGridsWithTiltedSurfaceSolidsAndTwoViscositi
   EXPECT_GT(totals.liquid_cell_of_zero_viscosity_count, 0U);
   EXPECT_GT(totals.edge_count, 0U);
   EXPECT_GT(totals.fitted_count, 0U);
+  // A kAir surface cell that holds liquid has a viscosity, so its liquid has fitted shear points.
+  EXPECT_GT(totals.fitted_point_of_air_cell_count, 0U);
+  // Each box, the aligned one off the cell planes included, has fitted points of positive weight beside it.
+  EXPECT_GT(totals.fitted_near_turned_box_count, 0U);
+  EXPECT_GT(totals.fitted_near_aligned_box_count, 0U);
 
   // A stretch point for an empty cell: extra stretch points only, in some grids.
   EXPECT_GT(empty_cell_counts.differing_grid_count, 0U);
@@ -441,6 +497,13 @@ TEST(RatePointSets, ReferenceOnRandomGridsWithTiltedSurfaceSolidsAndTwoViscositi
   EXPECT_GT(zero_weight_counts.differing_grid_count, 0U);
   EXPECT_GT(zero_weight_counts.extra_edge, 0U);
   EXPECT_EQ(zero_weight_counts.extra_stretch + zero_weight_counts.missing_stretch, 0U);
+  // The owner of an edge: the same edges, listed by another cell and quarter, so edge points only, as many missing as
+  // extra; the cell with the lowest CellId is often dry at the edge.
+  EXPECT_GT(owner_counts.differing_grid_count, 0U);
+  EXPECT_GT(owner_counts.extra_edge, 0U);
+  EXPECT_EQ(owner_counts.extra_edge, owner_counts.missing_edge);
+  EXPECT_EQ(owner_counts.extra_stretch + owner_counts.missing_stretch, 0U);
+  EXPECT_EQ(owner_counts.extra_fitted + owner_counts.missing_fitted, 0U);
 }
 // NOLINTEND(readability-function-cognitive-complexity)
 

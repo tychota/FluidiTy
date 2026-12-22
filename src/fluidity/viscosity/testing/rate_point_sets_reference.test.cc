@@ -91,6 +91,17 @@ struct HandScene {
     cells[place].open_volume = open_share * cells[place].filled_volume;
   }
 
+  // A solid on a face plane: the open area of every face piece of the cell is 0 (the pieces on all six sides).
+  void CloseFacePieces(grid::CellId cell) {
+    for (const grid::GeometricFacePiece& piece : checker.FacePieces()) {
+      const bool is_of_cell = (piece.cell_low.has_value() && piece.cell_low->value == cell.value)
+          || (piece.cell_high.has_value() && piece.cell_high->value == cell.value);
+      if (is_of_cell) {
+        face_pieces[grid::FindFacePlace(tables, piece.id).value].open_area = 0.0;
+      }
+    }
+  }
+
   [[nodiscard]] RatePointGeometry Geometry() const {
     return BuildRatePointGeometry(checker, tables, cells, face_pieces, cell_eighths, cell_viscosity);
   }
@@ -176,7 +187,8 @@ std::vector<RatePointReference> FindPoints(
 }
 
 // 2 x 2 x 2 cells full of liquid of viscosity 1: every cell has 3 stretch points; the 3 x 3 x 3 lattice points of the
-// cell corners carry 3 x 3 x 3 x 2 = 54 edges, each an edge shear point of its lowest cell; there is no fitted point.
+// cell corners carry 3 directions x 9 lattice lines x 2 segments = 54 edges, each an edge shear point of its lowest
+// cell; there is no fitted point.
 TEST(BuildRatePointSetsReference, FullBoxOfOneSize_HasStretchPointsAndEveryEdgeOnce) {
   const std::unique_ptr<HandScene> scene = BuildBox(2);
   ASSERT_NE(scene, nullptr);
@@ -199,18 +211,32 @@ TEST(BuildRatePointSetsReference, FullBoxOfOneSize_HasStretchPointsAndEveryEdgeO
   EXPECT_EQ(last_cell_edge[0].quarters, 0b1000);
 }
 
-TEST(BuildRatePointSetsReference, EmptyCell_HasNoStretchPointAndPassesItsEdgesOn) {
+TEST(BuildRatePointSetsReference, EmptyCell_HasNoStretchPointButStillOwnsItsEdges) {
   const std::unique_ptr<HandScene> scene = BuildBox(2);
   ASSERT_NE(scene, nullptr);
   scene->Empty(ToCell(0, 0, 0, 0));
   const std::vector<RatePointReference> points = BuildRatePointSetsReference(scene->Geometry());
   EXPECT_EQ(ComputeKindCount(points, RatePointKind::kStretch), 21U);
   EXPECT_TRUE(FindPoints(points, ToCell(0, 0, 0, 0), RatePointKind::kStretch, Axis::kX, Axis::kX).empty());
-  // The edge along z at x = 1, y = 1 is now owned by the lowest cell that holds liquid at it, {1, 0, 0}, whose quarter
-  // is low in x and high in y: quarter 2, bit 2.
+  // The edge along z at x = 1, y = 1 is still owned by the lowest cell that touches it, the empty {0, 0, 0}, whose
+  // quarter at it is high in x and in y: quarter 3, bit 3; the next cell {1, 0, 0} owns none of the 4 of its XY edges
+  // that the empty cell also touches.
   const std::vector<RatePointReference> centre_edge =
-      FindPoints(points, ToCell(0, 1, 0, 0), RatePointKind::kEdgeShear, Axis::kX, Axis::kY);
+      FindPoints(points, ToCell(0, 0, 0, 0), RatePointKind::kEdgeShear, Axis::kX, Axis::kY);
   EXPECT_TRUE(std::ranges::any_of(centre_edge, [](const RatePointReference& point) {
+    return point.quarters == 0b1000;
+  }));
+  const std::vector<RatePointReference> next_cell_edge =
+      FindPoints(points, ToCell(0, 1, 0, 0), RatePointKind::kEdgeShear, Axis::kX, Axis::kY);
+  EXPECT_FALSE(std::ranges::any_of(next_cell_edge, [](const RatePointReference& point) {
+    return point.quarters == 0b0100;
+  }));
+  // The rule that gives the edge to the lowest cell that holds liquid at it makes {1, 0, 0} its owner, with quarter 2.
+  const std::vector<RatePointReference> wrong_owner_points =
+      BuildRatePointSetsReference(scene->Geometry(), {.edge_owned_by_lowest_wet_cell = true});
+  const std::vector<RatePointReference> wrong_owner_edge =
+      FindPoints(wrong_owner_points, ToCell(0, 1, 0, 0), RatePointKind::kEdgeShear, Axis::kX, Axis::kY);
+  EXPECT_TRUE(std::ranges::any_of(wrong_owner_edge, [](const RatePointReference& point) {
     return point.quarters == 0b0100;
   }));
   // Every edge of the empty cell that other cells share is still read; an edge that only it touches is not.
@@ -287,6 +313,40 @@ TEST(ComputeIsCellCrossedBySolid, HalfOpenFacePiece_CrossesBothCellsOfIt) {
   // The neighbour across that face piece has it as a side too.
   EXPECT_TRUE(ComputeIsCellCrossedBySolid(scene->Geometry(), ToCell(0, 1, 0, 0)));
   EXPECT_FALSE(ComputeIsCellCrossedBySolid(scene->Geometry(), ToCell(0, 0, 1, 0)));
+}
+
+// A solid on the face plane between cell {0, 0, 0} and cell {1, 0, 0}: the open area of the pieces of that face is 0
+// and every open volume share is 1. Neither cell is crossed, so all 54 edges stay edge points and none is fitted.
+TEST(BuildRatePointSetsReference, SolidOnFacePlane_CrossesNoCellKeepsEdgePoints) {
+  const std::unique_ptr<HandScene> scene = BuildBox(2);
+  ASSERT_NE(scene, nullptr);
+  const grid::CellId low_cell = ToCell(0, 0, 0, 0);
+  for (const grid::GeometricFacePiece& piece : scene->checker.FacePieces()) {
+    const bool is_high_x_side =
+        piece.axis == Axis::kX && piece.cell_low.has_value() && piece.cell_low->value == low_cell.value;
+    if (is_high_x_side) {
+      scene->face_pieces[grid::FindFacePlace(scene->tables, piece.id).value].open_area = 0.0;
+    }
+  }
+  EXPECT_FALSE(ComputeIsCellCrossedBySolid(scene->Geometry(), low_cell));
+  EXPECT_FALSE(ComputeIsCellCrossedBySolid(scene->Geometry(), ToCell(0, 1, 0, 0)));
+  const std::vector<RatePointReference> points = BuildRatePointSetsReference(scene->Geometry());
+  EXPECT_EQ(ComputeKindCount(points, RatePointKind::kEdgeShear), 54U);
+  EXPECT_EQ(ComputeKindCount(points, RatePointKind::kFittedShear), 0U);
+}
+
+// A cell that is all solid (open volume 0, every face piece closed) is not crossed, and nor is its neighbour.
+TEST(BuildRatePointSetsReference, FullySolidCell_IsNotCrossed) {
+  const std::unique_ptr<HandScene> scene = BuildBox(2);
+  ASSERT_NE(scene, nullptr);
+  const grid::CellId solid_cell = ToCell(0, 1, 1, 1);
+  scene->SetOpenVolumeShare(solid_cell, 0.0);
+  scene->CloseFacePieces(solid_cell);
+  EXPECT_FALSE(ComputeIsCellCrossedBySolid(scene->Geometry(), solid_cell));
+  EXPECT_FALSE(ComputeIsCellCrossedBySolid(scene->Geometry(), ToCell(0, 0, 1, 1)));
+  const std::vector<RatePointReference> points = BuildRatePointSetsReference(scene->Geometry());
+  EXPECT_EQ(ComputeKindCount(points, RatePointKind::kEdgeShear), 54U);
+  EXPECT_EQ(ComputeKindCount(points, RatePointKind::kFittedShear), 0U);
 }
 
 // Cell {0, 0, 0} holds liquid of viscosity 0 beside liquid of viscosity 1. The 12 edges it touches have weight 0, so

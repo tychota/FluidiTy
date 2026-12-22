@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -72,6 +73,8 @@ double ComputeQuarterVolume(const pressure::CellEighthGeometry& cell_eighths, co
   return volume;
 }
 
+}  // namespace
+
 // The cells around one edge of a cell, found from the boxes of the grid.
 //
 // Method: the four boxes of the cell's width that meet at the edge, the cell's own and the three across it on the two
@@ -85,6 +88,15 @@ struct EdgeCells {
   std::size_t count = 0;
   bool is_one_size = true;  // False when a box is held by a cell of another size level.
 };
+
+// What BuildRatePointGeometry's geometry remembers: for each cell place the 12 edges (3 axis pairs times 4 quarters),
+// once found, and whether the cell is crossed by a solid (-1 not yet asked, else 0 or 1).
+struct RatePointLookupCache {
+  std::vector<std::optional<EdgeCells>> edge_cells_by_place_pair_quarter;
+  std::vector<std::int8_t> crossed_by_place;
+};
+
+namespace {
 
 // The active cell that holds the low corner of the box of whole units `low` (inside it, by half a unit).
 std::optional<grid::CellId>
@@ -185,7 +197,10 @@ RatePointGeometry BuildRatePointGeometry(
       .cell_eighths = cell_eighths,
       .cell_viscosity = cell_viscosity,
       .face_pieces_of_cell = {},
+      .lookups = std::make_shared<RatePointLookupCache>(),
   };
+  geometry.lookups->edge_cells_by_place_pair_quarter.resize(cells.size() * kAxisPairs.size() * kQuarterCount);
+  geometry.lookups->crossed_by_place.assign(cells.size(), -1);
   const std::vector<grid::GeometricFacePiece>& pieces = checker.FacePieces();
   for (std::size_t index = 0; index < pieces.size(); ++index) {
     const auto piece_index = static_cast<std::uint32_t>(index);
@@ -231,12 +246,12 @@ bool ComputeIsCellCrossedBySolid(const RatePointGeometry& geometry, grid::CellId
 // clang-tidy: the loops over cells, axis pairs and quarters are the definition, written out in that order.
 std::vector<RatePointReference> BuildRatePointSetsReference(const RatePointGeometry& geometry, RatePointRule rule) {
   std::vector<RatePointReference> points;
-  std::vector<std::int8_t> crossed_by_place(geometry.cells.size(), -1);  // -1 not yet asked, else 0 or 1.
+  RatePointLookupCache& lookups = *geometry.lookups;
   const auto is_crossed = [&](grid::CellId cell, std::size_t place) {
-    if (crossed_by_place[place] < 0) {
-      crossed_by_place[place] = ComputeIsCellCrossedBySolid(geometry, cell) ? 1 : 0;
+    if (lookups.crossed_by_place[place] < 0) {
+      lookups.crossed_by_place[place] = static_cast<std::int8_t>(ComputeIsCellCrossedBySolid(geometry, cell) ? 1 : 0);
     }
-    return crossed_by_place[place] == 1;
+    return lookups.crossed_by_place[place] == 1;
   };
   for (const grid::CellId cell : geometry.checker->ActiveCells()) {
     const std::size_t place = grid::FindCellPlace(*geometry.tables, cell).value;
@@ -250,40 +265,46 @@ std::vector<RatePointReference> BuildRatePointSetsReference(const RatePointGeome
         points.push_back({.kind = RatePointKind::kStretch, .first_axis = axis, .second_axis = axis, .cell = cell});
       }
     }
-    // Shear points: each axis pair, each quarter of the cell that holds liquid.
-    for (const AxisPair& pair : kAxisPairs) {
+    // Shear points: each axis pair, each of the cell's four quarters, wet or not: the cell with the lowest CellId at an
+    // edge owns it, whatever it holds there.
+    for (std::size_t pair_index = 0; pair_index < kAxisPairs.size(); ++pair_index) {
+      const AxisPair& pair = kAxisPairs[pair_index];
       std::uint8_t fitted_quarters = 0;
       double fitted_volume = 0;
       for (unsigned quarter = 0; quarter < kQuarterCount; ++quarter) {
         const double quarter_volume = ComputeQuarterVolume(geometry.cell_eighths[place], pair, quarter);
-        if (!(quarter_volume > 0)) {
-          continue;
+        std::optional<EdgeCells>& found_edge_cells =
+            lookups.edge_cells_by_place_pair_quarter
+                [(((place * kAxisPairs.size()) + pair_index) * kQuarterCount) + quarter];
+        if (!found_edge_cells.has_value()) {
+          found_edge_cells = FindEdgeCells(geometry, cell, pair, quarter);
         }
-        const EdgeCells edge_cells = FindEdgeCells(geometry, cell, pair, quarter);
+        const EdgeCells& edge_cells = *found_edge_cells;
         bool is_crossed_at_edge = false;
         std::array<double, kQuarterCount> volumes{};
         std::array<double, kQuarterCount> viscosities{};
-        std::uint64_t lowest_cell_with_liquid = cell.value;
+        std::uint64_t lowest_cell_at_edge = rule.edge_owned_by_lowest_wet_cell ? ~std::uint64_t{0} : cell.value;
         for (std::size_t entry_index = 0; entry_index < edge_cells.count; ++entry_index) {
           const grid::CellId edge_cell = edge_cells.cells[entry_index];
           const std::size_t edge_place = grid::FindCellPlace(*geometry.tables, edge_cell).value;
-          const double edge_volume =
+          volumes[entry_index] =
               ComputeQuarterVolume(geometry.cell_eighths[edge_place], pair, edge_cells.quarters[entry_index]);
-          volumes[entry_index] = edge_volume;
           viscosities[entry_index] = geometry.cell_viscosity[edge_place];
-          if (edge_volume > 0) {
-            lowest_cell_with_liquid = std::min(lowest_cell_with_liquid, edge_cell.value);
+          if (!rule.edge_owned_by_lowest_wet_cell || volumes[entry_index] > 0) {
+            lowest_cell_at_edge = std::min(lowest_cell_at_edge, edge_cell.value);
           }
           is_crossed_at_edge = is_crossed_at_edge || is_crossed(edge_cell, edge_place);
         }
         const bool is_edge_point = (edge_cells.is_one_size || rule.edge_across_size_change)
             && (!is_crossed_at_edge || rule.edge_beside_crossed_cell);
         if (!is_edge_point) {
-          fitted_quarters = static_cast<std::uint8_t>(fitted_quarters | (1U << quarter));
-          fitted_volume += quarter_volume;
+          if (quarter_volume > 0) {
+            fitted_quarters = static_cast<std::uint8_t>(fitted_quarters | (1U << quarter));
+            fitted_volume += quarter_volume;
+          }
           continue;
         }
-        if (lowest_cell_with_liquid != cell.value) {
+        if (lowest_cell_at_edge != cell.value) {
           continue;  // Another cell builds this edge.
         }
         const double weight = ComputeShearWeight(volumes.data(), viscosities.data());

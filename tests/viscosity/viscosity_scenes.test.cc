@@ -82,7 +82,7 @@ TEST(ViscousScenesFunctional, SyrupColumn_DefaultSettingsGiveTheStatedScene) {
     ++cell_count;
     filled_total += cells[place].filled_volume;
     EXPECT_EQ(scene->pressure_scene->arrays.mixture_density.data()[place], 1400.0);
-    EXPECT_EQ(scene->cell_viscosity[place], cells[place].content == pressure::CellContent::kLiquid ? 10.0 : 0.0);
+    EXPECT_EQ(scene->cell_viscosity[place], cells[place].filled_volume > 0 ? 10.0 : 0.0);
   }
   EXPECT_EQ(cell_count, 1024U);
   EXPECT_NEAR(filled_total, 0.1 * 0.1 * 0.145, 1e-12);

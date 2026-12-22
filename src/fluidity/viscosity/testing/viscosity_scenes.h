@@ -188,7 +188,9 @@ struct ViscousScene {
   std::vector<pressure::BlockingMaterialFace> blocking_faces;
   std::vector<contact::Solid> solids;  // Ascending solid_id, from 1.
   std::vector<double> solid_slip_length;  // m, one for each entry of `solids`.
-  std::vector<double> cell_viscosity;  // Pa s, by cell place: the liquid's in a cell of content kLiquid, else 0.
+  // Pa s, by cell place: the liquid's in every cell with filled_volume > 0 (a kAir surface cell that holds liquid
+  // included), else 0.
+  std::vector<double> cell_viscosity;
   double step_duration = 0;  // s.
   double gravity = 0;  // m/s2, along -z.
   double smallest_cell_width = 0;  // m, the w of the plane rule.

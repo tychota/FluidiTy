@@ -433,10 +433,29 @@ TEST(BuildViscousScene, SyrupColumn_HasSyrupToTheSurfaceUnderAnOpenTop) {
     ++cell_count;
     filled_total += cells[place].filled_volume;
     EXPECT_EQ(scene->pressure_scene->arrays.mixture_density.data()[place], 1400.0);
-    EXPECT_EQ(scene->cell_viscosity[place], cells[place].content == pressure::CellContent::kLiquid ? 10.0 : 0.0);
+    EXPECT_EQ(scene->cell_viscosity[place], cells[place].filled_volume > 0 ? 10.0 : 0.0);
   }
   EXPECT_EQ(cell_count, 128U);
   EXPECT_NEAR(filled_total, 0.1 * 0.1 * 0.145, 1e-12);
+}
+
+// A surface at 0.13 m in cells of 0.025 m: the top cells of the column hold liquid (z 0.125 to 0.13) under a centre in
+// air (0.1375 m). They are kAir with filled_volume > 0, and they have the viscosity of the syrup.
+TEST(BuildViscousScene, SyrupColumn_SurfaceCellWithAirAtItsCentre_HasTheViscosity) {
+  const std::unique_ptr<ViscousScene> scene =
+      BuildOrFail(SyrupColumnSettings{.cell_width = 0.025, .surface_height = 0.13});
+  ASSERT_NE(scene, nullptr);
+  const grid::GridTables tables = FindTables(*scene);
+  const pressure::CellGeometry* cells = scene->pressure_scene->geometry.cells->data();
+  std::uint32_t air_cell_with_liquid_count = 0;
+  for (std::uint32_t place = 0; place < ComputeCellPlaceCount(tables); ++place) {
+    if (!grid::ComputeIsActiveCellPlace(tables, grid::CellPlaceIndex{place}) || cells[place].filled_volume <= 0) {
+      continue;
+    }
+    EXPECT_EQ(scene->cell_viscosity[place], 10.0);
+    air_cell_with_liquid_count += cells[place].content == pressure::CellContent::kAir ? 1 : 0;
+  }
+  EXPECT_EQ(air_cell_with_liquid_count, 16U);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
