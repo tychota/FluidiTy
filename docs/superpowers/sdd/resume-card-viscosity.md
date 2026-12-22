@@ -131,3 +131,8 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   derivative with no face pair contributes nothing, kNoFacePairForShear not returned; ties by the pair's lower face)
   — dispatch after Task 15's commit. Task 15 (stretch points) implementer running, BASE 41103ce6. Owner items at
   module end now also: Rulings 69-70 (edge rule (b) departs from main). Rulings 63-71 in the ledger.
+- 2026-12-22 (session 2, handover 7): Tasks 0-15 and 14a complete (14a: ee6ed38c; 15: e7ed776a). Task 16 (611a2a26,
+  fix 1 bb5c68af) in fix round 2 per Ruling 75 (an edge with a no-pair derivative makes no rate point; touches the
+  build and both references; rigid rotation unit) -> then ONE scoped re-review of 611a2a26..fix-2 head. Task 17 brief
+  ready (Rulings 63, 72, 74 carried). CUDA check after Task 19. Owner items now: wall rules beyond main; Task 38
+  lift; Rulings 69, 70/75 (edge rule (b) departs from main). Rulings to 75 in the ledger.
