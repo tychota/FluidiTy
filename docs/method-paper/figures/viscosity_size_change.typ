@@ -109,18 +109,6 @@
   pick((2, 3), 1, (-0.42, 0.0))
   pick((4, 3.5), 2, (0.0, 0.0))
   pick((4, 2.5), 3, (0.0, 0.0))
-  // The fourth position is off the plane: a tag with an arrow out of the drawing, at the left of the big cell.
-  line(
-    at(1.2, 5.0),
-    at(1.2, 5.6),
-    stroke: 1.4 * geometry-stroke + palette.highlight,
-    mark: (end: ">", fill: palette.highlight),
-  )
-  content(
-    (at(1.2, 5.6).at(0), at(1.2, 5.6).at(1) + 0.25),
-    padding: 0.0,
-    text(size: inset-label-size, weight: "bold", fill: palette.highlight)[4],
-  )
 
   // The legend.
   let legend-x = 8.1
