@@ -46,7 +46,8 @@ namespace fluidity::viscosity {
 //   3 face inertia (faces, 8 bytes, its own entry: one value per face place, never per cell); the eight other face
 //     vectors: velocity diagonal, base momentum, momentum, candidate velocity, error, scaled error, direction and
 //     operator output (faces, 8, copies 8).
-//   4 sealed gas blob vectors (blobs x 70 doubles); material face vectors (material faces x 12 doubles) and material
+//   4 sealed gas blob vectors (blobs, 8 bytes, copies 70: 70 arrays of one value for each blob); material face vectors
+//   (material faces x 12 doubles) and material
 //     face records (material faces, 16 bytes); free solid vectors (free solids x 72 doubles) and free solid blocks
 //     and factors (free solids x 36 doubles, copies 2).
 //   5 solid index of each rate point (points, 4 bytes) and solid point coefficients (points x 6 doubles): the 52

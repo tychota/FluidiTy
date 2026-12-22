@@ -539,7 +539,9 @@ void ApplyStretchPointsOfCell(
       } else if (face.kind == FaceKind::kInFreeSolid || face.kind == FaceKind::kGivenOnPlate) {
         // The solid's flow through the piece, at the motion before pressure (the given motion of the twin's plate).
         point.rate_from_solids += sign * kFaceArea * ComputeSolidVelocityBefore(axis, face.centre) / kCellVolume;
-        point.source += "; the free solid's part at its motion before the step in g";
+        point.source += face.kind == FaceKind::kGivenOnPlate
+            ? "; the given plate's part at its motion before the step in g"
+            : "; the free solid's part at its motion before the step in g";
       }
     }
     ApplyNewRatePoint(reference, std::move(point));

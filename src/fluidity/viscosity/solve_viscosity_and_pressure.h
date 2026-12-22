@@ -28,9 +28,9 @@
 //   - A sealed gas blob is an unknown q_j of the outer loop, as design 06 decision 13 has it, and not eliminated as in
 //     pressure::SolvePressure. It stands where a cell's pressure stands, through the forms of pressure's pieces that
 //     take a buffer of blob values: the diagonal of step 3, the start of step 5, the push of steps 4 and 6, the volume
-//     error of step 6 and the check, the direction, response and orthonormal pair of step 7. Those values live in host
-//     memory that the call builds (one value for each blob, a few vectors), not in the buffers'
-//     sealed_gas_blob_vectors, which a Buffer of pressure's forms cannot take in slices.
+//     error of step 6 and the check, the direction, response and orthonormal pair of step 7. Those values live in the
+//     buffers' sealed_gas_blob_vectors (one Buffer for each vector, one value for each blob), so the call allocates
+//     nothing.
 //   - The face inertia is computed once, by pressure::ComputeFaceInertia into the buffers' face_inertia, and that one
 //     array builds the rate points, gives the pressure diagonal its connection scale and is read by the passes and by
 //     every velocity solve; the caller cannot give another (ViscosityInputs::rate_point_inputs.face_inertia is
@@ -150,16 +150,16 @@ struct ViscosityResult {
 //   pressure::CheckFlowImbalance accepts or not. On acceptance go to step 8; when the iteration is the
 //   max_pressure_iterations-th without acceptance, fail.
 //   Step 7 corrects the pressure: direction = volume error / pressure diagonal; pressure::ApplyZeroMeanToSealedBlobs
-//   on it; a velocity solve with no base momentum and no pressure but the direction's push (given terms left out); the
-//   response is its volume error with the given terms left out; the response is made orthogonal to the kept responses,
-//   in the order they were kept, the direction taking the same combination; both are divided by the norm of the
-//   response; the pressure goes down by (volume error . response) x direction; the pair is kept, and all pairs are
-//   dropped when kept_response_count are held. Every dot product is one partial for each cell block, then
-//   math::TreeSum over the blocks in block order. Go back to step 6.
-//   Step 8 finds the power lost at the accepted velocity (ComputePowerLostToViscosity) and applies
-//   pressure::ApplyPressureOffset to the accepted pressure.
-//   Step 9 writes the outputs: the pressure, then the velocity after pressure (the accepted velocity at a solved
-//   face, the velocity before pressure at every other place), then the accepted q_j of each blob into
+//   on its cell entries (the blob entries are left alone: a liquid blob at a blob connection has an air end, so it is
+//   never sealed, and a sealed gas blob has no mean to remove); a velocity solve with no base momentum and no pressure
+//   but the direction's push (given terms left out); the response is its volume error with the given terms left out;
+//   the response is made orthogonal to the kept responses, in the order they were kept, the direction taking the same
+//   combination; both are divided by the norm of the response; the pressure goes down by (volume error . response) x
+//   direction; the pair is kept, and all pairs are dropped when kept_response_count are held. Every dot product is one
+//   partial for each cell block, then math::TreeSum over the blocks in block order. Go back to step 6. Step 8 finds the
+//   power lost at the accepted velocity (ComputePowerLostToViscosity) and applies pressure::ApplyPressureOffset to the
+//   accepted pressure. Step 9 writes the outputs: the pressure, then the velocity after pressure (the accepted velocity
+//   at a solved face, the velocity before pressure at every other place), then the accepted q_j of each blob into
 //   outputs.sealed_gas_pressure (this step's, never the carried one), then the mark outputs.step_try = the equations'
 //   step_try. Nothing is written before this step, and nothing after the mark.
 // Outputs: outputs.pressure (Pa, 0 in a cell without an equation), outputs.velocity_after_pressure (m/s along +axis,
@@ -190,14 +190,17 @@ struct ViscosityResult {
 //                           the grid
 //        kWrongStageOrder   the geometry and the equations do not carry one step try (the cell amounts are checked by
 //                           BuildRatePoints)
-//        kBuffersTooSmall   the viscosity buffers hold fewer cells or face places than the grid
+//        kBuffersTooSmall   the viscosity buffers hold fewer cells or face places than the grid, or fewer sealed gas
+//                           blobs (max_sealed_gas_blobs) than the equations (magnitude the equations' count, limit the
+//                           buffers'); found before the blobs' vectors or any output is written
 //        kWrongStageOrder   the equations are not the build `pressure_buffers` hold (found by ComputeFaceInertia, which
 //                           runs after the buffers' arrays are bound)
 //        (the failures of BuildRatePoints, ComputeVelocityDiagonal and of the pressure pieces, as
-//        ToViscosityFailure maps them), kOutOfMemory (the host memory of the blobs' vectors, magnitude the bytes
-//        asked), kVelocitySolveDidNotConverge (an inner solve used its iterations), kPressureSolveDidNotConverge
-//        (max_pressure_iterations outer iterations without acceptance, or a response of norm 0 or not finite;
-//        cell_index the worst cell, magnitude its rate in 1/s and limit max_volume_error_rate for the first),
+//        ToViscosityFailure maps them), kVelocitySolveDidNotConverge (an inner solve used its iterations),
+//        kPressureSolveDidNotConverge (max_pressure_iterations outer iterations without acceptance, or a response of
+//        norm 0 or not finite, or a direction whose diagonal is not above 0 while its volume error is not 0; for the
+//        first, cell_index the worst cell, magnitude its rate in 1/s and limit max_volume_error_rate; for the others
+//        cell_index is kNoIndex when no cell is to blame, as for a blob and for the norm),
 //        kNotFinite, kCancelled (cancel_requested was read set before an inner solve).
 std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressure(
     const ViscosityInputs& inputs,

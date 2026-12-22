@@ -75,12 +75,14 @@ struct HeldBuffers {
 // How many rate points and coefficients a set of buffers has room for; a count of 0 gives the room for
 // kMaxRatePointsPerCell points in every cell and kMaxFacesPerRatePoint coefficients in every point. The solids and the
 // ingredients have the room of the fixture's scenes (4 solids, 1 ingredient) unless a count is given;
-// BuildRatePointFixture gives the room of its scene: its solids and its one ingredient.
+// BuildRatePointFixture gives the room of its scene: its solids, its one ingredient and its sealed gas blobs (none
+// unless a count is given).
 struct HeldBufferLimits {
   std::int64_t max_rate_point_count = 0;
   std::int64_t max_coefficient_count = 0;
   std::uint32_t max_solids = 4;
   std::uint32_t max_ingredients = 1;
+  std::uint32_t max_sealed_gas_blobs = 0;
 };
 
 // Builds buffers for `staggered_grid` with the room `limits` give. Empty when the memory or the buffers fail.
@@ -207,9 +209,9 @@ void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity);
 // and the gas volume and the heat and boundary rates stay as the scene built them (it holds the geometry of its first
 // step).
 //
-// Requires: `last_velocity`, when given, is bound to the fixture's grid; `last_sealed_gas_pressure` is empty or holds
-//   one value for each sealed gas blob of the scene.
-// Fails: the failure of BuildPressureEquations, as a ViscosityFailure.
+// Requires: `last_velocity`, when given, is bound to the fixture's grid.
+// Fails: kBadInput when `last_sealed_gas_pressure` is not empty and does not hold one value for each sealed gas blob of
+//   the scene (nothing is changed); else the failure of BuildPressureEquations, as a ViscosityFailure.
 std::expected<void, ViscosityFailure> ApplyStepStart(
     RatePointFixture& fixture,
     const grid::FaceValues<double>* last_velocity,
@@ -242,6 +244,7 @@ std::unique_ptr<RatePointFixture> BuildRatePointFixture(const Settings& settings
   std::optional<HeldAmounts> amounts = BuildHeldAmounts(staggered_grid, fixture->geometry.step_try);
   HeldBufferLimits limits;
   limits.max_solids = static_cast<std::uint32_t>(fixture->scene->solids.size());
+  limits.max_sealed_gas_blobs = static_cast<std::uint32_t>(fixture->scene->sealed_gas_blobs.size());
   std::optional<HeldBuffers> buffers = BuildHeldBuffers(staggered_grid, limits);
   fixture->face_inertia = pressure::BuildHeldFaceValues<double>(staggered_grid, 0.0);
   if (!amounts.has_value() || !buffers.has_value() || !fixture->face_inertia.has_value()) {

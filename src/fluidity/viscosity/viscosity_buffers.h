@@ -19,8 +19,8 @@
 //   failure key      the number whose smallest value names the first failure of a GPU call
 // Owns:    ViscosityBufferSettings, ComputeViscosityBufferBytes, ViscosityBuffers, ViscosityArrays, MaterialFaceWords,
 // BuildViscosityBuffers, kKeptDirectionCount,
-//          kSealedGasBlobVectors, kMaterialFaceVectors, kFreeSolidVectors, kFreeSolidBlockLength, kSolidPointValues,
-//          kPushValues
+//          kSealedGasBlobVectors, the kBlob...Vector positions, kMaterialFaceVectors, kFreeSolidVectors,
+//          kFreeSolidBlockLength, kSolidPointValues, kPushValues
 // Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), RunOn (base/run_on.h), Buffer
 //          (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers (base/stable_order.h), CellValues and
 //          FaceValues (grid/grid_values.h), DeformationRatePoint and FaceCoefficient (viscosity/deformation_rate.h),
@@ -63,6 +63,18 @@ inline constexpr int kKeptDirectionCount = 32;
 
 // Doubles of one sealed gas blob: 70 (design 06 section 6, A24).
 inline constexpr int kSealedGasBlobVectors = 70;
+
+// Where each blob vector sits among the kSealedGasBlobVectors of ViscosityArrays::sealed_gas_blob_vectors: six single
+// vectors, then kKeptDirectionCount kept directions, then as many kept responses.
+inline constexpr int kBlobZeroPressureVector = 0;  // q = 0 for the base momentum; never written.
+inline constexpr int kBlobPressureVector = 1;  // The candidate q_j.
+inline constexpr int kBlobVolumeErrorVector = 2;  // E_j of the candidate.
+inline constexpr int kBlobDiagonalVector = 3;  // The pressure diagonal of the blob.
+inline constexpr int kBlobDirectionVector = 4;  // The blob entries of the direction being tried.
+inline constexpr int kBlobResponseVector = 5;  // The blob entries of its response.
+inline constexpr int kFirstBlobKeptDirectionVector = 6;
+inline constexpr int kFirstBlobKeptResponseVector = kFirstBlobKeptDirectionVector + kKeptDirectionCount;
+static_assert(kFirstBlobKeptResponseVector + kKeptDirectionCount == kSealedGasBlobVectors);
 
 // Doubles of one material face: 12 vectors (A26).
 inline constexpr int kMaterialFaceVectors = 12;
@@ -155,9 +167,9 @@ struct ViscosityArrays {
   grid::FaceValues<double> scaled_error;
   grid::FaceValues<double> direction;
   grid::FaceValues<double> operator_output;
-  // kSealedGasBlobVectors per blob: vector v (below kSealedGasBlobVectors) of blob b is at b x kSealedGasBlobVectors +
-  // v.
-  Buffer<double> sealed_gas_blob_vectors;
+  // kSealedGasBlobVectors arrays, one for each vector, each of max_sealed_gas_blobs values with blob b at b. Array v is
+  // the vector named by the kBlob...Vector constants above. Each is a whole Buffer, as pressure's blob forms take.
+  std::vector<Buffer<double>> sealed_gas_blob_vectors;
   // kMaterialFaceVectors per material face: vector v (below kMaterialFaceVectors) of face f is at f x
   // kMaterialFaceVectors + v.
   Buffer<double> material_face_vectors;

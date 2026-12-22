@@ -78,7 +78,7 @@ std::vector<ExpectedEntry> BuildExpectedEntries() {
       BuildExpectedEntry("viscosity: power lost partials", 10, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: face inertia", 2400, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: face vectors", 2400, 8, 8, kInRunMemory),
-      BuildExpectedEntry("viscosity: sealed gas blob vectors", 140, 8, 1, kInRunMemory),
+      BuildExpectedEntry("viscosity: sealed gas blob vectors", 2, 8, 70, kInRunMemory),
       BuildExpectedEntry("viscosity: material face vectors", 36, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: material face words", 3, 16, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: free solid vectors", 144, 8, 1, kInRunMemory),

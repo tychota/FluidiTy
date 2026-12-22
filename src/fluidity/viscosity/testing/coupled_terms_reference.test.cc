@@ -391,14 +391,18 @@ TEST(CoupledTermsReference, DenseStep_SatisfiesBothEquationsByTwoRoutes) {
   }
 }
 
-// The open twin: both routes of the dense step solve it, the plate's six numbers come back as given, and the velocity
-// operator and the operator of the pressures are symmetric and positive. The twin is what the joint solve is compared
-// with.
+// The driven open twin: both routes of the dense step solve it, the plate's six numbers come back as given, and the
+// velocity operator and the operator of the pressures are symmetric, and the pressure operator is positive (it has a
+// Cholesky factor). The twin is what the joint solve is compared with.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(CoupledTermsReference, OpenTwinDenseStep_KeepsTheGivenSolidMotion) {
   const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity, .is_open_twin = true});
   const DenseMatrix velocity_operator = BuildVelocityOperator(reference);
   EXPECT_LE(ComputeLargestAsymmetry(velocity_operator), 1e-15);
+  const std::optional<DenseMatrix> pressure_operator = BuildPressureOperator(reference, velocity_operator);
+  ASSERT_TRUE(pressure_operator.has_value());
+  EXPECT_LE(ComputeLargestAsymmetry(*pressure_operator), 1e-13 * FindLargestAbsolute(*pressure_operator));
+  EXPECT_TRUE(FindCholeskyFactor(*pressure_operator).has_value());
   const std::optional<DenseStepResult> through_pressure = SolveStepThroughPressure(reference);
   const std::optional<DenseStepResult> through_saddle_point = SolveStepThroughSaddlePoint(reference);
   ASSERT_TRUE(through_pressure.has_value());
@@ -812,12 +816,13 @@ int ComputePointCountAwayFromNearFaceAndFreeSolid(const CoupledTermsReference& r
   return count;
 }
 
-// The twin of the scene (the face between cells 1 and 3 open, no material) is what BuildRatePoints builds today. Every
+// The open twin with the free plate (the face between cells 1 and 3 open, no material, the plate still a free solid)
+// is what BuildRatePoints builds today. Every
 // hand point that touches neither the near face nor the free solid, and every hand face inertia (none of them is the
 // near face or a face of the plate), equals the builder's on the twin. The cell and axes of a point stand for its
 // position, which DeformationRatePoint does not have.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(CoupledTermsReference, HandTable_IsTheTableOfBuildRatePointsOnTheOpenTwin) {
+TEST(CoupledTermsReference, HandTable_IsTheTableOfBuildRatePointsOnTheOpenTwinWithTheFreePlate) {
   const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});
   const std::optional<BuilderTable> table = BuildBuilderTable(BuildTwinSettings());
   ASSERT_TRUE(table.has_value());
@@ -832,7 +837,7 @@ TEST(CoupledTermsReference, HandTable_IsTheTableOfBuildRatePointsOnTheOpenTwin) 
 // The twin check catches one wrong coefficient: the first compared point that reads a liquid face gets its first
 // coefficient off by 1e-11 of itself, past the closeness of design 06 section 6, and that point alone differs.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(CoupledTermsReference, HandTableWithOneWrongCoefficient_DiffersFromTheOpenTwin) {
+TEST(CoupledTermsReference, HandTableWithOneWrongCoefficient_DiffersFromTheOpenTwinWithTheFreePlate) {
   CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});
   const auto is_mutable = [](const ReferenceRatePoint& point) {
     return ComputeIsSelected(point, PointSelection::kAwayFromNearFaceAndFreeSolid) && !point.entries.empty()
@@ -849,19 +854,20 @@ TEST(CoupledTermsReference, HandTableWithOneWrongCoefficient_DiffersFromTheOpenT
   EXPECT_EQ(comparison.mismatches.front().rfind(mutated_point->name + ":", 0), 0U) << comparison.mismatches.front();
 }
 
-// The twin with the plate driven: the equations hold no free solid, and the builder reads the plate's motion as a
-// driven solid's. The reference's open twin (CoupledTermsSettings::is_open_twin) is this system.
+// The open twin with the plate driven: the equations hold no free solid, and the builder reads the plate's motion as a
+// driven solid's. The reference's CoupledTermsSettings::is_open_twin is this system, not the open twin with the free
+// plate that the hand table test above compares.
 testing::CoupledTermsSceneSettings BuildDrivenTwinSettings() {
   testing::CoupledTermsSceneSettings settings = BuildTwinSettings();
   settings.has_free_solid = false;
   return settings;
 }
 
-// The reference of the open twin has the 12 liquid faces (the face between cells 1 and 3 among them) and the plate's
-// motion in `rate_from_solids`, and BuildRatePoints builds the same 66 points on the driven twin: the weight, g and the
-// coefficient of every liquid face of every point, and all 12 face inertias, none left out.
+// The reference of the driven open twin has the 12 liquid faces (the face between cells 1 and 3 among them) and the
+// plate's motion in `rate_from_solids`, and BuildRatePoints builds the same 66 points on the driven twin: the weight, g
+// and the coefficient of every liquid face of every point, and all 12 face inertias, none left out.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(CoupledTermsReference, OpenTwinHandTable_IsTheTableOfBuildRatePointsOnTheDrivenTwin) {
+TEST(CoupledTermsReference, DrivenOpenTwinHandTable_IsTheTableOfBuildRatePointsOnTheDrivenOpenTwin) {
   const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity, .is_open_twin = true});
   EXPECT_EQ(reference.liquid_face_count, kInteriorFaceCount + 1);
   const std::optional<BuilderTable> table = BuildBuilderTable(BuildDrivenTwinSettings());
@@ -870,6 +876,39 @@ TEST(CoupledTermsReference, OpenTwinHandTable_IsTheTableOfBuildRatePointsOnTheDr
   EXPECT_TRUE(comparison.mismatches.empty()) << ToMessage(comparison.mismatches);
   EXPECT_EQ(comparison.compared_point_count, 66);
   EXPECT_EQ(comparison.compared_face_count, kInteriorFaceCount + 1);
+}
+
+// The plate's velocity enters a shear point of the driven open twin as a given part of the rate, g, by hand. The one
+// xz shear point at (0.1, 0.05, 0.2) of weight 0.1 reads face 45 with -10 and has two given parts. Its dx/dz is stuck
+// to the plate: 10 x the plate's velocity along x at the point, with r = (0.1, 0.05, 0.2) - (0.12, 0.08, 0.24) =
+// (-0.02, -0.03, -0.04) m, V = (0.02, -0.01, 0.005) m/s and Omega = (0.1, -0.2, 0.3) rad/s, V_x + Omega_y r_z -
+// Omega_z r_y = 0.02 + 0.008 + 0.009 = 0.037 m/s, so 0.37 1/s. Its dz/dx reads the two z faces of the plate at x = 0.05
+// and 0.15, given at the plate's velocity along z, V_z + Omega_x r_y - Omega_y r_x, which differs by -Omega_y x 0.1 =
+// 0.02 m/s from the low to the high face, with +-5 on them: 5 x 0.02 = 0.1 1/s. So g = 0.47 1/s. In the scene (free
+// plate) the stick's part is an unknown and g is 0, so the driven twin and the builder agreeing on the 66 points does
+// not settle it alone.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CoupledTermsReference, DrivenOpenTwinPlateShearPoint_HasTheHandRateFromSolids) {
+  const CoupledTermsReference scene = BuildCoupledTermsReference({.viscosity = kViscosity});
+  const CoupledTermsReference twin = BuildCoupledTermsReference({.viscosity = kViscosity, .is_open_twin = true});
+  const auto find_points = [](const CoupledTermsReference& reference) {
+    std::vector<const ReferenceRatePoint*> found;
+    for (const ReferenceRatePoint& point : reference.rate_points) {
+      const bool is_on_face_45 = std::ranges::any_of(point.entries, [](const ReferenceRatePointEntry& entry) {
+        return entry.unknown_index == kUnknownFace45 && std::abs(entry.coefficient + 10.0) < 1e-12;
+      });
+      if (is_on_face_45 && point.is_shear && point.weight > 0.099 && point.weight < 0.101) {
+        found.push_back(&point);
+      }
+    }
+    return found;
+  };
+  const std::vector<const ReferenceRatePoint*> in_twin = find_points(twin);
+  const std::vector<const ReferenceRatePoint*> in_scene = find_points(scene);
+  ASSERT_EQ(in_twin.size(), 1U);
+  ASSERT_EQ(in_scene.size(), 1U);
+  EXPECT_NEAR(in_twin[0]->rate_from_solids, 0.47, 1e-12);
+  EXPECT_EQ(in_scene[0]->rate_from_solids, 0.0);
 }
 
 // To switch on by removing the prefix DISABLED_ once near faces and free solids are in the rate points: BuildRatePoints

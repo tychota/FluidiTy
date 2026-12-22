@@ -38,7 +38,8 @@
 //   solid: 18 unknowns. Seven cells and the blob have a pressure: 8 pressures.
 //   The face inertia is pressure's rule (ComputeFaceInertia): density x open area x pressure distance, 1 kg for a
 //   whole face between liquid cells and 0.5 kg for a connection of the blob (half a cell).
-//   Rate points: the full list that BuildRatePoints gives on the open twin of the scene, 66 of them (21 stretch points,
+//   Rate points: the full list that BuildRatePoints gives on the open twin of the scene (the plate driven, in the
+//   twin that is_open_twin builds), 66 of them (21 stretch points,
 //   3 for each liquid cell, and 45 shear points at the edges of the grid), each with the rule that makes it written in
 //   its `source`. The reference does not copy the builder: it applies the rules of design 06 steps 2 and 3, (M), the
 //   four missing-face cases, (a) and (b), to a small table of the faces of the scene. The shear points that read the
@@ -160,12 +161,13 @@ struct ReferenceRatePoint {
 
 struct CoupledTermsSettings {
   double viscosity = 50;  // Pa s, the same in every liquid cell. 0 gives the system of an inviscid liquid.
-  // The open twin of the scene (CoupledTermsSceneSettings with has_near_material_face and has_free_solid false) in
-  // place of the scene: the face between cells 1 and 3 is an open liquid face, the unknown kUnknownNearFace is its
-  // velocity (0 before pressure, face inertia 1 kg, flow +-0.01 m2), and the plate's six numbers are given: they stay
-  // unknowns with inertia 1, no force and no rate point coefficient, so a solve returns them as given, and what the
-  // plate's motion adds to a rate point or to the flow of a cell under it is in `rate_from_solids` and `given_flow`.
-  // The rules are the same as the scene's, and the twin's table is what BuildRatePoints gives on the twin.
+  // The driven open twin of the scene (CoupledTermsSceneSettings with has_near_material_face and has_free_solid false;
+  // the open twin with the free plate has only has_near_material_face false) in place of the scene: the face between
+  // cells 1 and 3 is an open liquid face, the unknown kUnknownNearFace is its velocity (0 before pressure, face inertia
+  // 1 kg, flow +-0.01 m2), and the plate's six numbers are given: they stay unknowns with inertia 1, no force and no
+  // rate point coefficient, so a solve returns them as given, and what the plate's motion adds to a rate point or to
+  // the flow of a cell under it is in `rate_from_solids` and `given_flow`. The rules are the same as the scene's, and
+  // the twin's table is what BuildRatePoints gives on the twin.
   bool is_open_twin = false;
 };
 

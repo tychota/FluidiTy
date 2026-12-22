@@ -130,8 +130,9 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
       // Step 4: the arrays of sealed gas blobs, material faces and free solids.
       BuildEntry(
           "viscosity: sealed gas blob vectors",
-          std::uint64_t{settings.max_sealed_gas_blobs} * kSealedGasBlobVectors,
-          kDoubleBytes
+          settings.max_sealed_gas_blobs,
+          kDoubleBytes,
+          kSealedGasBlobVectors
       ),
       BuildEntry(
           "viscosity: material face vectors",

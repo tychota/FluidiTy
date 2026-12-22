@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <string>
@@ -39,6 +40,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
+#include "fluidity/viscosity/testing/coupled_terms_reference.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_error.h"
@@ -454,6 +456,90 @@ TEST(RunViscousSceneSteps, TwoSteps_EqualTwoChainedCalls) {
   EXPECT_EQ(ToUnsolvedFaceWords(*steps), unsolved_words_before);
   // Gravity on the channel needs a pressure: the first step is not solved by the start pressure.
   EXPECT_GT((*results)[0].pressure_iteration_count, 0);
+}
+
+// The largest absolute value of the dense pressures.
+double FindLargestAbsolutePressure(const std::vector<double>& pressures) {
+  double largest = 0;
+  for (const double pressure : pressures) {
+    largest = std::max(largest, std::abs(pressure));
+  }
+  return largest;
+}
+
+// The carry of a sealed gas blob over two steps of the driven open twin (the scene of the dense reference). The second
+// step starts from the first step's velocity and from its blob pressure q_1 as the carried one, and it is the dense
+// reference's second step: the reference with x_before and the carried pressure taken from the dense first step. The
+// scene's blob holds q_1 to the bit after the run, and the second step's pressures (7 cells and the blob) are the dense
+// ones within 1e-8 of the largest. The bound is the one of the unit tests of the coupled solve: the stop rule of
+// 1e-11 1/s over 1e-3 m3 leaves at most 3.7e-7 Pa, against 2.3e-6 Pa here.
+TEST(RunViscousSceneSteps, TwoStepsOfTheBlobScene_CarryTheBlobPressure) {
+  constexpr double kViscosity = 50;  // Pa s, the coupled terms scene's.
+  testing::CoupledTermsSceneSettings scene_settings;
+  scene_settings.has_near_material_face = false;
+  scene_settings.has_free_solid = false;
+  std::unique_ptr<JointRun> run = BuildRunOfFixture(BuildRatePointFixture(scene_settings));
+  ASSERT_NE(run, nullptr);
+  testing::ApplyLiquidViscosity(*run->fixture, kViscosity);
+  run->solved = testing::BuildHeldSolvedArrays(run->fixture->staggered_grid(), 1);
+  ASSERT_NE(run->solved, nullptr);
+  ViscositySettings settings;
+  settings.pressure_acceptance.max_volume_error_rate = 1e-11;
+  settings.velocity_solve.tolerance = 1e-12;
+
+  // The dense reference's two steps: the second from the velocity and the blob pressure of the first.
+  const CoupledTermsReference first_reference =
+      BuildCoupledTermsReference({.viscosity = kViscosity, .is_open_twin = true});
+  const std::optional<DenseStepResult> first_dense = SolveStepThroughPressure(first_reference);
+  ASSERT_TRUE(first_dense.has_value());
+  CoupledTermsReference second_reference = first_reference;
+  second_reference.velocity_before = first_dense->velocity;
+  second_reference.carried_pressure[kPressureBlob] = first_dense->pressure[kPressureBlob];
+  const std::optional<DenseStepResult> second_dense = SolveStepThroughPressure(second_reference);
+  ASSERT_TRUE(second_dense.has_value());
+
+  const std::expected<std::vector<ViscosityResult>, ViscosityFailure> results =
+      testing::RunViscousSceneSteps(*run->fixture, *run->solved, 2, settings);
+  ASSERT_TRUE(results.has_value());
+  ASSERT_EQ(results->size(), 2U);
+  PrintCounts("two steps of the blob scene", *results);
+  const double second_blob_pressure = run->solved->arrays.sealed_gas_pressure[0];
+  const double pressure_scale = FindLargestAbsolutePressure(second_dense->pressure);
+  // The scene's blob holds the first step's pressure, the one the second step started from: the dense first step's
+  // within the bound, and far from the 30 Pa it carried at the start.
+  const double carried_pressure = run->fixture->scene->sealed_gas_blobs[0].pressure_above_atmosphere;
+  EXPECT_NEAR(carried_pressure, first_dense->pressure[kPressureBlob], 1e-8 * pressure_scale);
+  EXPECT_GT(std::abs(carried_pressure - first_reference.carried_pressure[kPressureBlob]), 1.0);
+  EXPECT_EQ(run->fixture->scene->equations.sealed_gas_blob_count, 1U);
+  EXPECT_NEAR(second_blob_pressure, second_dense->pressure[kPressureBlob], 1e-8 * pressure_scale);
+  for (int cell_number = 1; cell_number < 8; ++cell_number) {
+    const grid::CellCoord coord = {.x = cell_number % 2, .y = (cell_number / 2) % 2, .z = cell_number / 4};
+    const grid::GridTables tables = run->fixture->staggered_grid().tables(RunOn::kCpu);
+    const grid::CellPlaceIndex cell = grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, coord));
+    ASSERT_NE(cell.value, grid::kNoIndex);
+    EXPECT_NEAR(
+        run->solved->arrays.pressure->data()[cell.value],
+        second_dense->pressure[static_cast<std::size_t>(cell_number - 1)],
+        1e-8 * pressure_scale
+    ) << "cell "
+      << cell_number;
+  }
+}
+
+// A step start with a carried pressure that does not hold one value for each blob of the scene is kBadInput, and
+// changes nothing: the scene's blob keeps its pressure.
+TEST(RunViscousSceneSteps, CarriedPressureOfAnotherSize_IsBadInput) {
+  testing::CoupledTermsSceneSettings scene_settings;
+  scene_settings.has_near_material_face = false;
+  scene_settings.has_free_solid = false;
+  const std::unique_ptr<JointRun> run = BuildRunOfFixture(BuildRatePointFixture(scene_settings));
+  ASSERT_NE(run, nullptr);
+  const double blob_pressure_before = run->fixture->scene->sealed_gas_blobs[0].pressure_above_atmosphere;
+  const std::array<double, 2> two_values = {1.0, 2.0};
+  const std::expected<void, ViscosityFailure> started = testing::ApplyStepStart(*run->fixture, nullptr, two_values);
+  ASSERT_FALSE(started.has_value());
+  EXPECT_EQ(started.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(run->fixture->scene->sealed_gas_blobs[0].pressure_above_atmosphere, blob_pressure_before);
 }
 
 // The linear shear u_x = z between a fixed base and the plate at 1 m/s, n 16, ratio 1, dt 0.005, 10 steps, the liquid

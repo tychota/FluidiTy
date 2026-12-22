@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -122,6 +123,21 @@ std::vector<std::uint64_t> BuildEntryBytes(const std::vector<MemoryEstimateEntry
     bytes.push_back(entry.given_count * entry.bytes_each * entry.copies);
   }
   return bytes;
+}
+
+// The blob vectors are kSealedGasBlobVectors arrays of max_sealed_gas_blobs values each, so that pressure's blob forms
+// take each as a whole Buffer.
+TEST(BuildViscosityBuffers, SealedGasBlobVectors_AreOneArrayForEachVector) {
+  const ViscosityBufferSettings settings = BuildTenBlockSettings();
+  std::expected<RunMemory, BufferError> block = BuildCpuBlock(ComputeViscosityBufferBytes(settings));
+  ASSERT_TRUE(block.has_value());
+  std::expected<ViscosityBuffers, ViscosityFailure> built = BuildViscosityBuffers(settings, *block, *block);
+  ASSERT_TRUE(built.has_value());
+  const std::vector<Buffer<double>>& vectors = built->arrays().sealed_gas_blob_vectors;
+  ASSERT_EQ(vectors.size(), static_cast<std::size_t>(kSealedGasBlobVectors));
+  for (const Buffer<double>& vector : vectors) {
+    EXPECT_EQ(vector.size(), settings.max_sealed_gas_blobs);
+  }
 }
 
 TEST(BuildViscosityBuffers, MaxLoadedBlocksAboveZero_IsSolveInBatchesNotSupported) {
@@ -404,7 +420,10 @@ TEST(BuildViscosityBuffers, NoSolidsOrGas_BuildsEmptyArrays) {
   std::expected<ViscosityBuffers, ViscosityFailure> built = BuildViscosityBuffers(settings, *block, *block);
   ASSERT_TRUE(built.has_value());
   EXPECT_EQ(block->unused_bytes(), 0U);
-  EXPECT_EQ(built->arrays().sealed_gas_blob_vectors.size(), 0U);
+  ASSERT_EQ(built->arrays().sealed_gas_blob_vectors.size(), static_cast<std::size_t>(kSealedGasBlobVectors));
+  EXPECT_TRUE(std::ranges::all_of(built->arrays().sealed_gas_blob_vectors, [](const Buffer<double>& vector) {
+    return vector.size() == 0;
+  }));
   EXPECT_EQ(built->arrays().push_on_solids.size(), 0U);
   EXPECT_EQ(built->arrays().push_on_solids_cpu.size(), 0U);
   EXPECT_EQ(built->arrays().solid_push_partials.size(), 0U);

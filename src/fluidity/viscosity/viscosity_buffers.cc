@@ -62,6 +62,17 @@ class PieceTaker {
     return TakeBufferFrom<Value>(run_on_, count, run_memory_);
   }
 
+  // `kCount` arrays of `count` values each, on the run's processor, each its own piece.
+  template <BufferValue Value, int kCount>
+  std::vector<Buffer<Value>> TakeManyBuffers(std::uint64_t count) {
+    std::vector<Buffer<Value>> taken;
+    taken.reserve(static_cast<std::size_t>(kCount));
+    for (int index = 0; index < kCount; ++index) {
+      taken.push_back(TakeBuffer<Value>(count));
+    }
+    return taken;
+  }
+
   // An array of `count` values in CPU memory.
   template <BufferValue Value>
   Buffer<Value> TakeCpuBuffer(std::uint64_t count) {
@@ -269,8 +280,7 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
   arrays.scaled_error = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
   arrays.direction = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
   arrays.operator_output = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
-  arrays.sealed_gas_blob_vectors =
-      taker.TakeBuffer<double>(std::uint64_t{settings.max_sealed_gas_blobs} * kSealedGasBlobVectors);
+  arrays.sealed_gas_blob_vectors = taker.TakeManyBuffers<double, kSealedGasBlobVectors>(settings.max_sealed_gas_blobs);
   arrays.material_face_vectors =
       taker.TakeBuffer<double>(std::uint64_t{settings.max_material_faces} * kMaterialFaceVectors);
   arrays.material_face_words = taker.TakeBuffer<MaterialFaceWords>(settings.max_material_faces);

@@ -83,6 +83,7 @@ std::optional<HeldBuffers> BuildHeldBuffers(const grid::StaggeredGrid& staggered
       .max_cell_count = cell_count,
       .max_rate_point_count = point_count,
       .max_coefficient_count = coefficient_count,
+      .max_sealed_gas_blobs = limits.max_sealed_gas_blobs,
       .max_solids = limits.max_solids,
       .max_ingredients = limits.max_ingredients,
   };
@@ -165,6 +166,11 @@ std::expected<void, ViscosityFailure> ApplyStepStart(
     std::span<const double> last_sealed_gas_pressure
 ) {
   ViscousScene& scene = *fixture.scene;
+  const bool is_carry_the_wrong_size =
+      !last_sealed_gas_pressure.empty() && last_sealed_gas_pressure.size() != scene.sealed_gas_blobs.size();
+  if (is_carry_the_wrong_size) {
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kBadInput});
+  }
   grid::FaceValues<double>& velocity_before_pressure = fixture.velocity_before_pressure();
   const std::size_t face_place_count =
       std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
@@ -183,7 +189,7 @@ std::expected<void, ViscosityFailure> ApplyStepStart(
   inputs.blocking_material_faces = std::span<const pressure::BlockingMaterialFace>(scene.blocking_faces);
   if (scene.sealed_gas_blob_of_cell.has_value() && scene.gas_pressure_above_background.has_value()) {
     // The carried pressure of each blob is the one the step before solved.
-    for (std::size_t blob = 0; blob < last_sealed_gas_pressure.size() && blob < scene.sealed_gas_blobs.size(); ++blob) {
+    for (std::size_t blob = 0; blob < last_sealed_gas_pressure.size(); ++blob) {
       scene.sealed_gas_blobs[blob].pressure_above_atmosphere = last_sealed_gas_pressure[blob];
     }
     inputs.sealed_gas_blobs = std::span<const pressure::SealedGasBlob>(scene.sealed_gas_blobs);
