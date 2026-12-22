@@ -1,0 +1,35 @@
+reference/viscosity/fitted_change.py
+  s_3c9d154010e85d::t_66e3753c6a8cac 1-369
+reference/viscosity/fitted_change_test.py
+  s_3c9d154010e85d::t_591ca374f2837d 1-81
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_c42d3ecc053ebe 4,30-35
+src/fluidity/viscosity/fitted_change.h
+  s_3c9d154010e85d::t_5f192657d1868b 1-297
+src/fluidity/viscosity/fitted_change.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_f71a423646de43 1-49
+src/fluidity/viscosity/fitted_change.test.cc
+  s_3c9d154010e85d::t_5e563b6d3ad50a 1-250
+tests/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_84fcc002f1f925 14-29
+tests/viscosity/data/fitted_change_cases.txt
+  s_3c9d154010e85d::t_1d155a6bdfd7f8 1-40
+tests/viscosity/fitted_change_reference.test.cc
+  s_3c9d154010e85d::t_70c4a190e57a6c 1-177
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f4e594ccacf9f9702995ff57c419531111645d48",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
