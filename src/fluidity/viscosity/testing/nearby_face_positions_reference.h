@@ -20,7 +20,7 @@
 //   offset in eighths    8 (x_f - x_p) / h on one axis, a whole number; x_f the face piece centre, x_p the cell centre
 //   window               the offsets that count: -12 < offset <= 12 eighths (-6 < . <= 6 quarters) on each axis, so the
 //                        low end is open and the high end is closed
-// Owns:    NearbyFaceRule, NearbyFacePositionReference, BuildNearbyFacePositionsReference,
+// Owns:    WindowLowEnd, NearbyFaceRule, NearbyFacePositionReference, BuildNearbyFacePositionsReference,
 //          FindNearbyFaceListDifference
 // Uses:    CPU-only guard (base/cpu_only.h), Axis, GeometricGrid, GeometricFacePiece, CellId, FacePieceId,
 // FacePlaceIndex,
@@ -48,14 +48,18 @@
 
 namespace fluidity::viscosity {
 
+// Whether the low end of the window is part of it. The rule leaves it out.
+enum class WindowLowEnd : std::uint8_t {
+  kOpen,  // -12 < offset in eighths: the rule.
+  kClosed,  // -12 <= offset in eighths: a window closed at both ends.
+};
+
 // The two choices of the rule that a wrong search could make differently. The default is the rule of the design.
 struct NearbyFaceRule {
   // How many size levels a face piece's size level may differ from the cell's: 1 is the rule (minus 1, the same, plus
   // 1), 0 keeps the same size level only, 2 also lists two size levels away.
   int size_level_reach = 1;
-  // True closes the low end of the window, -12 <= offset in eighths, as a window closed at both ends does; false is the
-  // rule.
-  bool is_low_end_closed = false;
+  WindowLowEnd window_low_end = WindowLowEnd::kOpen;
 };
 
 // One candidate face piece with its offset from the cell centre.
@@ -83,9 +87,9 @@ struct NearbyFacePositionReference {
 // Example: a cell of one size level in a box of cells, on X, lists the 3 x 3 x 3 faces around it; its own two X sides
 //   come first, at offsets (-4, 0, 0) and (4, 0, 0).
 // Requires: `cell` is active in `checker`, and `tables` is the grid built from the same list; rule.size_level_reach is
-//   0, 1 or 2. Otherwise the calling test fails (an inactive cell gives an empty result).
-// Fails: a kept piece with no place in `tables` fails the calling test and is left out; so does a face piece of a
-//   touching cell whose offset is no whole number of eighths, which a reach of 3 or more could give.
+//   0, 1 or 2. Otherwise the calling test fails and the result is empty (so does an inactive cell).
+// Fails: a kept piece with no place in `tables` fails the calling test and is left out; so does a face piece whose
+//   offset is no whole number of eighths, which no piece of a valid grid has within a reach of 2.
 std::vector<NearbyFacePositionReference> BuildNearbyFacePositionsReference(
     const grid::GeometricGrid& checker,
     const grid::GridTables& tables,
@@ -98,7 +102,8 @@ std::vector<NearbyFacePositionReference> BuildNearbyFacePositionsReference(
 //
 // Method: both lists are sorted by place; the answer names the places that only the list has and those that only the
 //   reference has, the second with their offsets in eighths.
-// Example: a list that lacks one face of the reference gives "only in the reference: place 17 offset (12, 0, 4)".
+// Example: a list that lacks one face of the reference gives "only in the reference: place 294 offset (12, 0, 0)";
+//   a list with a face the reference lacks gives "only in the list: place 7".
 // Requires: `list` is a successful result of grid::FindNearbyFaces for the cell the reference was built for.
 // Returns: empty when the sets are equal.
 std::optional<std::string> FindNearbyFaceListDifference(

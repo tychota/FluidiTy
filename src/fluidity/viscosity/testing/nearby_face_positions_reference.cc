@@ -66,12 +66,16 @@ std::vector<NearbyFacePositionReference> BuildNearbyFacePositionsReference(
     ADD_FAILURE() << "BuildNearbyFacePositionsReference needs an active cell";
     return {};
   }
+  if (rule.size_level_reach < 0 || rule.size_level_reach > 2) {
+    ADD_FAILURE() << "BuildNearbyFacePositionsReference needs a size level reach of 0, 1 or 2";
+    return {};
+  }
   const int size_level_count = tables.frame.size_level_count;
   const int cell_size_level = static_cast<int>(grid::ToSizeLevel(cell));
   const grid::UnitBox cell_box = grid::ToUnitBox(cell, size_level_count);
   std::vector<grid::CellId> near_cells = checker.TouchingCells(cell);
   near_cells.push_back(cell);
-  const std::int64_t lowest_offset = rule.is_low_end_closed ? -12 : -11;
+  const std::int64_t lowest_offset = rule.window_low_end == WindowLowEnd::kClosed ? -12 : -11;
 
   std::vector<NearbyFacePositionReference> candidates;
   for (const grid::GeometricFacePiece& piece : checker.FacePieces()) {
@@ -94,6 +98,8 @@ std::vector<NearbyFacePositionReference> BuildNearbyFacePositionsReference(
       const std::int64_t four_differences = 4 * (doubled_centre[index] - doubled_cell_centre);
       if (four_differences % cell_box.width != 0) {
         ADD_FAILURE() << "an offset of face piece " << piece.id.value << " is no whole number of eighths";
+        is_in_window = false;
+        break;
       }
       offset_in_eighths[index] = four_differences / cell_box.width;
       is_in_window = is_in_window && lowest_offset <= offset_in_eighths[index] && offset_in_eighths[index] <= 12;
