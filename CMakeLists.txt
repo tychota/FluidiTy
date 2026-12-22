@@ -79,6 +79,7 @@ add_subdirectory(src/fluidity/grid)
 add_subdirectory(src/fluidity/particles)
 add_subdirectory(src/fluidity/transfer)
 add_subdirectory(src/fluidity/pressure)
+add_subdirectory(src/fluidity/viscosity)
 # Functional tests, after the modules: they link the test libraries that the modules build.
 add_subdirectory(tests)
 
