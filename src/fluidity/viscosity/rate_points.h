@@ -181,13 +181,10 @@ struct RatePointsSnapshot {
   // of weight 0.
   std::vector<FaceCoefficient> coefficients;
   std::vector<double> cell_viscosity;  // Pa s, by cell place of the bound grid; empty when no grid is bound.
-  // The list by face: for each face place of the bound grid, its uses in ascending rate point index.
-  struct PointUse {
-    std::uint32_t point_index = 0;
-    double coefficient = 0;  // 1/m, plain.
-  };
   std::vector<std::uint32_t> first_use_of_face;  // face places + 1 entries: the first use of each face.
-  std::vector<PointUse> point_uses;
+  // The list by face: for each face place of the bound grid, its uses in ascending rate point index. Here the
+  // coefficient of a RatePointUse is plain (1/m, as `coefficients` above), not stored.
+  std::vector<RatePointUse> point_uses;
   // Cell blocks + 1 entries: the points of block b are [first_point_of_block[b], first_point_of_block[b + 1]).
   std::vector<std::uint32_t> first_point_of_block;
 };

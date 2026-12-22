@@ -438,7 +438,7 @@ TEST(BuildRatePoints, ListByFace_HoldsTheUsesOfTheCoefficientsByRatePointIndex) 
   ASSERT_TRUE(snapshot.has_value());
   const std::size_t face_places =
       std::size_t{fixture->staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
-  std::vector<std::vector<RatePointsSnapshot::PointUse>> expected(face_places);
+  std::vector<std::vector<RatePointUse>> expected(face_places);
   for (std::size_t index = 0; index < snapshot->points.size(); ++index) {
     const DeformationRatePoint& point = snapshot->points[index];
     for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {

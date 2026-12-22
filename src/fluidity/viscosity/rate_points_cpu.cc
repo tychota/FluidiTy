@@ -525,7 +525,7 @@ ApplyListByFace(const RatePointInputs& inputs, ViscosityBuffers& buffers, const 
 
 std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inputs, ViscosityBuffers& buffers) {
   // Steps: 1 clear the mark and the counts  2 check the inputs  3 bind the viscosity and write the cell viscosity
-  //        4 the points of every cell, then the list of points by face  5 scale the coefficients, record the counts,
+  //        4 the points of every cell  5 scale the coefficients, then the list of points by face, record the counts,
   //        the step duration and the mark
 
   // Step 1: the mark says "not valid" from the start, so every failure below leaves it 0. No array byte changes.
@@ -565,9 +565,8 @@ std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inp
     return std::unexpected(problem);
   }
 
-  // Step 4: the points of every cell in order, stretch, edge shear and fitted, then the list of points by face. The
-  // failures come by item kind: a stretch failure or too little room at once, then the first edge shear failure, then
-  // the first fitted failure.
+  // Step 4: the points of every cell in order, stretch, edge shear and fitted. The failures come by item kind: a
+  // stretch failure or too little room at once, then the first edge shear failure, then the first fitted failure.
   WrittenCounts written;
   HeldFailures held;
   problem = ApplyPoints(inputs, amounts, buffers, written, held);

@@ -158,8 +158,9 @@ std::expected<void, ViscosityFailure> ComputeMomentumFromVelocity(
   // and the face inertia after the point pass, so neither may be overwritten.
   const bool is_material_or_solid_given = material_face_velocity != nullptr || free_solid_motion != nullptr
       || material_face_momentum != nullptr || free_solid_momentum != nullptr;
-  const bool is_momentum_aliased =
-      momentum.data() == velocity.data() || momentum.data() == buffers.arrays().face_inertia.data();
+  // Two unbound arrays both hold null: that is a grid version problem, found by the checks below, not an alias.
+  const bool is_momentum_aliased = momentum.data() != nullptr
+      && (momentum.data() == velocity.data() || momentum.data() == buffers.arrays().face_inertia.data());
   if (is_material_or_solid_given || is_momentum_aliased) {
     return std::unexpected(BuildFailure(ViscosityError::kBadInput));
   }

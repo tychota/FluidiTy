@@ -31,6 +31,7 @@
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscosity_pass_steps.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -102,11 +103,11 @@ void ApplyField(const RatePointFixture& fixture, Field field, grid::FaceValues<d
 
 // The channel of `layout`: 1 Pa s everywhere, u_x = kShear z given at the closed x ends, and the plate at z 1 moving at
 // kShear m/s. The liquid fills [0, 1] in z and the whole footprint of the grid.
-std::unique_ptr<RatePointFixture> BuildChannel(testing::SceneLayout layout) {
+std::unique_ptr<RatePointFixture> BuildChannel(testing::SceneLayout layout, int cells_across_height = 8) {
   return BuildRatePointFixture(
       testing::ShearChannelSettings{
           .layout = layout,
-          .n = 8,
+          .n = cells_across_height,
           .top_speed = kShear,
           .profile = [](double height) {
             return kShear * height;
@@ -185,9 +186,10 @@ void CheckRigidMotionLosesNoPower(testing::SceneLayout layout, bool is_rotation)
   const std::expected<double, ViscosityFailure> power =
       ComputePowerLostToViscosity(fixture->buffers(), velocity->values);
   ASSERT_TRUE(power.has_value());
-  // A wrong rate would be 10 1/s or more over the liquid's 0.125 m3 at 1 Pa s: tens of W. Round-off gives 1e-20.
+  // A wrong rate would be 10 1/s or more over the liquid's 0.125 m3 at 1 Pa s: tens of W. Measured round-off is about
+  // 1e-32 W for both motions; the bound 1e-24 W stands for an RMS rate error of about 1e-12 1/s over that volume.
   EXPECT_GE(*power, 0.0);
-  EXPECT_LT(*power, 1e-18);
+  EXPECT_LT(*power, 1e-24);
 }
 
 TEST(ComputePowerLostToViscosity, RigidTranslationOfALiquidBlock_IsZero) {
@@ -235,6 +237,55 @@ TEST(ComputePowerLostToViscosity, PartialsPerBlockThenTree_NotOneSumInPlaceOrder
   const std::expected<double, ViscosityFailure> power = ComputePowerLostToViscosity(buffers, velocity->values);
   ASSERT_TRUE(power.has_value());
   EXPECT_EQ(*power, 10000000000000002.0);
+}
+
+TEST(ComputePowerLostToViscosity, FourBlockPartialsAddedByTheTree_NotByARunningSum) {
+  // The channel at n 16 has 4 cell blocks. One rate point in each, weight 1 kg m2/s, step duration 1 s, stored
+  // coefficient 1 on one face: the powers are 1e16, 0, 1 and 1 W. The tree adds (1e16 + 0) + (1 + 1) = 1e16 + 2, which
+  // is a double. A running sum over the blocks gives ((1e16 + 0) + 1) + 1 = 1e16 (ties to even, twice).
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize, 16);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ViscosityBuffers& buffers = fixture->buffers();
+  ViscosityArrays& arrays = buffers.arrays();
+  ASSERT_EQ(buffers.arrays().cell_viscosity.block_count(), 4U);
+  const std::array<std::uint32_t, 4> face_of_block = {0, 2, 1, 1};
+  for (std::int32_t block = 0; block < 4; ++block) {
+    arrays.points.data()[block] = {
+        .kind = RatePointKind::kStretch,
+        .first_axis = Axis::kX,
+        .second_axis = Axis::kX,
+        .cell = grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 4 * block}),
+        .first_coefficient = block,
+        .coefficient_count = 1,
+        .point_weight = 1.0,
+        .rate_from_solids = 0.0,
+    };
+    arrays.coefficients.data()[block] = {
+        .face_piece_index = {.value = face_of_block[static_cast<std::size_t>(block)]},
+        .coefficient = 1.0,
+    };
+    arrays.first_point_of_block.data()[block] = static_cast<std::uint32_t>(block);
+  }
+  arrays.first_point_of_block.data()[4] = 4;
+  buffers.set_rate_point_counts(4, 4);
+  buffers.set_rate_point_step_duration(1.0);
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value());
+  velocity->values.data()[0] = 1.0e8;
+  velocity->values.data()[1] = 1.0;
+  const std::expected<double, ViscosityFailure> power = ComputePowerLostToViscosity(buffers, velocity->values);
+  ASSERT_TRUE(power.has_value());
+  EXPECT_EQ(*power, 10000000000000002.0);
+}
+
+TEST(FindBlockOfPoint, EmptyAndNonEmptyBlocks_FindsTheLastBlockWhoseFirstPointIsAtOrBelow) {
+  // The header's example, 4 blocks: blocks 0 and 2 hold no point, block 1 holds points 0 to 2, block 3 holds 3 and 4.
+  const std::array<std::uint32_t, 5> first_point_of_block = {0, 0, 3, 3, 5};
+  const std::array<std::uint32_t, 5> expected_block = {1, 1, 1, 3, 3};
+  for (std::uint32_t point = 0; point < 5; ++point) {
+    EXPECT_EQ(FindBlockOfPoint(first_point_of_block.data(), 4, point), expected_block[point]) << "point " << point;
+  }
 }
 
 TEST(ComputePowerLostToViscosity, PartialOfABlockWithNoPoint_IsZero) {
@@ -327,7 +378,7 @@ std::vector<double> ComputeExpectedMomentum(
     }
     double drag = 0.0;
     for (std::uint32_t use = snapshot.first_use_of_face[face]; use < snapshot.first_use_of_face[face + 1]; ++use) {
-      const RatePointsSnapshot::PointUse& point_use = snapshot.point_uses[use];
+      const RatePointUse& point_use = snapshot.point_uses[use];
       drag += snapshot.points[point_use.point_index].point_weight * point_use.coefficient
           * plain_rate[point_use.point_index];
     }
@@ -714,6 +765,29 @@ TEST(ViscosityPasses, ArrayBoundToNoGrid_IsWrongGridVersion) {
       ViscosityError::kWrongGridVersion
   );
   buffers.arrays().face_inertia = std::move(moved);
+}
+
+TEST(ViscosityPasses, VelocityAndMomentumBoundToNoGrid_IsWrongGridVersionNotBadInput) {
+  // Two unbound arrays both hold a null pointer: that is not an alias.
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  const grid::FaceValues<double> unbound_velocity;
+  grid::FaceValues<double> unbound_momentum;
+  EXPECT_EQ(
+      ComputeMomentumFromVelocity(
+          fixture->buffers(),
+          unbound_velocity,
+          nullptr,
+          nullptr,
+          unbound_momentum,
+          nullptr,
+          nullptr
+      )
+          .error()
+          .error,
+      ViscosityError::kWrongGridVersion
+  );
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
