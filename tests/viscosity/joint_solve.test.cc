@@ -492,14 +492,17 @@ TEST(JointSolve, LinearShearSizeChange_StaysNearTheProfile) {
   CheckLinearShearDigests("linear_shear_size_change", *stepped.run);
 }
 
-// The longer channel of the size change layout, 16 cells along x (1 m): the faces farther than kFitReach from both x
+// The longer channel of the size change layout, 16 cells along x (1 m): the faces farther than kEndReach from both x
 // ends. The fit of a rate point reads the faces within 1.5 cell widths, and the widest cell is 2/16 m, so the wall
-// reaches 3/16 m; the face sits on the cell edge of a point, one more cell width of 2/16 m: kFitReach is 5/16 m.
+// reaches 3/16 m; the face sits on the cell edge of a point, one more cell width of 2/16 m: kEndReach is 5/16 m.
 constexpr int kLongChannelCellCount = 16;
-constexpr double kFitReach = 5.0 / kShearCellCount;  // m.
+constexpr double kEndReach = 5.0 / kShearCellCount;  // m, the distance from an x end that the end effects reach.
 // The error there is 1.7e-3 m/s (measured) and it is not an end effect: it is a checkerboard of the z faces on the size
-// change at z 0.5 (alternating sign from cell to cell, the same at every x between the ends), where the fit meets cells
-// of two widths. The bound is 2.5e-3 relative to the plate speed; the same-size channel has no such error.
+// change at z 0.5 (alternating sign from cell to cell, the same at every x between the ends). It is not the fit: every
+// interior rate is exact for u = z. The cause is that the sum of weight x coefficient x stress at a face does not
+// vanish where edge points meet fitted points, so a constant stress still gives a force near the size change. That is a
+// property of the design's method, kept for the owner (Rulings 86 and 88). The bound is 2.5e-3 relative to the plate
+// speed; the same-size channel has no such error.
 constexpr double kSizeChangeInteriorBound = 2.5e-3;
 
 TEST(JointSolve, LinearShearSizeChange_InteriorStaysAtTheProfile) {
@@ -508,12 +511,12 @@ TEST(JointSolve, LinearShearSizeChange_InteriorStaysAtTheProfile) {
   ASSERT_NE(stepped.run, nullptr);
   const double length = static_cast<double>(kLongChannelCellCount) / kShearCellCount;
   const auto is_interior = [length](Vec3 position) {
-    return position.x > kFitReach && position.x < length - kFitReach;
+    return position.x > kEndReach && position.x < length - kEndReach;
   };
   const double interior_error = ComputeLargestVelocityErrorOver(*stepped.run, ComputeLinearShearVelocity, is_interior);
   const double whole_error = ComputeLargestVelocityError(*stepped.run, ComputeLinearShearVelocity);
   std::cout << "linear shear, size change, long: largest velocity error " << whole_error << " m/s over the field, "
-            << interior_error << " m/s beyond " << kFitReach << " m of both x ends\n";
+            << interior_error << " m/s beyond " << kEndReach << " m of both x ends\n";
   EXPECT_LT(interior_error, kSizeChangeInteriorBound * kTopSpeed);
   EXPECT_LT(whole_error, kSizeChangeShearBound * kTopSpeed);
 }

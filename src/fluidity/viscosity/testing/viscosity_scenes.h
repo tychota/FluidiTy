@@ -76,10 +76,12 @@ enum class SceneLayout : std::uint8_t {
 // Grid: kSameSize 2 x 2 x n cells of 1/n m over [0, 2/n]^2 x [0, 1]; kSizeChange the cells of SceneLayout over
 //   [0, 4/n]^2 x [0, 1]; `x_cell_count` lengthens x. Liquid: 1000 kg/m3, viscosity 1 Pa s below z 0.5 and `ratio` Pa s
 //   above, no gravity.
-// Solids: 1 the domain box, its x and y sides closed, bottom and top open, slip length +infinity; 2 the base, a fixed
-//   contact::Box that fills z in [-0.25, 0] and runs past the domain in x and y, slip length `base_slip_length`; 3 the
-//   plate, a driven contact::FlatSolid at z 1 (normal -z) that moves +x at `top_speed`, slip length
-//   `plate_slip_length`.
+// Solids, with `ends_stick` false: 1 the domain box, its x and y sides closed, bottom and top open, slip length
+//   +infinity; 2 the base, a fixed contact::Box that fills z in [-0.25, 0] and runs past the domain in x and y, slip
+//   length `base_slip_length`; 3 the plate, a driven contact::FlatSolid at z 1 (normal -z) that moves +x at
+//   `top_speed`, slip length `plate_slip_length`. With `ends_stick` true the numbering is that of the member comment:
+//   the domain box closes only its x sides at slip length 0, solids 3 and 4 close the y sides, and the plate is
+//   solid 5.
 // The X faces at both x ends, which the domain box closes, are given at `profile` evaluated at the face's centre height
 //   (the velocity before pressure and the geometry's solid normal velocity). Every other velocity is 0.
 struct ShearChannelSettings {
