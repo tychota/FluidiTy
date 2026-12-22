@@ -79,9 +79,8 @@ std::expected<void, ViscosityFailure> CheckViscosityBufferCounts(const Viscosity
 }
 
 std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBufferSettings& settings) {
-  std::vector<MemoryEstimateEntry> estimate;
   if (!CheckViscosityBufferCounts(settings).has_value()) {
-    return estimate;
+    return {};
   }
   const auto cells = static_cast<std::uint64_t>(settings.max_cell_count);
   const auto faces = static_cast<std::uint64_t>(settings.max_face_count);
@@ -90,75 +89,76 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
   const std::uint64_t blocks = cells / kCellPlacesInBlock;
   constexpr std::uint32_t kDoubleBytes = kElementBytes<double>;
 
-  // Step 1: the cell arrays.
-  estimate.push_back(BuildEntry("viscosity: cell viscosity", cells, kDoubleBytes));
-  estimate.push_back(BuildEntry("viscosity: cell vectors", cells, kDoubleBytes, 3));
-  estimate.push_back(BuildEntry("viscosity: kept directions", cells, kDoubleBytes, kKeptDirectionCount));
-  estimate.push_back(BuildEntry("viscosity: kept responses", cells, kDoubleBytes, kKeptDirectionCount));
+  std::vector<MemoryEstimateEntry> estimate = {
+      // Step 1: the cell arrays.
+      BuildEntry("viscosity: cell viscosity", cells, kDoubleBytes),
+      BuildEntry("viscosity: cell vectors", cells, kDoubleBytes, 3),
+      BuildEntry("viscosity: kept directions", cells, kDoubleBytes, kKeptDirectionCount),
+      BuildEntry("viscosity: kept responses", cells, kDoubleBytes, kKeptDirectionCount),
 
-  // Step 2: the rate points and the two lists of coefficients, by rate point and by face.
-  estimate.push_back(BuildEntry("viscosity: rate points", points, kElementBytes<DeformationRatePoint>));
-  estimate.push_back(BuildEntry("viscosity: coefficients", coefficients, kElementBytes<FaceCoefficient>));
-  estimate.push_back(BuildEntry("viscosity: point uses", coefficients, kElementBytes<RatePointUse>));
-  estimate.push_back(BuildEntry("viscosity: first use of face", faces + 1, kElementBytes<std::uint32_t>));
-  estimate.push_back(BuildEntry("viscosity: grouping destination", coefficients, kElementBytes<std::uint32_t>));
-  estimate.push_back(BuildEntry("viscosity: grouping item order", coefficients, kElementBytes<std::uint32_t>));
-  estimate.push_back(BuildEntry("viscosity: rate point rates", points, kDoubleBytes));
-  estimate.push_back(BuildEntry("viscosity: first point of block", blocks + 1, kElementBytes<std::uint32_t>));
+      // Step 2: the rate points and the two lists of coefficients, by rate point and by face.
+      BuildEntry("viscosity: rate points", points, kElementBytes<DeformationRatePoint>),
+      BuildEntry("viscosity: coefficients", coefficients, kElementBytes<FaceCoefficient>),
+      BuildEntry("viscosity: point uses", coefficients, kElementBytes<RatePointUse>),
+      BuildEntry("viscosity: first use of face", faces + 1, kElementBytes<std::uint32_t>),
+      BuildEntry("viscosity: grouping destination", coefficients, kElementBytes<std::uint32_t>),
+      BuildEntry("viscosity: grouping item order", coefficients, kElementBytes<std::uint32_t>),
+      BuildEntry("viscosity: rate point rates", points, kDoubleBytes),
+      BuildEntry("viscosity: first point of block", blocks + 1, kElementBytes<std::uint32_t>),
 
-  // Step 3: the face arrays. Face inertia is the output of pressure's ComputeFaceInertia; the other eight are the
-  // vectors of the velocity solve.
-  estimate.push_back(BuildEntry("viscosity: face inertia", faces, kDoubleBytes));
-  estimate.push_back(BuildEntry("viscosity: face vectors", faces, kDoubleBytes, 8));
+      // Step 3: the face arrays. Face inertia is the output of pressure's ComputeFaceInertia; the other eight are the
+      // vectors of the velocity solve.
+      BuildEntry("viscosity: face inertia", faces, kDoubleBytes),
+      BuildEntry("viscosity: face vectors", faces, kDoubleBytes, 8),
 
-  // Step 4: the arrays of sealed gas blobs, material faces and free solids.
-  estimate.push_back(BuildEntry(
-      "viscosity: sealed gas blob vectors",
-      std::uint64_t{settings.max_sealed_gas_blobs} * kSealedGasBlobVectors,
-      kDoubleBytes
-  ));
-  estimate.push_back(BuildEntry(
-      "viscosity: material face vectors",
-      std::uint64_t{settings.max_material_faces} * kMaterialFaceVectors,
-      kDoubleBytes
-  ));
-  estimate.push_back(
-      BuildEntry("viscosity: material face words", settings.max_material_faces, kElementBytes<MaterialFaceWords>)
-  );
-  estimate.push_back(BuildEntry(
-      "viscosity: free solid vectors",
-      std::uint64_t{settings.max_free_solids} * kFreeSolidVectors,
-      kDoubleBytes
-  ));
-  estimate.push_back(BuildEntry(
-      "viscosity: free solid blocks and factors",
-      std::uint64_t{settings.max_free_solids} * kFreeSolidBlockLength,
-      kDoubleBytes,
-      2
-  ));
+      // Step 4: the arrays of sealed gas blobs, material faces and free solids.
+      BuildEntry(
+          "viscosity: sealed gas blob vectors",
+          std::uint64_t{settings.max_sealed_gas_blobs} * kSealedGasBlobVectors,
+          kDoubleBytes
+      ),
+      BuildEntry(
+          "viscosity: material face vectors",
+          std::uint64_t{settings.max_material_faces} * kMaterialFaceVectors,
+          kDoubleBytes
+      ),
+      BuildEntry("viscosity: material face words", settings.max_material_faces, kElementBytes<MaterialFaceWords>),
+      BuildEntry(
+          "viscosity: free solid vectors",
+          std::uint64_t{settings.max_free_solids} * kFreeSolidVectors,
+          kDoubleBytes
+      ),
+      BuildEntry(
+          "viscosity: free solid blocks and factors",
+          std::uint64_t{settings.max_free_solids} * kFreeSolidBlockLength,
+          kDoubleBytes,
+          2
+      ),
 
-  // Step 5: the solid at each rate point and the push on the solids.
-  estimate.push_back(BuildEntry("viscosity: solid index of rate points", points, kElementBytes<std::int32_t>));
-  estimate.push_back(BuildEntry("viscosity: solid point coefficients", points * kSolidPointValues, kDoubleBytes));
-  estimate.push_back(
-      BuildEntry("viscosity: solid viscous push partials", blocks * settings.max_solids * kPushValues, kDoubleBytes)
-  );
-  estimate.push_back(
-      BuildEntry("viscosity: viscous push on solids", std::uint64_t{settings.max_solids} * kPushValues, kDoubleBytes)
-  );
-  estimate.push_back(BuildEntry(
-      "viscosity: viscous push on solids, CPU copy",
-      std::uint64_t{settings.max_solids} * kPushValues,
-      kDoubleBytes,
-      1,
-      MemoryWhere::kCpu
-  ));
+      // Step 5: the solid at each rate point and the push on the solids.
+      BuildEntry("viscosity: solid index of rate points", points, kElementBytes<std::int32_t>),
+      BuildEntry("viscosity: solid point coefficients", points * kSolidPointValues, kDoubleBytes),
+      BuildEntry("viscosity: solid viscous push partials", blocks * settings.max_solids * kPushValues, kDoubleBytes),
+      BuildEntry("viscosity: viscous push on solids", std::uint64_t{settings.max_solids} * kPushValues, kDoubleBytes),
+      BuildEntry(
+          "viscosity: viscous push on solids, CPU copy",
+          std::uint64_t{settings.max_solids} * kPushValues,
+          kDoubleBytes,
+          1,
+          MemoryWhere::kCpu
+      ),
+  };
 
   // Step 6: the work arrays of the GPU build and the status record, on the GPU only.
   if (settings.run_on == RunOn::kGpu) {
-    estimate.push_back(BuildEntry("viscosity: first point of cell", cells + 1, kElementBytes<std::uint32_t>));
-    estimate.push_back(BuildEntry("viscosity: first coefficient of cell", cells + 1, kElementBytes<std::uint32_t>));
-    estimate.push_back(BuildEntry("viscosity: status record", 1, kElementBytes<ViscosityStatusRecord>));
+    const std::vector<MemoryEstimateEntry> gpu_entries = {
+        BuildEntry("viscosity: first point of cell", cells + 1, kElementBytes<std::uint32_t>),
+        BuildEntry("viscosity: first coefficient of cell", cells + 1, kElementBytes<std::uint32_t>),
+        BuildEntry("viscosity: status record", 1, kElementBytes<ViscosityStatusRecord>),
+    };
+    for (const MemoryEstimateEntry& entry : gpu_entries) {
+      estimate.push_back(entry);
+    }
   }
 
   // Step 7: the sum buffers and the order buffers, each one piece of the bytes the base module states. The sums run
@@ -166,14 +166,17 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
   const SumBuffersSize sum_size = ComputeSumBuffersSize(settings.run_on);
   const OrderBuffersSize order_size = ComputeOrderBuffersSize(settings.run_on);
   const std::uint64_t order_item_count = coefficients > faces ? coefficients : faces;
-  estimate.push_back(
-      BuildEntry("viscosity: sum buffers", (std::uint64_t{sum_size.bytes_per_item} * blocks) + sum_size.fixed_bytes, 1)
-  );
-  estimate.push_back(BuildEntry(
-      "viscosity: order buffers",
-      (std::uint64_t{order_size.bytes_per_item} * order_item_count) + order_size.fixed_bytes,
-      1
-  ));
+  const std::vector<MemoryEstimateEntry> buffer_entries = {
+      BuildEntry("viscosity: sum buffers", (std::uint64_t{sum_size.bytes_per_item} * blocks) + sum_size.fixed_bytes, 1),
+      BuildEntry(
+          "viscosity: order buffers",
+          (std::uint64_t{order_size.bytes_per_item} * order_item_count) + order_size.fixed_bytes,
+          1
+      ),
+  };
+  for (const MemoryEstimateEntry& entry : buffer_entries) {
+    estimate.push_back(entry);
+  }
   return estimate;
 }
 
