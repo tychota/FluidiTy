@@ -2,6 +2,7 @@ fluidity_add_headers(
   deformation_rate.h
   failure_mapping.h
   fitted_change.h
+  pressure_failure_mapping.h
   rate_point_build_steps.h
   rate_point_steps.h
   rate_points.h
@@ -46,6 +47,11 @@ set_source_files_properties(
 )
 
 fluidity_add_test(viscosity_failure_mapping_test SOURCES failure_mapping.test.cc LABEL cpu)
+fluidity_add_test(
+  viscosity_pressure_failure_mapping_test
+  SOURCES pressure_failure_mapping.test.cc
+  LABEL cpu
+)
 fluidity_add_test(viscosity_error_message_test SOURCES viscosity_error_message.test.cc LABEL cpu)
 fluidity_add_test(
   viscosity_error_shared_gpu_compile_test
