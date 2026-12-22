@@ -89,8 +89,10 @@ TEST(ViscosityCapability, NoFlagOrNoViscousIngredient_Runs) {
 // ---- The step's rule for the flags, written out --------------------------------------------------------------
 //
 // This is 5.7, "How the step fills the flags", on a hand scene. The step itself is a later module; nothing here is
-// production code. Coordinates are world metres. A scene holds blocks of viscous cells, each block a box of cells of
-// one width with its face planes at its low corner plus whole cell widths.
+// production code. Coordinates are world metres. A scene holds boxes of viscous cells, each a ViscousLiquidBox of
+// cells of one width. The face planes of a box are at its low corner plus whole cell widths, so each box must start on
+// the planes of its own width counted from the grid origin, as the boxes of a size level do (5.7 counts from the grid
+// origin; the hand scenes carry no grid origin, so the low corner stands for it).
 
 using Triple = std::array<double, 3>;
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
@@ -107,7 +109,7 @@ struct HandSolid {
 };
 
 // Cells of viscous liquid: the box from low_corner to high_corner, in cells of cell_width.
-struct CellBlock {
+struct ViscousLiquidBox {
   Triple low_corner;
   Triple high_corner;
   double cell_width;
@@ -115,7 +117,7 @@ struct CellBlock {
 
 struct HandScene {
   std::vector<HandSolid> solids;
-  std::vector<CellBlock> blocks;
+  std::vector<ViscousLiquidBox> liquid_boxes;
   bool has_viscous_ingredient = true;
   bool size_change_is_touched = false;  // Given by the scene: it needs cell sizes that this hand scene lacks.
 };
@@ -167,24 +169,23 @@ bool ComputeIsRound(const contact::Solid& solid) {
 // Half the size of the solid's bounding box along each world axis, for the shapes of finite size.
 Triple ComputeWorldHalfExtent(const contact::Solid& solid) {
   const Triple half_size = ToTriple(solid.half_size);
-  Triple half_extent{0, 0, 0};
   if (solid.shape == contact::SolidShape::kSphere) {
     return {half_size[0], half_size[0], half_size[0]};
   }
-  for (int own_index = 0; own_index < 3; ++own_index) {
-    const Triple own_axis = ComputeOwnAxis(solid.pose_at_step_start.axes, own_index);
-    for (std::size_t world_axis = 0; world_axis < 3; ++world_axis) {
-      if (solid.shape == contact::SolidShape::kCylinder && own_index < 2) {
-        continue;  // The round part is added below.
-      }
-      half_extent[world_axis] += std::abs(own_axis[world_axis]) * half_size[static_cast<std::size_t>(own_index)];
-    }
-  }
+  Triple half_extent{0, 0, 0};
   if (solid.shape == contact::SolidShape::kCylinder) {
+    // The round part reaches half_size[0] across the axis, the length half_size[2] along it.
     const Triple axis = ComputeOwnAxis(solid.pose_at_step_start.axes, 2);
     for (std::size_t world_axis = 0; world_axis < 3; ++world_axis) {
       half_extent[world_axis] = half_size[2] * std::abs(axis[world_axis])
           + half_size[0] * std::sqrt(std::max(0.0, 1.0 - axis[world_axis] * axis[world_axis]));
+    }
+    return half_extent;
+  }
+  for (int own_index = 0; own_index < 3; ++own_index) {
+    const Triple own_axis = ComputeOwnAxis(solid.pose_at_step_start.axes, own_index);
+    for (std::size_t world_axis = 0; world_axis < 3; ++world_axis) {
+      half_extent[world_axis] += std::abs(own_axis[world_axis]) * half_size[static_cast<std::size_t>(own_index)];
     }
   }
   return half_extent;
@@ -245,37 +246,38 @@ std::vector<SolidPlane> ComputePlanes(const contact::Solid& solid) {
   return planes;
 }
 
-// The blocks of viscous cells that the plane touches: its position is within kSolidPlaneTolerance x cell_width of
-// the block's extent along its axis, and its face overlaps the block along the other two axes.
-std::vector<const CellBlock*> FindBlocksTouchedBy(const SolidPlane& plane, const HandScene& scene) {
-  std::vector<const CellBlock*> touched;
+// The boxes of viscous cells that the plane touches: its position is within kSolidPlaneTolerance x cell_width of the
+// box's extent along its axis, and its face overlaps the box with a positive area along the other two axes (a face that
+// only meets the box along an edge does not touch it).
+std::vector<const ViscousLiquidBox*> FindLiquidBoxesTouchedBy(const SolidPlane& plane, const HandScene& scene) {
+  std::vector<const ViscousLiquidBox*> touched;
   const auto axis_index = static_cast<std::size_t>(plane.axis);
-  for (const CellBlock& block : scene.blocks) {
-    const double slack = kSolidPlaneTolerance * block.cell_width;
-    bool is_touched = plane.position >= block.low_corner[axis_index] - slack
-        && plane.position <= block.high_corner[axis_index] + slack;
+  for (const ViscousLiquidBox& liquid_box : scene.liquid_boxes) {
+    const double slack = kSolidPlaneTolerance * liquid_box.cell_width;
+    bool is_touched = plane.position >= liquid_box.low_corner[axis_index] - slack
+        && plane.position <= liquid_box.high_corner[axis_index] + slack;
     for (std::size_t other = 0; other < 3; ++other) {
       if (other != axis_index) {
-        is_touched = is_touched && plane.lateral_low[other] < block.high_corner[other]
-            && plane.lateral_high[other] > block.low_corner[other];
+        is_touched = is_touched && plane.lateral_low[other] < liquid_box.high_corner[other]
+            && plane.lateral_high[other] > liquid_box.low_corner[other];
       }
     }
     if (is_touched) {
-      touched.push_back(&block);
+      touched.push_back(&liquid_box);
     }
   }
   return touched;
 }
 
-// true when the plane is off the face planes of the block's cells: t = (p - o) / w has |t - round(t)| > tolerance.
-bool ComputePlaneIsOffCellPlanes(const SolidPlane& plane, const CellBlock& block) {
+// true when the plane is off the face planes of the box's cells: t = (p - o) / w has |t - round(t)| > tolerance.
+bool ComputePlaneIsOffCellPlanes(const SolidPlane& plane, const ViscousLiquidBox& liquid_box) {
   const double cells_from_origin =
-      (plane.position - block.low_corner[static_cast<std::size_t>(plane.axis)]) / block.cell_width;
+      (plane.position - liquid_box.low_corner[static_cast<std::size_t>(plane.axis)]) / liquid_box.cell_width;
   return std::abs(cells_from_origin - std::round(cells_from_origin)) > kSolidPlaneTolerance;
 }
 
-// true when the plane of a flat solid, or a plate with the given reach on each side of it, meets the block.
-bool ComputePlaneMeetsBlock(const contact::Solid& solid, double reach, const CellBlock& block) {
+// true when the plane of a flat solid, or a plate with the given reach on each side of it, meets the box.
+bool ComputePlaneMeetsLiquidBox(const contact::Solid& solid, double reach, const ViscousLiquidBox& liquid_box) {
   const Triple origin = ToTriple(solid.pose_at_step_start.origin);
   const Triple normal = ComputeOwnAxis(solid.pose_at_step_start.axes, 2);
   double lowest = kInfinity;
@@ -284,7 +286,7 @@ bool ComputePlaneMeetsBlock(const contact::Solid& solid, double reach, const Cel
     double distance = 0;
     for (std::size_t axis = 0; axis < 3; ++axis) {
       const bool is_high = ((corner >> axis) % 2) != 0;
-      const double coordinate = is_high ? block.high_corner[axis] : block.low_corner[axis];
+      const double coordinate = is_high ? liquid_box.high_corner[axis] : liquid_box.low_corner[axis];
       distance += (coordinate - origin[axis]) * normal[axis];
     }
     lowest = std::min(lowest, distance);
@@ -293,32 +295,52 @@ bool ComputePlaneMeetsBlock(const contact::Solid& solid, double reach, const Cel
   return lowest <= reach && highest >= -reach;
 }
 
-// true when the bounding box of the solid meets the block (closed).
-bool ComputeBoundsMeetBlock(const contact::Solid& solid, const CellBlock& block) {
+// true when the bounding box of the solid meets the box, closed, with the slack kSolidPlaneTolerance x cell_width
+// that the plane test uses.
+bool ComputeBoundsMeetLiquidBox(const contact::Solid& solid, const ViscousLiquidBox& liquid_box) {
+  const double slack = kSolidPlaneTolerance * liquid_box.cell_width;
   const Triple origin = ToTriple(solid.pose_at_step_start.origin);
   const Triple half_extent = ComputeWorldHalfExtent(solid);
   bool overlaps = true;
   for (std::size_t axis = 0; axis < 3; ++axis) {
-    overlaps = overlaps && origin[axis] - half_extent[axis] <= block.high_corner[axis]
-        && origin[axis] + half_extent[axis] >= block.low_corner[axis];
+    overlaps = overlaps && origin[axis] - half_extent[axis] <= liquid_box.high_corner[axis] + slack
+        && origin[axis] + half_extent[axis] >= liquid_box.low_corner[axis] - slack;
   }
   return overlaps;
 }
 
-// true when the solid touches a cell of viscous liquid. A box, sphere or cylinder is tested by its bounding box,
-// which is generous for a turned one; the hand scenes keep such solids well inside or well outside the liquid.
+// true when the solid touches the box of viscous cells. A box, sphere or cylinder is tested by its bounding box: exact
+// for an aligned box, a superset for a round or turned solid (the step uses the cells that the surface reaches). The
+// hand scenes keep such solids well inside or well outside the liquid.
+bool ComputeSolidTouchesLiquidBox(const contact::Solid& solid, const ViscousLiquidBox& liquid_box) {
+  if (solid.shape == contact::SolidShape::kPlate) {
+    return ComputePlaneMeetsLiquidBox(solid, solid.half_size.z, liquid_box);
+  }
+  if (solid.shape == contact::SolidShape::kFlatSolid) {
+    return ComputePlaneMeetsLiquidBox(solid, 0.0, liquid_box);
+  }
+  return ComputeBoundsMeetLiquidBox(solid, liquid_box);
+}
+
+// true when the solid touches a cell of viscous liquid. A domain box always does.
 bool ComputeSolidTouchesViscousLiquid(const contact::Solid& solid, const HandScene& scene) {
   if (solid.shape == contact::SolidShape::kDomainBox) {
     return true;
   }
-  const bool is_flat = solid.shape == contact::SolidShape::kFlatSolid;
-  const bool is_plate = solid.shape == contact::SolidShape::kPlate;
-  return std::ranges::any_of(scene.blocks, [&solid, is_flat, is_plate](const CellBlock& block) {
-    if (is_flat || is_plate) {
-      return ComputePlaneMeetsBlock(solid, is_plate ? solid.half_size.z : 0.0, block);
-    }
-    return ComputeBoundsMeetBlock(solid, block);
+  return std::ranges::any_of(scene.liquid_boxes, [&solid](const ViscousLiquidBox& liquid_box) {
+    return ComputeSolidTouchesLiquidBox(solid, liquid_box);
   });
+}
+
+// The smallest cell width among the boxes that the solid touches (infinite when it touches none).
+double ComputeSmallestTouchedCellWidth(const contact::Solid& solid, const HandScene& scene) {
+  double smallest_width = kInfinity;
+  for (const ViscousLiquidBox& liquid_box : scene.liquid_boxes) {
+    if (ComputeSolidTouchesLiquidBox(solid, liquid_box)) {
+      smallest_width = std::min(smallest_width, liquid_box.cell_width);
+    }
+  }
+  return smallest_width;
 }
 
 bool ComputeSolidIsInclined(const HandSolid& hand_solid, const HandScene& scene) {
@@ -335,15 +357,15 @@ bool ComputeHasInclinedSolid(const HandScene& scene) {
   });
 }
 
-// true when a plane of the solid touches a block and is off the block's cell planes, or moves along its normal.
+// true when a plane of the solid touches a box and is off the box's cell planes, or moves along its normal.
 bool ComputeAnyPlaneLeavesCellPlanes(const HandSolid& hand_solid, const HandScene& scene) {
   const contact::Solid& solid = hand_solid.solid;
   const bool is_driven = hand_solid.movement == Movement::kDriven;
   const Triple linear_velocity = ToTriple(solid.motion.linear_velocity);
   for (const SolidPlane& plane : ComputePlanes(solid)) {
     const bool moves_along_normal = is_driven && linear_velocity[static_cast<std::size_t>(plane.axis)] != 0;
-    for (const CellBlock* block : FindBlocksTouchedBy(plane, scene)) {
-      if (ComputePlaneIsOffCellPlanes(plane, *block) || moves_along_normal) {
+    for (const ViscousLiquidBox* liquid_box : FindLiquidBoxesTouchedBy(plane, scene)) {
+      if (ComputePlaneIsOffCellPlanes(plane, *liquid_box) || moves_along_normal) {
         return true;
       }
     }
@@ -358,13 +380,15 @@ bool ComputeSolidIsThroughCells(const HandSolid& hand_solid, const HandScene& sc
   }
   const bool is_driven = hand_solid.movement == Movement::kDriven;
   if (ComputeIsRound(solid)) {
-    return is_driven;  // A round driven solid always counts.
+    // A round driven solid touching viscous liquid always counts, whatever its motion: it has no plane on the cell
+    // planes (5.7).
+    return is_driven;
   }
   if (!ComputeAxesAreQuarterTurns(solid)) {
     return false;
   }
-  const Triple angular_velocity = ToTriple(solid.motion.angular_velocity);
-  const bool turns = angular_velocity[0] != 0 || angular_velocity[1] != 0 || angular_velocity[2] != 0;
+  // A spin about the normal of a plate or flat solid leaves its shape unchanged, so it is not a turn.
+  const bool turns = math::Length(contact::ComputeShapeTurningAngularVelocity(solid)) != 0.0;
   if (is_driven && turns) {
     return true;  // It turns, so it leaves the face planes within the step.
   }
@@ -377,15 +401,15 @@ bool ComputeHasSolidThroughCells(const HandScene& scene) {
   });
 }
 
-// The block of viscous cells that holds the point, or null.
-const CellBlock* FindBlockHolding(const Triple& point, const HandScene& scene) {
-  for (const CellBlock& block : scene.blocks) {
+// The box of viscous cells that holds the point, or null.
+const ViscousLiquidBox* FindLiquidBoxHolding(const Triple& point, const HandScene& scene) {
+  for (const ViscousLiquidBox& liquid_box : scene.liquid_boxes) {
     bool is_inside = true;
     for (std::size_t axis = 0; axis < 3; ++axis) {
-      is_inside = is_inside && point[axis] >= block.low_corner[axis] && point[axis] < block.high_corner[axis];
+      is_inside = is_inside && point[axis] >= liquid_box.low_corner[axis] && point[axis] < liquid_box.high_corner[axis];
     }
     if (is_inside) {
-      return &block;
+      return &liquid_box;
     }
   }
   return nullptr;
@@ -403,22 +427,24 @@ bool ComputeHasThinSolidInViscousLiquid(const HandScene& scene) {
     const int first_own_index = solid.shape == contact::SolidShape::kPlate ? 2 : 0;
     for (int own_index = first_own_index; own_index < 3; ++own_index) {
       const Triple own_axis = ComputeOwnAxis(solid.pose_at_step_start.axes, own_index);
-      // Probe points just beyond each face, at the centre of the face along the other axes.
+      // Probe points 0.1 w beyond each face, at the centre of the face along the other axes, with w the smallest cell
+      // width among the boxes the solid touches. A limit of this hand rule: liquid on both sides that is away from the
+      // face centre is not seen.
       const double probe_distance =
-          half_size[static_cast<std::size_t>(own_index)] + 0.1 * scene.blocks.front().cell_width;
+          half_size[static_cast<std::size_t>(own_index)] + 0.1 * ComputeSmallestTouchedCellWidth(solid, scene);
       Triple low_probe = origin;
       Triple high_probe = origin;
       for (std::size_t axis = 0; axis < 3; ++axis) {
         low_probe[axis] -= probe_distance * own_axis[axis];
         high_probe[axis] += probe_distance * own_axis[axis];
       }
-      const CellBlock* low_block = FindBlockHolding(low_probe, scene);
-      const CellBlock* high_block = FindBlockHolding(high_probe, scene);
-      if (low_block == nullptr || high_block == nullptr) {
+      const ViscousLiquidBox* low_liquid_box = FindLiquidBoxHolding(low_probe, scene);
+      const ViscousLiquidBox* high_liquid_box = FindLiquidBoxHolding(high_probe, scene);
+      if (low_liquid_box == nullptr || high_liquid_box == nullptr) {
         continue;
       }
       const double thickness = 2.0 * half_size[static_cast<std::size_t>(own_index)];
-      if (thickness < low_block->cell_width || thickness < high_block->cell_width) {
+      if (thickness < low_liquid_box->cell_width || thickness < high_liquid_box->cell_width) {
         return true;
       }
     }
@@ -480,7 +506,7 @@ contact::Solid BuildFlatSolid(double height) {
 // Viscous liquid in [0, 2] m on each axis, in cells of kCell.
 HandScene BuildSceneInCube() {
   HandScene scene;
-  scene.blocks = {{.low_corner = {0, 0, 0}, .high_corner = {2, 2, 2}, .cell_width = kCell}};
+  scene.liquid_boxes = {{.low_corner = {0, 0, 0}, .high_corner = {2, 2, 2}, .cell_width = kCell}};
   return scene;
 }
 
@@ -497,7 +523,7 @@ HandScene BuildSceneWithBoxShiftedAlongX(double shift) {
 // that its top is the one plane that touches liquid.
 HandScene BuildSceneWithBoxBelowLiquid(Triple linear_velocity) {
   HandScene scene;
-  scene.blocks = {{.low_corner = {0, 0, 1.5}, .high_corner = {2, 2, 2}, .cell_width = kCell}};
+  scene.liquid_boxes = {{.low_corner = {0, 0, 1.5}, .high_corner = {2, 2, 2}, .cell_width = kCell}};
   contact::Solid box = BuildBox({1, 1, 1}, kIdentity, {0.5, 0.5, 0.5});
   box.motion.linear_velocity = ToVec3(linear_velocity);
   scene.solids.push_back({.solid = box, .movement = Movement::kDriven});
@@ -522,10 +548,10 @@ TEST(ViscositySceneSummary, FlagsOfSection5_7_InclinedSolid) {
   driven_box.solids.push_back({.solid = box, .movement = Movement::kDriven});
   EXPECT_FALSE(BuildSummary(driven_box).has_inclined_solid);
 
-  // A box turned 30 degrees about Y.
+  // A box turned 30 degrees about Y and driven.
   HandScene turned_box = BuildSceneInCube();
   const Mat3 turn = math::Rotation(ToVec3({0, std::numbers::pi / 6, 0}));
-  turned_box.solids.push_back({.solid = BuildBox({1, 1, 1}, turn, {0.3, 0.3, 0.3}), .movement = Movement::kFixed});
+  turned_box.solids.push_back({.solid = BuildBox({1, 1, 1}, turn, {0.3, 0.3, 0.3}), .movement = Movement::kDriven});
   EXPECT_TRUE(BuildSummary(turned_box).has_inclined_solid);
 
   // A box that is a quarter turn about Z is still aligned.
@@ -554,14 +580,25 @@ TEST(ViscositySceneSummary, FlagsOfSection5_7_SolidThroughCells) {
   // The same 2 x kSolidPlaneTolerance x w off: off the planes.
   EXPECT_TRUE(BuildSummary(BuildSceneWithBoxShiftedAlongX(2.0 * kSolidPlaneTolerance * kCell)).has_solid_through_cells);
 
-  // A plane at 0.1 m with w 0.005 m is on the planes despite round-off; 2 x kSolidPlaneTolerance x w off is not.
+  // A plane at 0.1 m with w 0.005 m is on the planes (here (0.1 - 0) / 0.005 is exactly 20); 2 x kSolidPlaneTolerance
+  // x w off is not.
   constexpr double kSmallCell = 0.005;
   HandScene plane_in_small_cells;
-  plane_in_small_cells.blocks = {{.low_corner = {0, 0, 0}, .high_corner = {0.5, 0.5, 0.5}, .cell_width = kSmallCell}};
+  plane_in_small_cells.liquid_boxes = {
+      {.low_corner = {0, 0, 0}, .high_corner = {0.5, 0.5, 0.5}, .cell_width = kSmallCell},
+  };
   plane_in_small_cells.solids.push_back({.solid = BuildFlatSolid(0.1), .movement = Movement::kFixed});
   EXPECT_FALSE(BuildSummary(plane_in_small_cells).has_solid_through_cells);
   plane_in_small_cells.solids.front().solid = BuildFlatSolid(0.1 + 2.0 * kSolidPlaneTolerance * kSmallCell);
   EXPECT_TRUE(BuildSummary(plane_in_small_cells).has_solid_through_cells);
+  // The same plane for cells that start at 0.03 m: (0.1 - 0.03) / 0.005 is 14 plus a round-off of about 2e-15, so
+  // only the tolerance keeps it on the planes.
+  HandScene plane_in_shifted_cells;
+  plane_in_shifted_cells.liquid_boxes = {
+      {.low_corner = {0.03, 0.03, 0.03}, .high_corner = {0.53, 0.53, 0.53}, .cell_width = kSmallCell},
+  };
+  plane_in_shifted_cells.solids.push_back({.solid = BuildFlatSolid(0.1), .movement = Movement::kFixed});
+  EXPECT_FALSE(BuildSummary(plane_in_shifted_cells).has_solid_through_cells);
 
   // An axis-aligned driven box moving along its plane, and one moving along its normal.
   EXPECT_FALSE(BuildSummary(BuildSceneWithBoxBelowLiquid({1, 0, 0})).has_solid_through_cells);
@@ -572,12 +609,25 @@ TEST(ViscositySceneSummary, FlagsOfSection5_7_SolidThroughCells) {
   turning.solids.front().solid.motion.angular_velocity = ToVec3({0, 0, 1});
   EXPECT_TRUE(BuildSummary(turning).has_solid_through_cells);
 
-  // A round driven solid always counts; a round fixed solid does not set this flag.
+  // A plate on the cell planes (z = 0.75 and 1.25 m) that spins about its normal does not turn: it keeps its shape.
+  // Spinning about an axis along its face, it turns.
+  HandScene spinning_plate = BuildSceneInCube();
+  spinning_plate.solids.push_back({.solid = BuildPlate({1, 1, 1}, 2.0 * kCell), .movement = Movement::kDriven});
+  spinning_plate.solids.front().solid.motion.angular_velocity = ToVec3({0, 0, 1});
+  EXPECT_FALSE(BuildSummary(spinning_plate).has_solid_through_cells);
+  spinning_plate.solids.front().solid.motion.angular_velocity = ToVec3({1, 0, 0});
+  EXPECT_TRUE(BuildSummary(spinning_plate).has_solid_through_cells);
+
+  // A round driven solid touching viscous liquid counts; a round fixed solid does not set this flag.
   HandScene round_solid = BuildSceneInCube();
   round_solid.solids.push_back({.solid = BuildSphere({1, 1, 1}, 0.3), .movement = Movement::kDriven});
   EXPECT_TRUE(BuildSummary(round_solid).has_solid_through_cells);
   round_solid.solids.front().movement = Movement::kFixed;
   EXPECT_FALSE(BuildSummary(round_solid).has_solid_through_cells);
+  // A round driven solid far from the liquid touches none of it: no flag.
+  HandScene far_round_solid = BuildSceneInCube();
+  far_round_solid.solids.push_back({.solid = BuildSphere({5, 5, 5}, 0.3), .movement = Movement::kDriven});
+  EXPECT_FALSE(BuildSummary(far_round_solid).has_solid_through_cells);
 
   // A free box sets only has_inclined_solid.
   HandScene free_box = BuildSceneWithBoxShiftedAlongX(0.3 * kCell);
@@ -589,7 +639,7 @@ TEST(ViscositySceneSummary, FlagsOfSection5_7_PlaneIsTestedAgainstTheCellsItTouc
   // Small cells of 0.25 m below z = 1 m and big cells of 0.5 m above. A plane at z = 1.25 m is on the planes of the
   // small cells and off those of the big cells that it touches. Testing it against the smallest width alone passes it.
   HandScene scene;
-  scene.blocks = {
+  scene.liquid_boxes = {
       {.low_corner = {0, 0, 0}, .high_corner = {2, 2, 1}, .cell_width = 0.25},
       {.low_corner = {0, 0, 1}, .high_corner = {2, 2, 2}, .cell_width = 0.5},
   };
@@ -635,7 +685,7 @@ TEST(ViscositySceneSummary, FlagsOfSection5_7_ThinSolid) {
 
   // The same 0.5 w thick with liquid on one side: the liquid ends at the plate's middle plane z = 1 m.
   HandScene one_side;
-  one_side.blocks = {{.low_corner = {0, 0, 0}, .high_corner = {2, 2, 1}, .cell_width = kCell}};
+  one_side.liquid_boxes = {{.low_corner = {0, 0, 0}, .high_corner = {2, 2, 1}, .cell_width = kCell}};
   one_side.solids.push_back({.solid = BuildPlate({1, 1, 1}, 0.25 * kCell), .movement = Movement::kFixed});
   EXPECT_FALSE(BuildSummary(one_side).has_thin_solid_in_viscous_liquid);
 

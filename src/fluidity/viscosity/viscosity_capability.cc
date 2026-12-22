@@ -7,7 +7,7 @@
 namespace fluidity::viscosity {
 
 std::expected<void, ViscosityFailure> CheckViscosityCanRun(const ViscositySceneSummary& scene) {
-  // Step 1: without a viscous ingredient no solid, size change or thin solid touches viscous liquid.
+  // Step 1: without a viscous ingredient the viscous solve does not run, so nothing is excluded.
   if (!scene.has_viscous_ingredient) {
     return {};
   }

@@ -14,7 +14,7 @@
 // Owns:    ViscositySceneSummary, CheckViscosityCanRun
 // Uses:    CPU-only guard (base/cpu_only.h), ViscosityError, ViscosityFailure (viscosity/viscosity_error.h)
 // Used by: the step's capability check, before the first call of the viscous solve
-// Read:    docs/method-paper/fluidity-method.typ <sec-viscosity>
+// Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-exclusions>
 
 #pragma once
 
@@ -33,7 +33,7 @@ struct ViscositySceneSummary {
   bool has_viscous_ingredient = false;
   // A fixed or driven solid whose axes are the world axes up to quarter turns, with a plane off the face planes of a
   // cell of viscous liquid that the plane touches at the step start, or whose motion leaves the planes during the
-  // step; a round driven solid.
+  // step; a round driven solid that touches viscous liquid.
   bool has_solid_through_cells = false;
   // A solid that touches viscous liquid and has a surface not aligned with the world axes: a box or a plane turned
   // off the axes, every round solid, every free solid.
