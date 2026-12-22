@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -280,6 +281,47 @@ TEST(BuildRatePoints, FittedPointsOfBigCellsAtRestWithAMovingPlate_HoldTheSolidP
       EXPECT_NE(point.rate_from_solids, 0.0) << "slip length " << plate_slip_length << " cell " << point.cell.value;
     }
   }
+}
+
+TEST(BuildRatePoints, FittedPointsAtSolidFlowFaces_ReadTheSolidsFlowNotTheVelocityBeforePressure) {
+  // The channel ends carry the profile u_x = z through the solid: those faces have a solid flow. Their velocity before
+  // pressure is overwritten with 99 m/s, as a run does once transfer has written there. A fit that picks such a face
+  // takes its velocity from the solid's flow (solid_volume_rate over the face area), stores coefficient 0 for the face
+  // and reads the same rate 1/2 as before. A fit that read the velocity before pressure would read 99 m/s.
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannelFixture(1.0, 0.0, [](double height) {
+    return height;
+  });
+  ASSERT_NE(fixture, nullptr);
+  ApplyVelocityOfFunction(*fixture, ComputeShearOfOne);
+  std::vector<double> cell_viscosity;
+  const EdgeShearInputs steps = fixture->ToStepInputs(cell_viscosity);
+  std::vector<std::uint32_t> solid_flow_places;
+  const std::uint32_t face_places = steps.tables.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  for (std::uint32_t place = 0; place < face_places; ++place) {
+    if (steps.tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece
+        && steps.geometry.face_pieces[place].solid_volume_rate != 0.0) {
+      solid_flow_places.push_back(place);
+      fixture->velocity_before_pressure().data()[place] = 99.0;
+    }
+  }
+  ASSERT_FALSE(solid_flow_places.empty());
+  const std::optional<RatePointsSnapshot> snapshot = BuildSnapshot(*fixture);
+  ASSERT_TRUE(snapshot.has_value());
+  const std::vector<DeformationRatePoint> fitted = FindBigCellFittedPoints(*fixture, *snapshot);
+  ASSERT_EQ(fitted.size(), 4U);
+  int solid_flow_entry_count = 0;
+  for (const DeformationRatePoint& point : fitted) {
+    for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
+      const FaceCoefficient& coefficient = testing::FindCoefficientOfPoint(snapshot->coefficients, point, entry);
+      if (std::ranges::find(solid_flow_places, coefficient.face_piece_index.value) != solid_flow_places.end()) {
+        EXPECT_EQ(coefficient.coefficient, 0.0) << "cell " << point.cell.value;
+        ++solid_flow_entry_count;
+      }
+    }
+    EXPECT_NEAR(ComputeRateOfPoint(*snapshot, point, fixture->velocity_before_pressure()), 0.5, 1e-12)
+        << "cell " << point.cell.value;
+  }
+  EXPECT_GT(solid_flow_entry_count, 0);
 }
 
 TEST(BuildRatePoints, SmallCellBesideAYSideAndNoOtherSolid_HasNoSolidPoint) {

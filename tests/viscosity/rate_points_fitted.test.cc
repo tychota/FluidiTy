@@ -21,7 +21,6 @@
 #include <memory>
 #include <numbers>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -250,20 +249,71 @@ bool ComputeIsAnyNeededReferenceFitFailing(
   return false;
 }
 
+// The weight of a fitted point of the reference in a cell of 1 Pa s: 4 x the volumes of the quarters it joined, added
+// in quarter order (Pa s m^3).
+double ComputeReferenceFittedWeight(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    const RatePointReference& point
+) {
+  double joined_volume = 0.0;
+  for (unsigned quarter = 0; quarter < 4U; ++quarter) {
+    if (((static_cast<unsigned>(point.quarters) >> quarter) & 1U) != 0U) {
+      joined_volume += ComputeQuarterVolume(
+          inputs.geometry.cell_eighths[cell.value],
+          point.first_axis,
+          point.second_axis,
+          quarter % 2U,
+          quarter / 2U
+      );
+    }
+  }
+  return 4.0 * joined_volume;
+}
+
+// Checks that the fitted points built for a cell are those of the reference for the cell: the same axis pairs, each
+// with the weight of the quarters the reference joined. A quarter beside a crossed cell joins the point, so a build
+// that leaves it out has a smaller weight, or no point.
+void CheckBuiltPointsAgainstReference(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    const std::vector<RatePointReference>& reference_points,
+    const CellFittedPoints& built,
+    const std::string& label
+) {
+  EXPECT_EQ(built.point_count, static_cast<int>(reference_points.size())) << label;
+  for (const RatePointReference& reference : reference_points) {
+    const double expected_weight = ComputeReferenceFittedWeight(inputs, cell, reference);
+    bool is_found = false;
+    for (int point_number = 0; point_number < built.point_count; ++point_number) {
+      const DeformationRatePoint& point = built.points[point_number].point;
+      if (point.first_axis == reference.first_axis && point.second_axis == reference.second_axis) {
+        is_found = true;
+        const int first_axis_number = static_cast<int>(point.first_axis);
+        const int second_axis_number = static_cast<int>(point.second_axis);
+        EXPECT_EQ(point.point_weight, expected_weight) << label << " axes " << first_axis_number << second_axis_number;
+      }
+    }
+    EXPECT_TRUE(is_found) << label << ": no fitted point for axes " << static_cast<int>(reference.first_axis)
+                          << static_cast<int>(reference.second_axis);
+  }
+}
+
 // Checks the fits of `scene`. For every cell with a fitted point in the reference set, for each axis: the faces the
 // fit may take, FindFittedFaces, are exactly the faces of ComputeReadFaces (every read face of the window is taken and
-// no other face is), and every face a fitted point of the cell holds is one of them.
+// no other face is), and every face a fitted point of the cell holds is one of them. Where the build succeeds, its
+// points are the reference's fitted points of the cell, with their weights.
 FittedCount CheckFittedFaces(const EdgeRuleScene& scene, const std::string& label) {
   FittedCount count;
   const StepsOfScene steps(scene);
   const grid::GridTables& tables = steps.inputs.tables;
-  std::set<std::uint64_t> fitted_cells;
+  std::map<std::uint64_t, std::vector<RatePointReference>> reference_points_of_cell;
   for (const RatePointReference& point : BuildRatePointSetsReferenceOfScene(scene)) {
     if (point.kind == RatePointKind::kFittedShear) {
-      fitted_cells.insert(point.cell.value);
+      reference_points_of_cell[point.cell.value].push_back(point);
     }
   }
-  for (const std::uint64_t cell_value : fitted_cells) {
+  for (const auto& [cell_value, reference_points] : reference_points_of_cell) {
     const grid::CellId cell_id = {.value = cell_value};
     const grid::CellPlaceIndex cell = grid::FindCellPlace(tables, cell_id);
     std::array<std::vector<grid::FacePlaceIndex>, 3> read_faces;
@@ -304,6 +354,13 @@ FittedCount CheckFittedFaces(const EdgeRuleScene& scene, const std::string& labe
     }
     EXPECT_FALSE(ComputeIsAnyNeededReferenceFitFailing(steps.inputs, cell, read_faces, built))
         << label << " cell " << cell_value << ": the reference positions do not fit, the build did";
+    CheckBuiltPointsAgainstReference(
+        steps.inputs,
+        cell,
+        reference_points,
+        built,
+        label + " cell " + std::to_string(cell_value)
+    );
     for (int point_number = 0; point_number < built.point_count; ++point_number) {
       const FittedShearPoint& point = built.points[point_number];
       ++count.fitted_point_count;
@@ -390,25 +447,29 @@ TEST(BuildRatePoints, FittedPointsReadOnlyReadFaces_HandScenes) {
   EXPECT_GT(fitted_cell_count, 0);
 }
 
-// A fixed box [1, 2]^3 as a RandomGridBox.
-RandomGridBox BuildLatticeBox() {
+// A fixed box [1, 2]^3 shifted by `shift` m on every axis, as a RandomGridBox.
+RandomGridBox BuildShiftedBox(double shift) {
   return {
       .shape = {
-          .center = {.x = 1.5, .y = 1.5, .z = 1.5},
+          .center = {.x = 1.5 + shift, .y = 1.5 + shift, .z = 1.5 + shift},
           .axes = kIdentity,
           .half_size = {.x = 0.5, .y = 0.5, .z = 0.5},
       },
   };
 }
 
-TEST(BuildRatePoints, FittedPointsReadOnlyReadFaces_RandomGrids) {
+// Checks the fits on the 100 random grids with the box shifted by `shift` m, and prints what they counted.
+FittedCount CheckFittedFacesOfRandomGrids(double shift, const std::string& label) {
   const auto start = std::chrono::steady_clock::now();
   const grid::RandomGridsWithCheckers& built = grid::FindRandomGridsWithCheckers();
-  ASSERT_GE(built.grids.size(), kCheckedGridCount);
+  EXPECT_GE(built.grids.size(), kCheckedGridCount);
   FittedCount total;
   for (std::size_t grid_number = 0; grid_number < kCheckedGridCount; ++grid_number) {
-    auto data = BuildRandomGridEdgeRuleScene(built, grid_number, BuildLatticeBox());
-    ASSERT_TRUE(data.has_value()) << "grid " << grid_number;
+    auto data = BuildRandomGridEdgeRuleScene(built, grid_number, BuildShiftedBox(shift));
+    if (!data.has_value()) {
+      ADD_FAILURE() << "grid " << grid_number;
+      continue;
+    }
     const FittedCount count = CheckFittedFaces((*data)->Scene(), "grid " + std::to_string(grid_number));
     total.fitted_cell_count += count.fitted_cell_count;
     total.fitted_point_count += count.fitted_point_count;
@@ -416,9 +477,21 @@ TEST(BuildRatePoints, FittedPointsReadOnlyReadFaces_RandomGrids) {
     total.failing_cell_count += count.failing_cell_count;
   }
   const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
-  std::cout << "random grids: " << total.fitted_cell_count << " cells with a fitted point, " << total.failing_cell_count
+  std::cout << label << ": " << total.fitted_cell_count << " cells with a fitted point, " << total.failing_cell_count
             << " of them with too few independent faces, " << total.fitted_point_count << " points, "
             << total.fitted_face_count << " faces, " << elapsed.count() << " s\n";
+  return total;
+}
+
+TEST(BuildRatePoints, FittedPointsReadOnlyReadFaces_RandomGridsWithTheBoxOnTheLatticePlanes) {
+  const FittedCount total = CheckFittedFacesOfRandomGrids(0.0, "random grids, box on the planes");
+  EXPECT_GT(total.fitted_point_count, 0);
+}
+
+// 0.3 of the smallest cell width (0.125 m) moves the planes at 1 m and 2 m off the cell planes of every size level, so
+// the box crosses cells.
+TEST(BuildRatePoints, FittedPointsReadOnlyReadFaces_RandomGridsWithTheBoxOffTheLatticePlanes) {
+  const FittedCount total = CheckFittedFacesOfRandomGrids(0.3 * 0.125, "random grids, box 0.3 w off the planes");
   EXPECT_GT(total.fitted_point_count, 0);
 }
 
