@@ -43,7 +43,8 @@ TEST(ComputeFourCellFeatureChange, ThresholdAtDOf4p073eMinus3) {
 }
 
 TEST(ComputeFourCellFeatureChange, SmallD_KeepsEveryDigit) {
-  // D = 1e-10, exponent = pi^2 D / 4. A subtraction 1 - exp(-exponent) would lose about seven digits here.
+  // D = 1e-10, exponent = pi^2 D / 4. A subtraction 1 - exp(-exponent) would keep only
+  // about seven digits here (relative error near 1.5e-7).
   const double exponent = std::numbers::pi * std::numbers::pi * 1e-10 / 4.0;
   EXPECT_NEAR(exponent, 2.4674011e-10, 1e-17);
   const double expected = exponent - exponent * exponent / 2.0;
@@ -55,6 +56,13 @@ TEST(ComputeReynoldsNumber, WaterInOneMetreBox_Is4p43e6) {
   const double reynolds_number = ComputeReynoldsNumber(1e-3, 1000.0, 1.0, 9.81);
   const double expected = std::sqrt(19.62) / 1e-6;
   EXPECT_NEAR(expected, 4.4294469e6, 1.0);
+  EXPECT_NEAR(reynolds_number, expected, kRelativeTolerance * expected);
+}
+
+TEST(ComputeReynoldsNumber, TwoMetreBox_GrowsAsLToTheThreeHalves) {
+  const double reynolds_number = ComputeReynoldsNumber(1e-3, 1000.0, 2.0, 9.81);
+  const double expected = std::sqrt(2.0 * 9.81 * 2.0) * 2.0 / 1e-6;
+  EXPECT_NEAR(expected, 12528367.81, 0.01);
   EXPECT_NEAR(reynolds_number, expected, kRelativeTolerance * expected);
 }
 

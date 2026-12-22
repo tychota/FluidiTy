@@ -11,7 +11,7 @@
 //
 // Words:
 //   own_motion_kept  the share of its own velocity a particle keeps in the transfer; 0 takes the grid value alone, 1
-//   keeps the whole old velocity
+//   keeps all of its own motion (pure FLIP)
 // Owns:    kNegligibleViscosityRatio, kSmallestVisibleWavelengthInCells, kNegligibleViscousChange,
 //          ComputeViscosityToSmoothingRatio, ComputeFourCellFeatureChange, ComputeReynoldsNumber
 // Uses:    CPU-only guard (base/cpu_only.h)
