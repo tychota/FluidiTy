@@ -1,0 +1,32 @@
+src/fluidity/viscosity/testing/coupled_terms_reference.h
+  s_3c9d154010e85d::t_96d06834afe356 1-200
+  s_3c9d154010e85d::t_89f1ee904c3531 201-203
+src/fluidity/viscosity/testing/coupled_terms_reference.cc
+  s_3c9d154010e85d::t_47352ecbc4f5ba 1-700
+  s_3c9d154010e85d::t_b4593b4479b28d 701-760
+src/fluidity/viscosity/testing/coupled_terms_reference.test.cc
+  s_3c9d154010e85d::t_845f4c05122279 1-337,340,342
+  s_3c9d154010e85d::t_448dc914e6b054 338-339,341,343-379
+docs/glossary.md
+  s_3c9d154010e85d::t_dd771beedca225 422
+docs/method-paper/fluidity-method.typ
+  s_3c9d154010e85d::t_b09e9cca176dd1 5800-5803,5869-5949
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_47a7d63fa7959a 123,134-140
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c95e92db4524edf05b104073f65ea0713d936423",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
