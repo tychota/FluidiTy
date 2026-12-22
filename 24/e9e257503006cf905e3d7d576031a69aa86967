@@ -1,0 +1,31 @@
+docs/glossary.md
+  s_3c9d154010e85d::t_f570a62f7da76d 422
+docs/method-paper/fluidity-method.typ
+  s_3c9d154010e85d::t_a59a92458681c0 5910-5913,5933-5942
+src/fluidity/viscosity/testing/coupled_terms_reference.cc
+  s_3c9d154010e85d::t_5977a667fab637 19-22,29,83,91,109,125-143,173-177,180,261,275-282,289-290,321-322,329-330,337-338,361-362,370-371,405-406,448,490-493,495,497,501,503,596-599,616,651-652,670,778-795,801
+src/fluidity/viscosity/testing/coupled_terms_reference.h
+  s_3c9d154010e85d::t_130ed8bf84efa0 2,17-18,25-30,35-37,39,43-58,66,110-111,115-127,145-149,175-176
+src/fluidity/viscosity/testing/coupled_terms_reference.test.cc
+  s_3c9d154010e85d::t_3b48d53fbd8588 11,28,30-33,78-80,85-87,90-96,118-132,169,171-174,183-184,244-245,264-265,354,356-357,506,508,521-527,534-538,548,569-577,579-606,610-618,621-628,635-645,648,651,653-657,662-671,673-675,677,682-688,691,694-710,715-744,746-755,758-759,761-791
+src/fluidity/viscosity/testing/viscosity_scenes.cc
+  s_3c9d154010e85d::t_a5f1e7e0db54b3 34,470-473,488-489,511-539
+src/fluidity/viscosity/testing/viscosity_scenes.h
+  s_3c9d154010e85d::t_8c357259838b25 206-214,216-220,228-230,244-248,250
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "24e9e257503006cf905e3d7d576031a69aa86967",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
