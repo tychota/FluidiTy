@@ -1,0 +1,27 @@
+docs/glossary.md
+  s_3c9d154010e85d::t_893966a9b5de8e 400
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_335102e3fd4834 2,21-26
+src/fluidity/viscosity/deformation_rate.h
+  s_3c9d154010e85d::t_21ce8a0190b6b1 1-155
+src/fluidity/viscosity/deformation_rate.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_58270eb3c8757c 1-39
+src/fluidity/viscosity/deformation_rate.test.cc
+  s_3c9d154010e85d::t_93bcefb32fcee6 1-113
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9486052cf6947bc8d8eb53cfbe38be31d031959e",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
