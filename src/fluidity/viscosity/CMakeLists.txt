@@ -120,6 +120,7 @@ fluidity_add_test(viscosity_memory_estimate_test SOURCES viscosity_memory_estima
 fluidity_add_test_library(
   fluidity_viscosity_test_support
   SOURCES
+  testing/coupled_terms_reference.cc
   testing/edge_rules_reference.cc
   testing/gpu_rate_point_mirror.cc
   testing/nearby_face_positions_reference.cc
@@ -128,6 +129,13 @@ fluidity_add_test_library(
   testing/viscosity_scenes.cc
   LINKS
   fluidity_pressure_test_support
+)
+
+fluidity_add_test(
+  viscosity_coupled_terms_reference_test
+  SOURCES testing/coupled_terms_reference.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
 )
 
 fluidity_add_test(

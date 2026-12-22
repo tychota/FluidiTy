@@ -5797,8 +5797,10 @@ and then `math::TreeSum`, so the batched form will give the same bytes when it i
 The equations may also hold the faces of blocking materials, the six motions of each free solid and the sealed gas
 blobs that @sec-coupled-solve puts into the solve of pressure. There each unknown that has no viscous term of its own
 is eliminated exactly. Here the liquid sticks to the material and to a free solid, so the velocity of the material's
-face and the motion of the solid enter the rate points, and they cannot be eliminated. The terms of this section are
-stated, not derived: the derivation of each is written with the code that builds it.
+face and the motion of the solid enter the rate points, and they cannot be eliminated. The terms are stated first and
+derived from the continuous equations after the paragraph on solvability. The same terms are written out by hand as
+small dense matrices for a scene of eight cells (`testing/coupled_terms_reference.h`: one sealed gas blob, one near
+material face and one free solid), and the sparse code is compared with them.
 
 *The unknowns.* Besides the velocities $bold(u)$ of the liquid faces, the unknowns are one velocity $w$ for each *near
 material face* and six numbers $bold(xi)$ for each free solid. A near material face of a blocking material set is a
@@ -5863,6 +5865,87 @@ E$ over all unknowns, symmetric and positive definite on the solved ones, and $C
 S_j)$ with $S_j > 0$. It is symmetric and positive semidefinite, and its null space is the constants of the sealed
 liquid blobs, which `pressure::ApplyZeroMeanToSealedBlobs` handles as before. The outer loop needs only a response
 that is linear in the direction, and the inner loop is not changed.
+
+*Where the terms come from.* Start from the continuous step. In the liquid, backward Euler gives
+$rho (bold(v) - bold(v)_"before") \/ Delta t = -nabla p + nabla dot (2 mu thin D(bold(v)))$ with $nabla dot bold(v) =
+0$ (or the squeezed form of @sec-pressure-law), where $D(bold(v))$ is the deformation rate of @eq:deformation-rate. Its
+weak form is the condition that the new velocity makes stationary
+$ F(bold(v)) = 1 / 2 integral rho |bold(v) - bold(v)_"before"|^2 dif V + \
+  (Delta t) / 2 integral 2 mu thin D(bold(v)) : D(bold(v)) dif V - \
+  Delta t integral p thin nabla dot bold(v) dif V $
+over the velocities that the liquid, the material and the solids allow. The sum over the rate points is the middle
+integral: $integral 2 mu D : D dif V = sum_s W_s r_s^2$ (a shear counts twice in the tensor, hence $4 mu V$). The
+unknown velocities enter only through the face velocities of the liquid, the velocity of the material where the liquid
+touches it, and the motion of a solid where the liquid touches it. Setting the derivative of $F$ with respect to each
+unknown to 0 gives the first equation of @eq:viscosity-coupled once for each kind of unknown. This is why all three have
+a viscous term, and why that term is $Delta t thin E^T W (E bold(x) + bold(g))$ in each: it is the derivative of the
+same sum. The pressure is the multiplier of the volume balance, and its sign gives the push $-Delta t thin D^T bold(z)$.
+
+*The sign of $D$.* $D$ is the `flow_imbalance` operator of @sec-pressure: inflow minus outflow, so a face from the low
+cell to the high cell has $-A$ in the equation of the low cell and $+A$ in that of the high cell. The force of the
+pressures on that face is $A (p_"low" - p_"high")$, which is $-(D^T bold(z))_f$, and the volume balance of a cell is
+$D bold(x) + b = C (bold(z) - bold(z)_"carried")$: with $C = "squeeze_allowance"$ above 0, a net inflow raises the
+pressure. Written with the divergence (outflow minus inflow) as $D$, the signs of both places turn: $+ Delta t thin D^T
+bold(z)$ in the first equation and $D bold(x) + C (bold(z) - bold(z)_"carried") = b$ in the second. The two forms are
+the same equations; this paper keeps the first, as the code does. With either sign the operator on the pressures is
+$Delta t thin D K^(-1) D^T + C$, symmetric and positive.
+
+*A near material face.* The material face $k$ has the velocity $w_k$ along its axis. Two things act on it. The
+pressures of its two ends push it with $Delta t thin A_k (p_a - p_b)$, since a pressure $p$ on the blocked area $A_k$ is
+the force $A_k p$ (the term of @eq:material-face before the elimination). The liquid beside it drags it: where the
+liquid touches the material, the tangential velocity of the two is equal (the stick of a viscous liquid on a solid), so
+the point of the liquid at the distance $d$ from the surface with the velocity $u_P$ sees the rate $(u_P - w_k) \/ d$
+across it. A rate point at an edge is half the sum of two derivatives, so it gets $plus.minus 1 \/ (2 d)$ on $u_P$ and
+$minus.plus 1 \/ (2 d)$ on $w_k$. The surface is taken on the face plane between the read face and the near face,
+$d = h \/ 2$, so the coefficients are $plus.minus 1 \/ h$ (@sec-viscosity-solids). The force of the liquid on the
+material is the derivative of $1 / 2 Delta t thin W r^2$ with respect to $w_k$, which is $Delta t thin W c thin r$ with
+$c = -1 \/ h$: the momentum equation of the face gets its viscous term from the rate point that reads it. For a point
+that stands for the liquid volume $V = A d$ between $P$ and the surface, the force is the stress $mu (u_P - w_k) \/ d$
+times the area $A$, since $W c^2 = 4 mu A d dot 1 \/ (4 d^2) = mu A \/ d$. Had the point been written with the face
+one whole width away and the coefficient $0.5 \/ h$, the force would be four times smaller for the same weight. The
+stretch points do not read $w_k$ as an unknown. They read the blocked part of the face at $w_(k,"before")$ through
+`solid_volume_rate`, so the viscous normal stress of the change $w_k - w_(k,"before")$ in the step is left out of the
+liquid and is not given to the material. The two omissions go together, so the system stays symmetric, and the term is
+0 at rest and as the viscosity goes to 0. The slide of the earlier text, a missing face replaced by the rule of the free
+surface, does not survive: the material sticks.
+
+*A free solid.* The solid has the mass $m$, the inertia tensor $I_"start"$ about its origin, which is its centre of
+mass, and the motion $bold(xi) = (V, Omega)$. Its momentum changes by the impulse of the pressures and of the viscous
+stress. A cell whose closed face piece of area $A$ lies on the solid, with the normal $n$ out of the liquid, pushes it
+with the force $A thin n thin p$ at the point $y$ of the piece and the torque $(y - "origin") times A thin n thin p$, so
+the push per unit of pressure is $(A thin n, A thin (y - "origin") times n)$, the `FreeSolidPush`. The liquid at the
+piece moves with the solid, with the normal velocity $n dot (V + Omega times (y - "origin")) = n dot V + ((y -
+"origin") times n) dot Omega$, so the `solid_volume_rate` of the piece is $A$ times that: the same six numbers as the
+push. $D_xi$ is minus the push, the sign of a solid that moves out along the normal and draws the liquid after it. The
+viscous part is the same derivative as for the material. A rate point that reads the solid at $Q$ reads the velocity
+$e_a dot V + ((Q - "origin") times e_a) dot Omega$ along axis $a$, which is $R bold(xi)$, so its entries on the six
+numbers are $c thin R$, and the block of the solid is $M_"solid" + Delta t thin R^T E_s^T W E_s R$ with $M_"solid" =
+op("diag")(m I_3, I_"start")$. (The block is diagonal only when the origin is the centre of mass; otherwise it holds
+the coupling $m [r]_times$ between the two parts.) The push of the pressures $-Delta t thin D_xi^T bold(z)$ plus the
+viscous push $-Delta t thin R^T E_s^T W (E bold(x) + bold(g))$ is $M_"solid" (bold(xi) - bold(xi)_"before")$: the
+identity of the paragraph on the force on every solid. As for the material, the stretch points read the blocked part of
+the solid at $bold(xi)_"before"$.
+
+*A sealed gas blob.* Gas with $p V^gamma$ constant obeys $Delta q = -gamma p_"atmosphere" Delta V \/ V$ for a small
+change. The volume of the gas falls by the inflow of liquid and rises by the heat, so in one step $Delta q = gamma
+p_"atmosphere" ("inflow" + "heat_volume_rate" + "boundary_volume_rate") Delta t \/ V$. That is $S_j (q_j -
+q_(j,"carried")) = "inflow" + "heat_volume_rate" + "boundary_volume_rate"$ with $S_j = V \/ (gamma p_"atmosphere" Delta
+t)$: the equation of a cell, with $S_j$ for its squeeze allowance. The inflow is the open area times the velocity of the
+connection faces, the same $D bold(u)$ as for a cell. When the blob is the low end of a connection face, its push on
+the face is $A (q_j + o - p)$, with the offset $o$ of the connection (the `reference_pressure` less $q_j$) in the given
+push. The column of $q_j$ in the push is therefore the matrix row of $D$ of the blob, with the sign of
+@eq:viscosity-coupled.
+
+*Why the dense reference is symmetric and positive.* $K = M + Delta t thin E^T W E$ is a Gram matrix of the rate
+points plus a positive diagonal (the masses and the inertia tensor), so it is symmetric and positive definite on all
+of $bold(x)$, for any set of rate points. The operator on the pressures is $Delta t thin D K^(-1) D^T + C$. Its first
+part is symmetric and positive semidefinite, and $C$ is positive on the blobs and on the cells that can be squeezed.
+Its null space is the constants of a sealed liquid blob that no solid or material pushes. The reference builds the
+push from the forces and $D$ from the flow of volume, separately, and its test shows that they are minus each other
+entry by entry; a test with a wrong sign shows that a mistake would be found. The sparse code stores each coefficient
+scaled by $hat(c) = sqrt(Delta t W) c$. Then $Delta t thin E^T W E = hat(E)^T hat(E)$ and the stored rate is
+$sqrt(Delta t W)$ times the plain rate, so a sparse result maps onto the plain form by dividing each stored
+coefficient by $sqrt(Delta t W)$ of its point.
 
 *What the steps do with these terms.* Step 6 adds each material face's `face_mass` and the sum of its squared
 coefficients, and the six-by-six block of each solid, which is factored once; the pressure diagonal scales a material
