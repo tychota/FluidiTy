@@ -136,6 +136,11 @@ std::unique_ptr<TwoProcessors> BuildTwoProcessors(std::unique_ptr<RatePointFixtu
   auto both = std::make_unique<TwoProcessors>();
   both->fixture = std::move(fixture);
   RatePointFixture& cpu = *both->fixture;
+  const bool has_face_inertia = cpu.face_inertia.has_value();
+  EXPECT_TRUE(has_face_inertia);
+  if (!has_face_inertia) {
+    return nullptr;
+  }
   both->face_place_count = std::size_t{cpu.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
   const bool is_cpu_built = BuildRatePoints(cpu.inputs(), cpu.buffers()).has_value();
   EXPECT_TRUE(is_cpu_built);
@@ -176,10 +181,16 @@ void ApplyFaceInertia(TwoProcessors& both, std::size_t face, double inertia) {
   EXPECT_TRUE(WriteFaceValues(both.face_inertia, both.mirror->buffers->arrays().face_inertia));
 }
 
-std::vector<double> BuildRandomValues(std::size_t count, std::uint64_t seed) {
-  std::mt19937_64 random(seed);
+// How many random values in [-1, 1) to draw, and the seed of the generator.
+struct RandomValuesSettings {
+  std::size_t count = 0;
+  std::uint64_t seed = 0;
+};
+
+std::vector<double> BuildRandomValues(const RandomValuesSettings& settings) {
+  std::mt19937_64 random(settings.seed);
   std::uniform_real_distribution<double> uniform(-1.0, 1.0);
-  std::vector<double> values(count);
+  std::vector<double> values(settings.count);
   for (double& value : values) {
     value = uniform(random);
   }
@@ -202,7 +213,7 @@ ReadComputed(const ViscosityBuffers& buffers, const grid::FaceValues<double>& mo
 }
 
 // Runs the passes on the CPU for `velocity` and reads what they left. Fails the test when a pass fails.
-Computed ComputeOnCpu(TwoProcessors& both, const std::vector<double>& velocity_values) {
+Computed ComputeOnCpu(const TwoProcessors& both, const std::vector<double>& velocity_values) {
   RatePointFixture& cpu = *both.fixture;
   std::optional<pressure::HeldFaceValues<double>> velocity =
       pressure::BuildHeldFaceValues<double>(cpu.staggered_grid(), 0.0);
@@ -236,7 +247,7 @@ Computed ComputeOnCpu(TwoProcessors& both, const std::vector<double>& velocity_v
 }
 
 // Runs the same passes on the GPU for `velocity_values`. Fails the test when a pass fails.
-Computed ComputeOnGpu(TwoProcessors& both, const std::vector<double>& velocity_values) {
+Computed ComputeOnGpu(const TwoProcessors& both, const std::vector<double>& velocity_values) {
   GpuFaceArrays& arrays = *both.gpu_arrays;
   ViscosityBuffers& buffers = *both.mirror->buffers;
   EXPECT_TRUE(WriteFaceValues(velocity_values, arrays.velocity));
@@ -295,7 +306,7 @@ TEST(ViscosityPasses, OnGpu_MatchesCpu) {
     const char* const name = names[name_index++];
     const std::unique_ptr<TwoProcessors> both = BuildTwoProcessors(build_fixture());
     ASSERT_NE(both, nullptr) << name;
-    const std::vector<double> velocity = BuildRandomValues(both->face_place_count, 30);
+    const std::vector<double> velocity = BuildRandomValues({.count = both->face_place_count, .seed = 30});
     const Computed cpu = ComputeOnCpu(*both, velocity);
     const Computed gpu = ComputeOnGpu(*both, velocity);
     ASSERT_FALSE(cpu.point_rate.empty()) << name;
@@ -311,12 +322,13 @@ TEST(ViscosityPasses, OnGpu_MatchesCpu) {
 TEST(ViscosityPasses, OnGpuTwice_SameFields) {
   const std::unique_ptr<TwoProcessors> both = BuildTwoProcessors(BuildChannel());
   ASSERT_NE(both, nullptr);
-  const std::vector<double> velocity = BuildRandomValues(both->face_place_count, 31);
+  const std::vector<double> velocity = BuildRandomValues({.count = both->face_place_count, .seed = 31});
   const Computed first = ComputeOnGpu(*both, velocity);
   const Computed second = ComputeOnGpu(*both, velocity);
   ASSERT_FALSE(first.point_rate.empty());
   const auto to_words = [](const std::vector<double>& values) {
     std::vector<std::uint64_t> words;
+    words.reserve(values.size());
     for (const double value : values) {
       words.push_back(std::bit_cast<std::uint64_t>(value));
     }
@@ -346,7 +358,7 @@ struct TwoFailures {
   std::optional<ViscosityFailure> gpu;
 };
 
-TwoFailures ComputeFailures(TwoProcessors& both, const std::vector<double>& velocity_values) {
+TwoFailures ComputeFailures(const TwoProcessors& both, const std::vector<double>& velocity_values) {
   TwoFailures failures;
   RatePointFixture& cpu = *both.fixture;
   std::optional<pressure::HeldFaceValues<double>> velocity =
@@ -399,7 +411,7 @@ TEST(ViscosityPasses, OnGpuWithNotFiniteVelocity_IsTheCpuRateFailure) {
   const std::int32_t last_point = cpu_buffers.rate_point_count() - 1;
   const std::uint32_t face =
       arrays.coefficients.data()[arrays.points.data()[last_point].first_coefficient].face_piece_index.value;
-  std::vector<double> velocity = BuildRandomValues(both->face_place_count, 32);
+  std::vector<double> velocity = BuildRandomValues({.count = both->face_place_count, .seed = 32});
   velocity[face] = std::numeric_limits<double>::quiet_NaN();
   const TwoFailures failures = ComputeFailures(*both, velocity);
   ASSERT_TRUE(failures.cpu.has_value());
@@ -417,7 +429,7 @@ TEST(ViscosityPasses, OnGpuWithNotFiniteFaceInertia_IsTheCpuMomentumFailure) {
     ++solved_face;
   }
   ApplyFaceInertia(*both, solved_face, std::numeric_limits<double>::infinity());
-  const TwoFailures failures = ComputeFailures(*both, BuildRandomValues(both->face_place_count, 33));
+  const TwoFailures failures = ComputeFailures(*both, BuildRandomValues({.count = both->face_place_count, .seed = 33}));
   ASSERT_TRUE(failures.cpu.has_value());
   ASSERT_TRUE(failures.gpu.has_value());
   EXPECT_EQ(failures.cpu->error, ViscosityError::kNotFinite);
@@ -501,9 +513,8 @@ TEST(ViscosityPasses, FaceArrayOnTheOtherProcessorThanTheBuffers_IsRunOnCallFail
   );
 }
 
-// kViscosityPassStackBytes is the first value of what the pass functions keep, replaced by the largest frame the
-// three-architecture CUDA check measures; this compares the constant with the compiler's own figure: the functions keep
-// at most the constant.
+// kViscosityPassStackBytes is the measured frame of the pass functions (0 bytes on sm_86, sm_89 and sm_120); this
+// compares the constant with the compiler's own figure: the functions keep at most the constant.
 TEST(ReadViscosityPassStackOnGpu, StackOfThePasses_IsWithinTheConstant) {
   std::uint64_t largest_bytes = 0;
   ASSERT_EQ(ReadViscosityPassStackOnGpu(&largest_bytes), RunOnCallStatus::kDone);

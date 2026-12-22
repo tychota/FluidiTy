@@ -21,9 +21,10 @@
 //   `#if defined(FLUIDITY_HAS_GPU)`. It uses the C++20 subset and includes no CPU-only header.
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container) gives each GPU function of
-//   viscosity/rate_points_gpu.cu a stack frame for each thread. kRatePointStackBytes is the largest. Measured for
-//   sm_86 (the one-architecture build): CountPointsOfRange 7,736 bytes,
-//   WritePointsOfRange 7,712, WriteFailureOfKey 7,576, ApplyCellViscosityOfRange 456, and 0 for every other function.
+//   viscosity/rate_points_gpu.cu a stack frame for each thread. kRatePointStackBytes is the largest. Measured on the
+//   preset's three architectures. sm_120: WriteFailureOfKey 7,776 bytes (the largest), CountPointsOfRange 7,392,
+//   WritePointsOfRange 7,392. sm_86 and sm_89: CountPointsOfRange 7,736, WritePointsOfRange 7,712, WriteFailureOfKey
+//   7,576. ApplyCellViscosityOfRange 456 on all three, and 0 for every other function.
 //   It is above the driver's default stack of 1,024 bytes, so the stack of the viscosity module is reserved once at
 //   setup (the pattern of pressure/pressure_stack_gpu.h), and a launch never has to grow it.
 //
@@ -47,10 +48,10 @@
 namespace fluidity::viscosity {
 
 // The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
-// largest local memory any GPU function of the rate point build keeps. Bytes. ptxas measured it for sm_86 as the frame
-// of CountPointsOfRange (WritePointsOfRange 7,712, WriteFailureOfKey 7,576, ApplyCellViscosityOfRange 456, every other
-// function 0).
-inline constexpr std::uint64_t kRatePointStackBytes = 7736;
+// largest local memory any GPU function of the rate point build keeps. Bytes. Measured: ptxas (-Xptxas=-v) gave 7,776
+// on sm_120 as the frame of WriteFailureOfKey, the largest over sm_86, sm_89 and sm_120 (sm_86 and sm_89:
+// CountPointsOfRange 7,736).
+inline constexpr std::uint64_t kRatePointStackBytes = 7776;
 
 // Raises *largest_bytes to the most local memory per thread that any GPU function of the rate point build keeps, as
 // the compiler sized it (cudaFuncGetAttributes, localSizeBytes).

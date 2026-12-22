@@ -340,12 +340,10 @@ TEST(BuildViscosityStackEstimate, OnCpu_CountsNothing) {
   EXPECT_EQ(ComputeMemoryBytes(std::vector<MemoryEstimateEntry>{*entry}, MemoryCounts{}), 0U);
 }
 
-// The stack the GPU functions of every viscosity file may use. The rate point file's frame is what ptxas sized in the
-// CUDA container for sm_86 (7,736 bytes, the frame of the count pass; the three-architecture CUDA check reports the
-// largest over the preset's architectures). The passes' constant is a first value: no frame of that file is measured
-// yet, so its measured bytes here are 0, a lower bound that holds for any frame, and the number the CUDA check reports
-// replaces it. The stack reserved for every resident thread is the largest of the constants, so no launch
-// of any viscosity GPU function needs the driver to grow it.
+// The stack the GPU functions of every viscosity file may use. The frames are what ptxas sized for sm_86, sm_89 and
+// sm_120: the rate point file's largest is 7,776 bytes (WriteFailureOfKey on sm_120), and no function of the passes
+// file keeps any local memory. The stack reserved for every resident thread is the largest of the constants, so no
+// launch of any viscosity GPU function needs the driver to grow it.
 struct MeasuredFileFrame {
   std::string_view file;
   std::uint64_t constant_bytes;
@@ -354,7 +352,7 @@ struct MeasuredFileFrame {
 
 TEST(ViscosityStack, EntryIsAtLeastTheFrameOfEveryGpuFile) {
   const std::vector<MeasuredFileFrame> frames = {
-      {.file = "rate_points_gpu", .constant_bytes = kRatePointStackBytes, .measured_bytes = 7736},
+      {.file = "rate_points_gpu", .constant_bytes = kRatePointStackBytes, .measured_bytes = 7776},
       {.file = "viscosity_passes_gpu", .constant_bytes = kViscosityPassStackBytes, .measured_bytes = 0},
   };
   std::uint64_t largest_measured_bytes = 0;

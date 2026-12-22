@@ -17,7 +17,8 @@
 //   includes no CPU-only header.
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container) gives each GPU function of
-//   viscosity/viscosity_passes_gpu.cu a stack frame for each thread. kViscosityPassStackBytes is the largest. It is
+//   viscosity/viscosity_passes_gpu.cu a stack frame for each thread. kViscosityPassStackBytes is the largest. Measured
+//   on the preset's three architectures (sm_86, sm_89, sm_120): every function keeps 0 bytes. That is
 //   below the driver's default stack of 1,024 bytes, and viscosity/viscosity_stack_gpu.h takes the largest of the
 //   constants of the module's GPU files for the stack it reserves once at setup.
 //
@@ -40,11 +41,9 @@
 namespace fluidity::viscosity {
 
 // The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
-// largest local memory any GPU function of the passes keeps. Bytes. This is a first value, not a measurement: the
-// functions copy no array and build one ViscosityFailure of 32 bytes in the function that writes the failure, so 64
-// bytes is above what they are expected to keep. The three-architecture CUDA check measures it with ptxas
-// (-Xptxas=-v), and a later commit replaces this value with the largest frame it reports.
-inline constexpr std::uint64_t kViscosityPassStackBytes = 64;
+// largest local memory any GPU function of the passes keeps. Bytes. Measured: ptxas (-Xptxas=-v) gave 0 for every
+// function of viscosity_passes_gpu.cu on sm_86, sm_89 and sm_120, so the largest function keeps 0 bytes.
+inline constexpr std::uint64_t kViscosityPassStackBytes = 0;
 
 // Raises *largest_bytes to the most local memory per thread that any GPU function of the passes keeps, as the compiler
 // sized it (cudaFuncGetAttributes, localSizeBytes).
