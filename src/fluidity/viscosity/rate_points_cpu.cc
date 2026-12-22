@@ -30,9 +30,10 @@ ViscosityFailure BuildFailure(ViscosityError error) {
 
 // The failure of an item of `cell`: the item's error and values, the cell it read and the face piece it blames.
 ViscosityFailure ToItemFailure(const RatePointItemResult& item, grid::CellPlaceIndex cell) {
+  const bool is_border_cell = item.cell_place != grid::kNoIndex;
   return {
       .error = item.error,
-      .cell_index = cell,
+      .cell_index = is_border_cell ? grid::CellPlaceIndex{.value = item.cell_place} : cell,
       .face_piece_index = {.value = item.face_place},
       .magnitude = item.magnitude,
   };
@@ -173,8 +174,33 @@ ViscosityFailure CheckRoom(const RatePointInputs& inputs, const ViscosityBuffers
   return {};
 }
 
+// The first and one past the last cell place of the blocks of the range.
+struct PlaceRange {
+  std::uint32_t first_place = 0;
+  std::uint32_t end_place = 0;
+};
+
+PlaceRange FindPlaceRange(const RatePointInputs& inputs) {
+  const std::uint32_t first_place =
+      inputs.block_range.first_block * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  const std::uint32_t end_place =
+      first_place + (inputs.block_range.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock));
+  return {.first_place = first_place, .end_place = end_place};
+}
+
+// The arrays the viscosity of a cell is computed from.
+CellAmountsOnProcessor ToCellAmounts(const RatePointInputs& inputs, const transfer::CellsFromParticles& amounts) {
+  return {
+      .current_volume = amounts.current_volume.data(),
+      .ingredient_volume = amounts.ingredient_volume.data(),
+      .ingredient_viscosity = inputs.ingredient_viscosity.data(),
+      .ingredient_count = static_cast<int>(amounts.ingredient_count),
+  };
+}
+
 // Writes cell_viscosity for every place of the blocks of the range (step 3). Gives the failure of the first cell that
-// has one.
+// has one. The border cells around the range are not written: the edge shear points compute their viscosity from the
+// same amounts (FindEdgeCellViscosity).
 ViscosityFailure ApplyCellViscosity(
     const RatePointInputs& inputs,
     const transfer::CellsFromParticles& amounts,
@@ -182,18 +208,10 @@ ViscosityFailure ApplyCellViscosity(
 ) {
   const grid::GridTables tables = inputs.grid->tables(RunOn::kCpu);
   const pressure::CellGeometry* cell_geometries = inputs.geometry->cells->data();
-  const CellAmountsOnProcessor cell_amounts = {
-      .current_volume = amounts.current_volume.data(),
-      .ingredient_volume = amounts.ingredient_volume.data(),
-      .ingredient_viscosity = inputs.ingredient_viscosity.data(),
-      .ingredient_count = static_cast<int>(amounts.ingredient_count),
-  };
+  const CellAmountsOnProcessor cell_amounts = ToCellAmounts(inputs, amounts);
   double* cell_viscosity = buffers.arrays().cell_viscosity.data();
-  const std::uint32_t first_place =
-      inputs.block_range.first_block * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  const std::uint32_t end_place =
-      first_place + (inputs.block_range.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock));
-  for (std::uint32_t place = first_place; place < end_place; ++place) {
+  const PlaceRange places = FindPlaceRange(inputs);
+  for (std::uint32_t place = places.first_place; place < places.end_place; ++place) {
     const grid::CellPlaceIndex cell{.value = place};
     const bool has_liquid =
         tables.cell_states[place] == grid::CellState::kActive && cell_geometries[place].filled_volume > 0.0;
@@ -216,12 +234,21 @@ struct WrittenCounts {
   std::int32_t coefficient_count = 0;
 };
 
-// What the edge shear steps read: the geometry, the cell viscosity, the face inertia and the solids of `inputs`.
-EdgeShearInputs ToEdgeShearInputs(const RatePointInputs& inputs, const ViscosityBuffers& buffers) {
+// What the edge shear steps read: the geometry, the cell viscosity of the range, the cell amounts for the border cells,
+// the face inertia and the solids of `inputs`.
+EdgeShearInputs ToEdgeShearInputs(
+    const RatePointInputs& inputs,
+    const transfer::CellsFromParticles& amounts,
+    const ViscosityBuffers& buffers
+) {
+  const PlaceRange places = FindPlaceRange(inputs);
   return {
       .tables = inputs.grid->tables(RunOn::kCpu),
       .geometry = pressure::ToGeometrySnapshotOnProcessor(*inputs.geometry),
       .cell_viscosity = buffers.arrays().cell_viscosity.data(),
+      .amounts = ToCellAmounts(inputs, amounts),
+      .first_place = places.first_place,
+      .end_place = places.end_place,
       .face_inertia = inputs.face_inertia == nullptr ? nullptr : inputs.face_inertia->data(),
       .solids = inputs.solids.data(),
       .solid_slip_length = inputs.solid_slip_length.empty() ? nullptr : inputs.solid_slip_length.data(),
@@ -229,33 +256,22 @@ EdgeShearInputs ToEdgeShearInputs(const RatePointInputs& inputs, const Viscosity
   };
 }
 
-// The first and one past the last cell place of the blocks of the range.
-struct PlaceRange {
-  std::uint32_t first_place = 0;
-  std::uint32_t end_place = 0;
-};
-
-PlaceRange FindPlaceRange(const RatePointInputs& inputs) {
-  const std::uint32_t first_place =
-      inputs.block_range.first_block * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  const std::uint32_t end_place =
-      first_place + (inputs.block_range.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock));
-  return {.first_place = first_place, .end_place = end_place};
-}
-
 // Writes the stretch points of every active cell with filled_volume above 0 in the blocks of the range (step 4), each
 // cell's three stretch points then the edge shear points the cell builds, so the points of a cell are one run: this
 // pass writes the stretch points and leaves room after them for the cell's shear points, counted by running the shear
 // step without writing. Gives the failure of the first cell whose stretch points fail; `shear_failure` gets the first
 // failure of a cell's shear points, which ApplyShearPoints reports once no stretch point fails, so the first failure is
-// the one of the smallest item kind and then the smallest cell. `written` holds the counts of the cells before.
+// the one of the smallest item kind and then the smallest cell. A cell whose points do not fit ends the pass at once
+// with kBuffersTooSmall, which then comes before a shear failure held from an earlier cell. `written` holds the counts
+// of the cells before.
 ViscosityFailure ApplyStretchPoints(
     const RatePointInputs& inputs,
+    const transfer::CellsFromParticles& amounts,
     ViscosityBuffers& buffers,
     WrittenCounts& written,
     ViscosityFailure& shear_failure
 ) {
-  const EdgeShearInputs shear_inputs = ToEdgeShearInputs(inputs, buffers);
+  const EdgeShearInputs shear_inputs = ToEdgeShearInputs(inputs, amounts, buffers);
   const grid::GridTables& tables = shear_inputs.tables;
   const pressure::CellGeometry* cell_geometries = shear_inputs.geometry.cells;
   const pressure::FacePieceGeometry* face_pieces = shear_inputs.geometry.face_pieces;
@@ -314,8 +330,12 @@ ViscosityFailure ApplyStretchPoints(
 // Writes the edge shear points of every active cell of the blocks of the range into the room ApplyStretchPoints left
 // after each cell's stretch points, with the coefficients after the cell's stretch coefficients. Runs only when no
 // stretch point failed and no cell's shear points failed, so every step gives the points it gave there.
-void ApplyShearPoints(const RatePointInputs& inputs, ViscosityBuffers& buffers) {
-  const EdgeShearInputs shear_inputs = ToEdgeShearInputs(inputs, buffers);
+void ApplyShearPoints(
+    const RatePointInputs& inputs,
+    const transfer::CellsFromParticles& amounts,
+    ViscosityBuffers& buffers
+) {
+  const EdgeShearInputs shear_inputs = ToEdgeShearInputs(inputs, amounts, buffers);
   const grid::GridTables& tables = shear_inputs.tables;
   const pressure::CellGeometry* cell_geometries = shear_inputs.geometry.cells;
   const pressure::FacePieceGeometry* face_pieces = shear_inputs.geometry.face_pieces;
@@ -393,14 +413,14 @@ std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inp
   // Step 4: the stretch points, with room for the edge shear points of each cell, then the edge shear points.
   WrittenCounts written;
   ViscosityFailure shear_failure;
-  problem = ApplyStretchPoints(inputs, buffers, written, shear_failure);
+  problem = ApplyStretchPoints(inputs, amounts, buffers, written, shear_failure);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
   if (shear_failure.error != ViscosityError::kNone) {
     return std::unexpected(shear_failure);
   }
-  ApplyShearPoints(inputs, buffers);
+  ApplyShearPoints(inputs, amounts, buffers);
 
   // Step 5: the points are valid for the geometry's try.
   buffers.set_rate_point_counts(written.point_count, written.coefficient_count);

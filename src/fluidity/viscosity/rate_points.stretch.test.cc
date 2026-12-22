@@ -298,7 +298,6 @@ void CheckRigidMotionHasNoStretch(testing::SceneLayout layout, VelocityFunction 
   EXPECT_EQ(FindStretchPoints(snapshot).size(), 3 * liquid_cell_count);
   double largest_rate = 0.0;
   for (const DeformationRatePoint& point : FindStretchPoints(snapshot)) {
-    EXPECT_EQ(point.kind, RatePointKind::kStretch);
     EXPECT_EQ(point.rate_from_solids, 0.0);
     // The speed is at most 1 m/s and the cells are 0.125 m or more across: a wrong coefficient would give 10 1/s or
     // more; round-off gives about 1e-15.
@@ -634,7 +633,22 @@ TEST(BuildRatePoints, FewerPointsThanCells_IsBuffersTooSmall) {
   const std::expected<void, ViscosityFailure> built = BuildRatePoints(fixture->inputs(), *small->buffers);
   ASSERT_FALSE(built.has_value());
   EXPECT_EQ(built.error().error, ViscosityError::kBuffersTooSmall);
-  EXPECT_GT(built.error().magnitude, 3.0 * 64 - 1);
+  // The points needed at the first cell that does not fit: the points of the cells before it and its own, from a build
+  // with room. A cell's points are one run of the snapshot (3 stretch points then its edge shear points).
+  ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value());
+  const RatePointsSnapshot full = ReadRatePoints(fixture->buffers());
+  constexpr std::size_t kRoom = (3 * 64) - 1;
+  std::size_t points_needed = 0;
+  for (std::size_t point = 0; point < full.points.size() && points_needed <= kRoom;) {
+    std::size_t run_end = point;
+    while (run_end < full.points.size() && full.points[run_end].cell.value == full.points[point].cell.value) {
+      ++run_end;
+    }
+    points_needed += run_end - point;
+    point = run_end;
+  }
+  ASSERT_GT(points_needed, kRoom);
+  EXPECT_EQ(built.error().magnitude, static_cast<double>(points_needed));
   EXPECT_EQ(built.error().limit, 3.0 * 64 - 1);
   EXPECT_EQ(small->buffers->rate_point_step_try(), 0U);
   EXPECT_EQ(small->buffers->rate_point_count(), 0);

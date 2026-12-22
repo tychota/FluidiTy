@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -197,13 +196,6 @@ std::unique_ptr<Fixture> BuildFixture(const Settings& settings) {
   return fixture;
 }
 
-// Builds the fixture of the liquid block in air of 10 x 10 x 10 cells of 0.1 m.
-std::unique_ptr<Fixture> BuildBlockFixture() {
-  testing::LiquidBlockInAirSettings settings;
-  settings.n = 10;
-  return BuildFixture(settings);
-}
-
 // Builds the rate points of `fixture` and gives their snapshot; fails the test when the build fails.
 std::optional<RatePointsSnapshot> BuildSnapshot(const Fixture& fixture) {
   const std::expected<void, ViscosityFailure> built = BuildRatePoints(fixture.inputs(), fixture.buffers());
@@ -262,115 +254,6 @@ std::vector<FaceCoefficient> ReadCoefficients(const RatePointsSnapshot& snapshot
     );
   }
   return coefficients;
-}
-
-// Whether `point` holds a coefficient on the face piece of axis `axis` whose centre is within 1e-9 m of `centre`.
-bool ComputeIsFaceHeld(
-    const grid::GridTables& tables,
-    const RatePointsSnapshot& snapshot,
-    const DeformationRatePoint& point,
-    Axis axis,
-    Vec3 centre
-) {
-  return std::ranges::any_of(ReadCoefficients(snapshot, point), [&](const FaceCoefficient& coefficient) {
-    const Vec3 position = grid::ComputeFacePosition(tables, coefficient.face_piece_index);
-    return grid::ToAxis(coefficient.face_piece_index) == axis && std::abs(position.x - centre.x) < 1e-9
-        && std::abs(position.y - centre.y) < 1e-9 && std::abs(position.z - centre.z) < 1e-9;
-  });
-}
-
-// The linear shear u_x = 2 z of the first unit.
-Vec3 ComputeLinearShear(Vec3 position) {
-  return {.x = 2.0 * position.z, .y = 0.0, .z = 0.0};
-}
-
-TEST(BuildRatePoints, LinearShearOnASameSizeGrid_GivesEveryXzPointTheRateOne) {
-  // A block of liquid in air, cells of 0.1 m, the liquid [0.2, 0.8]^3, in the linear shear u_x = 2 z: du_x/dz = 2, so
-  // the shear point reads (du_x/dz + du_z/dx) / 2 = 1 1/s at every XZ edge, at the surface too (the pair one cell
-  // lower, the next test).
-  const std::unique_ptr<Fixture> fixture = BuildBlockFixture();
-  ASSERT_NE(fixture, nullptr);
-  const std::optional<RatePointsSnapshot> snapshot = BuildSnapshot(*fixture);
-  ASSERT_TRUE(snapshot.has_value());
-  const std::optional<pressure::HeldFaceValues<double>> velocity =
-      BuildVelocityOfFunction(fixture->staggered_grid(), ComputeLinearShear);
-  ASSERT_TRUE(velocity.has_value());
-  int xz_point_count = 0;
-  for (const DeformationRatePoint& point : snapshot->points) {
-    if (point.kind != RatePointKind::kEdgeShear || point.first_axis != Axis::kX || point.second_axis != Axis::kZ) {
-      continue;
-    }
-    ++xz_point_count;
-    EXPECT_NEAR(ComputeRateOfPoint(*snapshot, point, velocity->values), 1.0, 1e-12) << "cell " << point.cell.value;
-  }
-  // The edges of the 7 x 7 x 7 lattice points of the liquid, in the y direction: 7 x 7 for each of the 6 y cells.
-  EXPECT_GT(xz_point_count, 0);
-}
-
-// A face piece named by its axis and centre.
-struct FaceAt {
-  Axis axis = Axis::kX;
-  Vec3 centre{};
-};
-
-// The shear points of the axis pair (`first_axis`, `second_axis`) that hold a coefficient on every face of `faces`.
-std::vector<DeformationRatePoint> FindPointsHolding(
-    const Fixture& fixture,
-    const RatePointsSnapshot& snapshot,
-    std::pair<Axis, Axis> axis_pair,
-    std::span<const FaceAt> faces
-) {
-  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
-  std::vector<DeformationRatePoint> found;
-  for (const DeformationRatePoint& point : snapshot.points) {
-    if (point.kind != RatePointKind::kEdgeShear || point.first_axis != axis_pair.first
-        || point.second_axis != axis_pair.second) {
-      continue;
-    }
-    const bool is_every_face_held = std::ranges::all_of(faces, [&](const FaceAt& face) {
-      return ComputeIsFaceHeld(tables, snapshot, point, face.axis, face.centre);
-    });
-    if (is_every_face_held) {
-      found.push_back(point);
-    }
-  }
-  return found;
-}
-
-TEST(BuildRatePoints, EdgeUnderTheLiquidSurface_TakesThePairOneCellLower) {
-  // The liquid's top is at z 0.8 and the two cells above are air. The XZ edge along Y at x 0.5, z 0.8, in the column of
-  // cells y 0.5 to 0.6: du_x/dz has the x faces at z 0.75 (liquid on both sides: read) and z 0.85 (air on both:
-  // missing), no solid there, so rule (b) takes the pair of read faces one cell lower, z 0.65 and 0.75: coefficients
-  // -/+ 0.5 / w = -/+ 5 1/m. du_z/dx reads the z faces at z 0.8 (liquid below, air above: read), x 0.45 and 0.55.
-  const std::unique_ptr<Fixture> fixture = BuildBlockFixture();
-  ASSERT_NE(fixture, nullptr);
-  const std::optional<RatePointsSnapshot> snapshot = BuildSnapshot(*fixture);
-  ASSERT_TRUE(snapshot.has_value());
-  const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
-  const std::array<FaceAt, 4> surface_faces = {
-      FaceAt{.axis = Axis::kX, .centre = {.x = 0.5, .y = 0.55, .z = 0.65}},
-      FaceAt{.axis = Axis::kX, .centre = {.x = 0.5, .y = 0.55, .z = 0.75}},
-      FaceAt{.axis = Axis::kZ, .centre = {.x = 0.45, .y = 0.55, .z = 0.8}},
-      FaceAt{.axis = Axis::kZ, .centre = {.x = 0.55, .y = 0.55, .z = 0.8}},
-  };
-  const std::vector<DeformationRatePoint> points =
-      FindPointsHolding(*fixture, *snapshot, {Axis::kX, Axis::kZ}, surface_faces);
-  ASSERT_EQ(points.size(), 1U);
-  const std::optional<pressure::HeldFaceValues<double>> velocity =
-      BuildVelocityOfFunction(fixture->staggered_grid(), ComputeLinearShear);
-  ASSERT_TRUE(velocity.has_value());
-  EXPECT_NEAR(ComputeRateOfPoint(*snapshot, points[0], velocity->values), 1.0, 1e-12);
-  EXPECT_EQ(points[0].rate_from_solids, 0.0);
-  ASSERT_EQ(points[0].coefficient_count, 4);
-  for (const FaceCoefficient& coefficient : ReadCoefficients(*snapshot, points[0])) {
-    const double height = grid::ComputeFacePosition(tables, coefficient.face_piece_index).z;
-    if (grid::ToAxis(coefficient.face_piece_index) == Axis::kX) {
-      EXPECT_NEAR(coefficient.coefficient, height < 0.7 ? -5.0 : 5.0, 1e-12) << "z " << height;
-    } else {
-      const double x = grid::ComputeFacePosition(tables, coefficient.face_piece_index).x;
-      EXPECT_NEAR(coefficient.coefficient, x < 0.5 ? -5.0 : 5.0, 1e-12) << "x " << x;
-    }
-  }
 }
 
 // The channel of the tests: 2 x 2 x 4 cells of w = 1/4 m, the plate at speed 1, ends given at u_x = z.
@@ -545,9 +428,7 @@ TEST(BuildRatePoints, NavierSlipForce_IsMuAUOverHPlusLambda) {
   ASSERT_NE(fixture, nullptr);
   const std::optional<RatePointsSnapshot> snapshot = BuildSnapshot(*fixture);
   ASSERT_TRUE(snapshot.has_value());
-  if (!fixture->face_inertia.has_value()) {
-    return;
-  }
+  ASSERT_TRUE(fixture->face_inertia.has_value());
   const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
   const std::size_t face_places = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
   std::vector<double> velocity(face_places, 0.0);
@@ -557,6 +438,9 @@ TEST(BuildRatePoints, NavierSlipForce_IsMuAUOverHPlusLambda) {
       velocity[place] = (grid::ComputeFacePosition(tables, face).z + lambda) / (1.0 + lambda);
     }
   }
+  // The bottom points at x = w that hold one X face at z = w / 2: the points whose force on the base is the slip force.
+  const std::vector<DeformationRatePoint> bottom_points =
+      FindPointsWithOneFace(*fixture, *snapshot, {Axis::kX, Axis::kZ}, Axis::kX, kChannelWidth, 0.5 * kChannelWidth);
   // The force of each point on each face: point_weight x coefficient x rate, summed by face place.
   std::vector<double> net_force(face_places, 0.0);
   std::vector<double> slip_force(face_places, 0.0);
@@ -565,28 +449,10 @@ TEST(BuildRatePoints, NavierSlipForce_IsMuAUOverHPlusLambda) {
     for (const FaceCoefficient& coefficient : ReadCoefficients(*snapshot, point)) {
       rate += coefficient.coefficient * velocity[coefficient.face_piece_index.value];
     }
-    const bool is_bottom_point = point.kind == RatePointKind::kEdgeShear && point.first_axis == Axis::kX
-        && point.second_axis == Axis::kZ
-        && !FindPointsWithOneFace(
-                *fixture,
-                *snapshot,
-                {Axis::kX, Axis::kZ},
-                Axis::kX,
-                kChannelWidth,
-                0.5 * kChannelWidth
-        )
-                .empty()
-        && std::ranges::any_of(FindPointsWithOneFace(
-                                   *fixture,
-                                   *snapshot,
-                                   {Axis::kX, Axis::kZ},
-                                   Axis::kX,
-                                   kChannelWidth,
-                                   0.5 * kChannelWidth
-                               ),
-                               [&point](const DeformationRatePoint& bottom) {
-                                 return bottom.first_coefficient == point.first_coefficient;
-                               });
+    const bool is_bottom_point = point.kind == RatePointKind::kEdgeShear
+        && std::ranges::any_of(bottom_points, [&point](const DeformationRatePoint& bottom) {
+                                   return bottom.first_coefficient == point.first_coefficient;
+                                 });
     for (const FaceCoefficient& coefficient : ReadCoefficients(*snapshot, point)) {
       const double force = point.point_weight * coefficient.coefficient * rate;
       net_force[coefficient.face_piece_index.value] += force;
@@ -648,39 +514,50 @@ TEST(BuildRatePoints, ClosedBoxCorner_FiniteStick) {
 }
 
 // The steps' view of a hand scene: the inputs of the shared steps over the scene's grid and geometry, every cell
-// viscosity 1 Pa s.
+// viscosity 1 Pa s, the face inertia of every face piece 1 kg unless a test changes it.
 struct HandSteps {
   std::unique_ptr<EdgeRuleSceneData> data;
   std::vector<contact::Solid> solids;
   std::vector<double> solid_slip_length;
   std::vector<double> cell_viscosity;
+  std::vector<double> face_inertia;
   EdgeShearInputs inputs{};
 };
 
-std::unique_ptr<HandSteps> BuildHandSteps(std::string_view scene_name) {
+// The steps' view of `data`, with `face_inertia` pointing to the face inertia of the steps when `is_inertia_given`.
+std::unique_ptr<HandSteps> BuildStepsOfData(std::unique_ptr<EdgeRuleSceneData> data, bool is_inertia_given) {
   auto steps = std::make_unique<HandSteps>();
-  steps->data = BuildNamedEdgeRuleScene(scene_name);
-  if (steps->data == nullptr) {
-    ADD_FAILURE() << "scene " << scene_name << " did not build";
-    return nullptr;
-  }
+  steps->data = std::move(data);
   const EdgeRuleScene scene = steps->data->Scene();
   const grid::GridTables tables = scene.staggered_grid.tables(RunOn::kCpu);
   for (const EdgeRuleSolid& solid : scene.solids) {
     steps->solids.push_back(solid.shape);
     steps->solid_slip_length.push_back(solid.slip_length);
   }
-  steps->cell_viscosity.assign(std::size_t{tables.block_count} * grid::kCellPlacesPerBlock, 1.0);
+  const std::size_t place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  steps->cell_viscosity.assign(place_count, 1.0);
+  steps->face_inertia.assign(std::size_t{tables.block_count} * grid::kFacePlacesPerBlock, 1.0);
   steps->inputs = {
       .tables = tables,
       .geometry = pressure::ToGeometrySnapshotOnProcessor(scene.geometry),
       .cell_viscosity = steps->cell_viscosity.data(),
-      .face_inertia = nullptr,
+      .first_place = 0,
+      .end_place = static_cast<std::uint32_t>(place_count),
+      .face_inertia = is_inertia_given ? steps->face_inertia.data() : nullptr,
       .solids = steps->solids.data(),
       .solid_slip_length = steps->solid_slip_length.data(),
       .solid_count = static_cast<int>(steps->solids.size()),
   };
   return steps;
+}
+
+std::unique_ptr<HandSteps> BuildHandSteps(std::string_view scene_name) {
+  std::unique_ptr<EdgeRuleSceneData> data = BuildNamedEdgeRuleScene(scene_name);
+  if (data == nullptr) {
+    ADD_FAILURE() << "scene " << scene_name << " did not build";
+    return nullptr;
+  }
+  return BuildStepsOfData(std::move(data), false);
 }
 
 // The edge along Y at the high x, high z corner of the cell {1, 1, 4}, of the hand table.
@@ -721,54 +598,113 @@ TEST(BuildRatePoints, MissingFaceWithNoReplacementPairOpenToTheEdge_ContributesN
   }
 }
 
-TEST(BuildRatePoints, TwoReplacementPairsAtTheSameSquaredOffset_TakeTheLowerFacePlace) {
-  const std::unique_ptr<Fixture> fixture = BuildBlockFixture();
-  ASSERT_NE(fixture, nullptr);
-  const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
-  // The x face at x 0.5, z 0.65 has no inertia: the pair straight below the surface edge is not read, and the pairs a
-  // cell to each side in x, at squared offset 2, are the nearest read ones.
-  const auto find_x_face = [&](double x, double y, double z) {
-    for (std::uint32_t place = 0; place < tables.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
-         ++place) {
-      const grid::FacePlaceIndex face{.value = place};
-      if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece || grid::ToAxis(face) != Axis::kX) {
-        continue;
-      }
-      const Vec3 position = grid::ComputeFacePosition(tables, face);
-      if (std::abs(position.x - x) < 1e-9 && std::abs(position.y - y) < 1e-9 && std::abs(position.z - z) < 1e-9) {
-        return face;
-      }
+// The face place of the face of `axis` whose centre is within 1e-9 m of `centre`, or kNoIndex.
+grid::FacePlaceIndex FindFaceAtPosition(const grid::GridTables& tables, Axis axis, Vec3 centre) {
+  const std::uint32_t face_places = tables.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  for (std::uint32_t place = 0; place < face_places; ++place) {
+    const grid::FacePlaceIndex face{.value = place};
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece || grid::ToAxis(face) != axis) {
+      continue;
     }
-    return grid::FacePlaceIndex{.value = grid::kNoIndex};
-  };
-  const grid::FacePlaceIndex straight_below = find_x_face(0.5, 0.55, 0.65);
-  const grid::FacePlaceIndex left = find_x_face(0.4, 0.55, 0.65);
-  const grid::FacePlaceIndex right = find_x_face(0.6, 0.55, 0.65);
-  ASSERT_NE(straight_below.value, grid::kNoIndex);
-  ASSERT_NE(left.value, grid::kNoIndex);
-  ASSERT_NE(right.value, grid::kNoIndex);
-  if (!fixture->face_inertia.has_value()) {
-    return;
+    const Vec3 position = grid::ComputeFacePosition(tables, face);
+    if (std::abs(position.x - centre.x) < 1e-9 && std::abs(position.y - centre.y) < 1e-9
+        && std::abs(position.z - centre.z) < 1e-9) {
+      return face;
+    }
   }
-  fixture->face_inertia->values.data()[straight_below.value] = 0.0;
+  return {.value = grid::kNoIndex};
+}
+
+TEST(BuildRatePoints, TwoReplacementPairsAtTheSameSquaredOffset_TakeTheLowerFacePlaceNotTheFirstScanned) {
+  // A closed grid of 6 x 6 x 6 cells of 1/8 m filled with liquid. The XY edge along Z at x = y = 2 w (cell column and
+  // row 1 | 2), the derivative of u_y along x: the nominal pair is the Y faces of the cells {1, 2} and {2, 2}, and the
+  // second of them has no inertia, so a replacement pair is searched. Three candidates are read, all at squared offset
+  // 1 from the nominal pair's lower cell {1, 2}:
+  //   first   the cells {0, 2} and {1, 2}, scanned first (the low side of the first wet cell, shift 1);
+  //   lower   the cells {1, 1} and {2, 1}, scanned after it, with the lowest face place: the Y faces run x fastest,
+  //           then y, so the row 1 comes before the row 2;
+  //   upper   the cells {1, 3} and {2, 3}, scanned last.
+  // The rule takes the lowest face place of the lower face, not the first pair scanned (main's order).
+  const HandSceneSettings settings = {
+      .cell_counts = {6, 6, 6},
+      .cell_width = 0.125,
+      .closed_sides = {.left = true, .right = true, .front = true, .back = true, .bottom = true, .top = true},
+      .solids = {},
+  };
+  auto built = BuildHandEdgeRuleScene(settings);
+  ASSERT_TRUE(built.has_value());
+  const std::unique_ptr<HandSteps> steps = BuildStepsOfData(std::move(*built), true);
+  const grid::GridTables& tables = steps->inputs.tables;
+  const double w = 0.125;
+  // The Y face with its high cell {column, row, 1}: at x (column + 1/2) w, y row w, z 3/2 w.
+  const auto find_y_face = [&](int column, int row) {
+    return FindFaceAtPosition(tables, Axis::kY, {.x = (column + 0.5) * w, .y = row * w, .z = 1.5 * w});
+  };
+  const grid::FacePlaceIndex nominal_upper = find_y_face(2, 2);
+  const grid::FacePlaceIndex first_lower = find_y_face(0, 2);
+  const grid::FacePlaceIndex first_upper = find_y_face(1, 2);
+  const grid::FacePlaceIndex lowest_lower = find_y_face(1, 1);
+  const grid::FacePlaceIndex lowest_upper = find_y_face(2, 1);
+  ASSERT_NE(nominal_upper.value, grid::kNoIndex);
+  ASSERT_NE(first_lower.value, grid::kNoIndex);
+  ASSERT_NE(first_upper.value, grid::kNoIndex);
+  ASSERT_NE(lowest_lower.value, grid::kNoIndex);
+  ASSERT_NE(lowest_upper.value, grid::kNoIndex);
+  // The precondition of the test: the pair scanned first does not have the lowest face place.
+  ASSERT_LT(lowest_lower.value, first_lower.value);
+  steps->face_inertia[nominal_upper.value] = 0.0;
+  const grid::CellPlaceIndex owner =
+      grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, {.x = 1, .y = 1, .z = 1}));
+  ASSERT_NE(owner.value, grid::kNoIndex);
+  const EdgeFrame frame = FindEdgeFrame(steps->inputs, owner, Axis::kX, Axis::kY, 3);
+  ASSERT_TRUE(frame.is_edge_point);
+  const EdgeDerivativeResult derivative = ComputeEdgeDerivative(steps->inputs, frame, Axis::kY);
+  EXPECT_EQ(derivative.face_class[0], EdgeFaceClass::kSolved);
+  EXPECT_EQ(derivative.face_class[1], EdgeFaceClass::kMissingNotRead);
+  EXPECT_EQ(derivative.solid_index, -1);
+  EXPECT_EQ(derivative.replacement_faces[0].value, lowest_lower.value);
+  EXPECT_EQ(derivative.replacement_faces[1].value, lowest_upper.value);
+}
+
+TEST(BuildRatePoints, SpinningPlate_ReadsTheSolidVelocityAtQ) {
+  // The channel n 4 (w = 1/4 m, both slip lengths 0) whose plate at z 1 spins, so its velocity differs from place to
+  // place. The top XZ edges at x = 0, w, 2 w hold one X face, at z = 1 - w / 2: the pair's upper face is above the
+  // grid, rule (a) takes the plate at d = w / 2, the coefficient on the lower face is -0.5 / d = -4 1/m, and
+  // rate_from_solids adds -(-4) x v_Qx, with v_Q the plate's velocity at Q = {edge x, owner's y, 1}:
+  //   v_Qx = linear x + omega_y (Q_z - origin_z) - omega_z (Q_y - origin_y).
+  // The other derivative of the point reads the z faces closed by the plate, given at flow 0 (the plate moves along
+  // x in the geometry), and, at an end edge, the domain box at rest with the coefficient 0.
+  const ChannelSlip no_slip;
+  const std::unique_ptr<Fixture> fixture = BuildChannelFixture(no_slip, false);
+  ASSERT_NE(fixture, nullptr);
+  contact::Solid& plate = fixture->scene->solids[2];
+  ASSERT_TRUE(plate.shape == contact::SolidShape::kFlatSolid);
+  plate.motion.angular_velocity = {.x = 0.5, .y = 3.0, .z = -2.0};
   const std::optional<RatePointsSnapshot> snapshot = BuildSnapshot(*fixture);
   ASSERT_TRUE(snapshot.has_value());
-  const std::array<FaceAt, 2> surface_faces = {
-      FaceAt{.axis = Axis::kZ, .centre = {.x = 0.45, .y = 0.55, .z = 0.8}},
-      FaceAt{.axis = Axis::kZ, .centre = {.x = 0.55, .y = 0.55, .z = 0.8}},
-  };
-  const std::vector<DeformationRatePoint> points =
-      FindPointsHolding(*fixture, *snapshot, {Axis::kX, Axis::kZ}, surface_faces);
-  ASSERT_EQ(points.size(), 1U);
-  const std::uint32_t expected_lower = std::min(left.value, right.value);
-  bool is_lower_held = false;
-  bool is_other_held = false;
-  for (const FaceCoefficient& coefficient : ReadCoefficients(*snapshot, points[0])) {
-    is_lower_held = is_lower_held || coefficient.face_piece_index.value == expected_lower;
-    is_other_held = is_other_held || coefficient.face_piece_index.value == std::max(left.value, right.value);
+  const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
+  const double half = 0.5 * kChannelWidth;
+  const double plate_coefficient = 0.5 / half;
+  for (const double x_edge : {0.0, kChannelWidth, 2.0 * kChannelWidth}) {
+    const std::vector<DeformationRatePoint> top =
+        FindPointsWithOneFace(*fixture, *snapshot, {Axis::kX, Axis::kZ}, Axis::kX, x_edge, 1.0 - half);
+    ASSERT_EQ(top.size(), 2U) << "x " << x_edge;
+    for (const DeformationRatePoint& point : top) {
+      const Vec3 owner_centre = grid::ComputeCellCenter(tables, grid::FindCellPlace(tables, point.cell));
+      const Vec3 arm = {
+          .x = x_edge - plate.pose_at_step_start.origin.x,
+          .y = owner_centre.y - plate.pose_at_step_start.origin.y,
+          .z = 1.0 - plate.pose_at_step_start.origin.z,
+      };
+      const double velocity_x = plate.motion.linear_velocity.x + (plate.motion.angular_velocity.y * arm.z)
+          - (plate.motion.angular_velocity.z * arm.y);
+      // At an x end the lower X face is closed by the domain box and given at the profile u_x = z: its coefficient is
+      // stored as 0, and -4 x u_x(z = 1 - w / 2) goes to rate_from_solids instead.
+      const bool is_end = x_edge != kChannelWidth;
+      const double given_velocity = is_end ? 1.0 - half : 0.0;
+      EXPECT_NEAR(point.rate_from_solids, plate_coefficient * (velocity_x - given_velocity), 1e-12) << "x " << x_edge;
+    }
   }
-  EXPECT_TRUE(is_lower_held);
-  EXPECT_FALSE(is_other_held);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

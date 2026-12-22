@@ -21,6 +21,8 @@
 //   that shares an open connection with the edge (rule (b)), or nothing. A read face that is closed, a solid-flow
 //   face, is given: its velocity is the solid's flow through it, so it adds to rate_from_solids and its stored
 //   coefficient is 0.
+//   The weight of an edge point reads the viscosity of its four cells. A cell of the range has it in cell_viscosity; a
+//   border cell, outside the range, gets it from the cell amounts by the same rule, and nothing is written to it.
 //
 // Words:
 //   open volume    the part of a cell outside every solid, in m3 (pressure/geometry_types.h)
@@ -35,7 +37,15 @@
 //          ComputeStretchCoefficientCount, StretchPieceValues, ComputeStretchPieceValues, StretchPointOutputs,
 //          BuildStretchPointsOfCell, EdgeShearInputs, EdgeFaceClass, ComputeEdgeFaceClass, EdgeFrame, FindEdgeFrame,
 //          ComputeIsEdgeConnected, EdgeDerivativeResult, ComputeEdgeDerivative, EdgeShearPoint, BuildEdgeShearPoint,
-//          kMaxEdgeShearPointsPerCell, CellShearPoints, BuildShearPointsOfCell
+//          kMaxEdgeShearPointsPerCell, CellShearPoints, BuildShearPointsOfCell, CellAmountsOnProcessor,
+//          kEdgeAxisAlignmentTolerance, WorldAxisOfColumn, FindWorldAxisOfColumn, SolidFacePlane, ReadAxesColumn,
+//          ReadHalfSize, ComputeSolidFacePlaneCount, FindAxisAlignedFacePlane, FindBoxFacePlane,
+//          FindDomainBoxFacePlane, FindSolidFacePlane, ComputeIsInsideSolidFaceExtent, FindStickSolid, FindEdgeAxis,
+//          FindEdgeCellViscosity, ComputeIsEdgeFaceClosed, ComputeIsEdgeFaceRead, ComputeWithCoordAlongAxis,
+//          ReadCoordAlongAxis, ComputeMovedCoord, FindActiveCellAtCoord, FindFaceAtCoord, ToEdgeCellCoord,
+//          ComputeQuarterVolume, ComputeIsEdgeCellCrossed, ComputeIsOpenConnection, ComputeSquaredCellOffset,
+//          ReplacementPairSearch, ApplyBetterReplacementPair, FindReplacementPair, kMaxEdgeShearCoefficients,
+//          EdgeShearTerms, ApplyFaceTerm, ApplyDerivativeTerms
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h),
 //          GridTables, FindCellLow, ToCellId, ToAxis, FindCellPlace, FindFacePlace, ComputeFaceArea,
 //          ComputeFacePosition, ComputeCellCenter, ComputeCellWidth (grid/grid_tables.h), FindFacePieces,
@@ -68,12 +78,15 @@
 
 namespace fluidity::viscosity {
 
-// What one item found: the error, the face piece that caused it when one did, and the offending value. error is kNone
-// when the item succeeded.
+// What one item found: the error, the face piece that caused it when one did, the cell that caused it when it is not
+// the item's own, and the offending value. error is kNone when the item succeeded.
 struct RatePointItemResult {
   ViscosityError error = ViscosityError::kNone;
   std::uint32_t face_place =
       grid::kNoIndex;  // The face place of the failing piece; kNoIndex when no piece is to blame.
+  // The cell place that caused the failure when it is not the cell the item is for: a border cell whose viscosity an
+  // edge shear point read. kNoIndex: the item's own cell.
+  std::uint32_t cell_place = grid::kNoIndex;
   double magnitude = 0;  // The offending value, in the unit of the quantity.
 };
 
@@ -309,7 +322,12 @@ FLUIDITY_CPU_AND_GPU inline RatePointItemResult BuildStretchPointsOfCell(
 struct EdgeShearInputs {
   grid::GridTables tables{};
   pressure::GeometrySnapshotOnProcessor geometry{};
-  const double* cell_viscosity = nullptr;  // Pa s, by cell place.
+  // Pa s, by cell place, read only for the places in [first_place, end_place): the cells of the range. The viscosity of
+  // a cell outside it, a border cell, is computed from `amounts` and written nowhere (FindEdgeCellViscosity).
+  const double* cell_viscosity = nullptr;
+  CellAmountsOnProcessor amounts{};  // The cell amounts a border cell's viscosity is computed from.
+  std::uint32_t first_place = 0;  // The first cell place of the range.
+  std::uint32_t end_place = 0;  // One past the last cell place of the range.
   // kg, by face place; a face with 0 is given (rule M). Null: a face has inertia when its pressure connection has one,
   // which is the piece's ends being kLiquidToLiquid or kLiquidToAir.
   const double* face_inertia = nullptr;
@@ -692,6 +710,7 @@ struct EdgeFrame {
   Vec3 owner_centre{};  // m, the centre of the cell that built the edge.
   unsigned wet_mask = 0;  // Bit n: cell number n holds liquid at its quarter of the edge.
   double weight = 0;  // kg m2/s: ComputeShearWeight over the four quarters, in cell number order.
+  RatePointItemResult item{};  // The failure of a border cell's viscosity (is_edge_point false), else no error.
 };
 
 // The cell number `cell_number` of an edge: its coordinates.
@@ -747,12 +766,35 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeIsEdgeCellCrossed(const EdgeShearInputs&
   return false;
 }
 
+// Gives the viscosity of the active cell at `place` (Pa s) as an edge shear point reads it.
+//
+// Method: a place in the range [first_place, end_place) reads cell_viscosity, which the builder wrote for it. A border
+//   cell, outside the range, takes the rule of the builder's step 3 from the read-only cell amounts, so its value is
+//   the one a build over every block gives, whatever cell_viscosity holds there: 0 without liquid (filled_volume not
+//   above 0), else ComputeCellViscosity, the one-ring rule included. Nothing is written.
+// Fails: as ComputeCellViscosity, with the border cell as item.cell_place.
+FLUIDITY_CPU_AND_GPU inline CellViscosityResult
+FindEdgeCellViscosity(const EdgeShearInputs& inputs, grid::CellPlaceIndex place) {
+  if (place.value >= inputs.first_place && place.value < inputs.end_place) {
+    return {.viscosity = inputs.cell_viscosity[place.value]};
+  }
+  if (!(inputs.geometry.cells[place.value].filled_volume > 0.0)) {
+    return {};
+  }
+  CellViscosityResult result = ComputeCellViscosity(inputs.tables, place, inputs.amounts);
+  if (result.item.error != ViscosityError::kNone) {
+    result.item.cell_place = place.value;
+  }
+  return result;
+}
+
 // Finds the edge of the axis pair (`first_axis`, `second_axis`, the lower axis first) at corner `corner_number` of the
 // active cell at `cell`, and says whether it is an edge shear point that `cell` builds.
 //
 // Method: the four cells around the edge are one size (FindCellsAroundEdge), `cell` has the lowest CellId of those
 //   that exist, the weight ComputeShearWeight of the four quarters is above 0, and no cell at the edge is crossed by a
-//   solid. A cell the grid does not have holds nothing. Otherwise is_edge_point is false.
+//   solid. A cell the grid does not have holds nothing. Otherwise is_edge_point is false. The viscosity of each cell is
+//   FindEdgeCellViscosity; when a border cell's viscosity fails, is_edge_point is false and `item` holds the failure.
 // Requires: `cell` is an active place of the tables; the axes differ; corner_number is 0 to 3.
 FLUIDITY_CPU_AND_GPU inline EdgeFrame FindEdgeFrame(
     const EdgeShearInputs& inputs,
@@ -798,7 +840,12 @@ FLUIDITY_CPU_AND_GPU inline EdgeFrame FindEdgeFrame(
         first_side,
         second_side
     );
-    viscosities[cell_number] = inputs.cell_viscosity[places[cell_number].value];
+    const CellViscosityResult cell_viscosity = FindEdgeCellViscosity(inputs, places[cell_number]);
+    if (cell_viscosity.item.error != ViscosityError::kNone) {
+      frame.item = cell_viscosity.item;
+      return frame;
+    }
+    viscosities[cell_number] = cell_viscosity.viscosity;
     if (volumes[cell_number] > 0.0) {
       frame.wet_mask |= 1U << static_cast<unsigned>(cell_number);
     }
@@ -998,8 +1045,7 @@ FLUIDITY_CPU_AND_GPU inline bool FindReplacementPair(
 //   one, at d = h / 2; with no such solid, rule (b). A derivative with no pair of rule (b) contributes nothing: the
 //   result keeps its classes, solid_index -1 and kNoIndex replacement faces.
 // Requires: `frame` is an edge point (FindEdgeFrame) whose wet quarters connect (ComputeIsEdgeConnected);
-// `derivative_axis` is
-//   one of the two axes of the plane of the edge.
+//   `derivative_axis` is one of the two axes of the plane of the edge.
 FLUIDITY_CPU_AND_GPU inline EdgeDerivativeResult
 ComputeEdgeDerivative(const EdgeShearInputs& inputs, const EdgeFrame& frame, Axis derivative_axis) {
   EdgeDerivativeResult result;
@@ -1133,6 +1179,8 @@ FLUIDITY_CPU_AND_GPU inline void ApplyDerivativeTerms(
 //   coefficient (both derivatives found no pair) is no rate point. The weight is the edge frame's.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, the weight in kg m2/s.
 // Fails: kLiquidAtEdgeNotConnected  the wet quarters do not connect through open connections (is_made false)
+//        kBadInput, kNotFinite      the viscosity of a border cell fails (FindEdgeCellViscosity; item.cell_place the
+//                                   border cell)
 //        kNotFinite                 the weight, a coefficient or rate_from_solids is not finite
 FLUIDITY_CPU_AND_GPU inline EdgeShearPoint BuildEdgeShearPoint(
     const EdgeShearInputs& inputs,
@@ -1143,6 +1191,10 @@ FLUIDITY_CPU_AND_GPU inline EdgeShearPoint BuildEdgeShearPoint(
 ) {
   EdgeShearPoint result;
   const EdgeFrame frame = FindEdgeFrame(inputs, cell, first_axis, second_axis, corner_number);
+  if (frame.item.error != ViscosityError::kNone) {
+    result.item = frame.item;
+    return result;
+  }
   if (!frame.is_edge_point) {
     return result;
   }
