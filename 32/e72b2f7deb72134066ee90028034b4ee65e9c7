@@ -1,0 +1,25 @@
+src/fluidity/viscosity/viscosity_buffers.cc
+  s_3c9d154010e85d::t_296e9ebc99e856 172,174-182,187,248-249,261
+src/fluidity/viscosity/viscosity_buffers.h
+  s_3c9d154010e85d::t_5c45851241128a 40,44,58,99-100,206-211,238-239,249-263
+src/fluidity/viscosity/viscosity_buffers.test.cc
+  s_3c9d154010e85d::t_4891eb61cb6996 8,17,228-335,340,349-363
+src/fluidity/viscosity/viscosity_memory_estimate.test.cc
+  s_3c9d154010e85d::t_da0e915b65a992 211-228,230,243-246,254-268
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "32e72b2f7deb72134066ee90028034b4ee65e9c7",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
