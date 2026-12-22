@@ -187,12 +187,13 @@ FLUIDITY_CPU_AND_GPU inline StretchPieceValues ComputeStretchPieceValues(
     double open_volume
 ) {
   if (piece_geometry.open_area < 0.0) {
-    const RatePointItemResult bad_area = {
-        .error = ViscosityError::kBadInput,
-        .face_place = face.value,
-        .magnitude = piece_geometry.open_area,
+    return {
+        .item = {
+            .error = ViscosityError::kBadInput,
+            .face_place = face.value,
+            .magnitude = piece_geometry.open_area,
+        },
     };
-    return {.item = bad_area};
   }
   const bool is_high_side = grid::FindCellLow(tables, face).value == cell.value;
   const double side_sign = is_high_side ? 1.0 : -1.0;
@@ -215,9 +216,9 @@ FLUIDITY_CPU_AND_GPU inline StretchPieceValues ComputeStretchPieceValues(
 //   sign x solid_volume_rate / open_volume to rate_from_solids, the value pressure's flow imbalance adds for the
 //   same piece. The weight is ComputeStretchWeight(viscosity, filled_volume).
 // Units: coefficients in 1/m, rate_from_solids in 1/s, the weight in kg m2/s.
-// Example: a cell of 0.1 m with open volume 1e-3 m3 whose x sides are open over 1e-2 m2 each: the coefficients of
-//   the x point are -10 (low face) and +10 (high face), and a still liquid between two solids that move at 0.1 m/s
-//   along +x through both sides (solid_volume_rate 1e-3 m3/s on each) has rate_from_solids +1 - 1 = 0.
+// Example: a cell of 0.1 m with open volume 1e-3 m3 whose x sides are each half open (5e-3 m2) and half blocked by a
+//   solid that moves at 0.1 m/s along +x (solid_volume_rate 5e-4 m3/s on each side): the coefficients of the x point
+//   are -5 (low side) and +5 (high side), and rate_from_solids = (5e-4 - 5e-4) / 1e-3 = 0.
 // Fails: kBadInput   open_volume is not above 0 or not finite, or a piece has a negative open area (magnitude the
 //                    value; face_place the piece for an area)
 //        kNotFinite  a coefficient, a solid rate or the weight is not finite (face_place the piece for the first two)
@@ -244,7 +245,7 @@ FLUIDITY_CPU_AND_GPU inline RatePointItemResult BuildStretchPointsOfCell(
   std::int32_t next_coefficient = outputs.first_coefficient;
   for (int axis_number = 0; axis_number < 3; ++axis_number) {
     const auto axis = static_cast<Axis>(axis_number);
-    const std::int32_t first_coefficient = next_coefficient;
+    std::int32_t axis_coefficient_count = 0;
     double rate_from_solids = 0.0;
     for (int piece = 0; piece < pieces.count; ++piece) {
       const grid::FacePlaceIndex face = pieces.faces[piece];
@@ -256,12 +257,11 @@ FLUIDITY_CPU_AND_GPU inline RatePointItemResult BuildStretchPointsOfCell(
       if (values.item.error != ViscosityError::kNone) {
         return values.item;
       }
-      const double coefficient = values.coefficient;
-      const double solid_rate = values.solid_rate;
-      rate_from_solids += solid_rate;
+      rate_from_solids += values.solid_rate;
       if (piece_geometry.open_area > 0.0) {
-        outputs.coefficients[next_coefficient] = {.face_piece_index = face, .coefficient = coefficient};
+        outputs.coefficients[next_coefficient] = {.face_piece_index = face, .coefficient = values.coefficient};
         ++next_coefficient;
+        ++axis_coefficient_count;
       }
     }
     if (!math::IsFinite(rate_from_solids)) {
@@ -272,8 +272,8 @@ FLUIDITY_CPU_AND_GPU inline RatePointItemResult BuildStretchPointsOfCell(
         .first_axis = axis,
         .second_axis = axis,
         .cell = grid::ToCellId(tables, cell),
-        .first_coefficient = first_coefficient,
-        .coefficient_count = next_coefficient - first_coefficient,
+        .first_coefficient = next_coefficient - axis_coefficient_count,
+        .coefficient_count = axis_coefficient_count,
         .point_weight = point_weight,
         .rate_from_solids = rate_from_solids,
     };

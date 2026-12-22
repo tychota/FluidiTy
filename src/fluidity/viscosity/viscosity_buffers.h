@@ -203,8 +203,8 @@ class ViscosityBuffers {
     rate_point_step_try_ = step_try;
   }
 
-  // How many entries of `points` and of `coefficients` the call that set the mark wrote, from index 0; 0 and 0 while
-  // the mark is 0.
+  // How many entries of `points` and of `coefficients` the call that set the mark wrote, from index 0. A writer
+  // sets them to 0 with the mark; read them only while the mark is above 0.
   [[nodiscard]] std::int32_t rate_point_count() const {
     return rate_point_count_;
   }
@@ -212,8 +212,8 @@ class ViscosityBuffers {
     return rate_coefficient_count_;
   }
 
-  // Sets the two counts of the entries written. A writer sets them to 0 before it writes and to the numbers it wrote on
-  // success, beside the mark.
+  // Sets the two counts of the entries written. A writer sets them to 0 beside the mark before it checks or writes
+  // anything, and to the numbers it wrote on success.
   // clang-tidy: the two counts are in the order of their accessors.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
   void set_rate_point_counts(std::int32_t rate_point_count, std::int32_t rate_coefficient_count) {

@@ -53,10 +53,10 @@ bool IsBoundToGrid(const Values& values, const grid::StaggeredGrid& grid) {
   return values.grid_version().value == grid.version().value && values.block_count() == grid.counts().cell_blocks;
 }
 
-// Whether the geometry's arrays that BuildRatePoints reads are all pointers to arrays.
+// Whether the geometry's arrays and the pointer to their step try, which BuildRatePoints reads, are all set.
 bool HasGeometryArrays(const pressure::GeometrySnapshot& geometry) {
   return geometry.cells != nullptr && geometry.face_pieces != nullptr && geometry.cell_eighths != nullptr
-      && geometry.face_piece_centres != nullptr;
+      && geometry.face_piece_centres != nullptr && geometry.arrays_step_try != nullptr;
 }
 
 // Whether every array BuildRatePoints reads or writes lives on the CPU.
@@ -103,7 +103,7 @@ bool IsRangeInsideGrid(const RatePointInputs& inputs) {
 }
 
 // The first problem with the inputs that makes no sense of a value (null pointers, sizes, ranges, a step duration),
-// else kNone. Needs the pointers of `inputs` and of the geometry's arrays not to be read before they are checked.
+// else kNone. Reads no pointer of `inputs` or of the geometry before it has checked that pointer.
 ViscosityFailure CheckValues(const RatePointInputs& inputs) {
   if (inputs.grid == nullptr || inputs.geometry == nullptr || !HasGeometryArrays(*inputs.geometry)) {
     return BuildFailure(ViscosityError::kBadInput);
@@ -115,6 +115,12 @@ ViscosityFailure CheckValues(const RatePointInputs& inputs) {
     return BuildFailure(ViscosityError::kBadInput);
   }
   if (!(inputs.step_duration > 0.0) || !std::isfinite(inputs.step_duration) || !IsRangeInsideGrid(inputs)) {
+    return BuildFailure(ViscosityError::kBadInput);
+  }
+  const transfer::CellsFromParticles& amounts = *inputs.cells_from_particles[0];
+  const std::uint64_t cell_place_count =
+      std::uint64_t{inputs.grid->counts().cell_blocks} * static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
+  if (amounts.ingredient_volume.size() < cell_place_count * amounts.ingredient_count) {
     return BuildFailure(ViscosityError::kBadInput);
   }
   return {};
@@ -144,9 +150,6 @@ ViscosityFailure CheckPlacesAndVersions(
 
 // The first problem with the marks of the geometry and of the cell amounts, else kNone.
 ViscosityFailure CheckMarks(const pressure::GeometrySnapshot& geometry, const transfer::CellsFromParticles& amounts) {
-  if (geometry.arrays_step_try == nullptr) {
-    return BuildFailure(ViscosityError::kBadInput);
-  }
   const bool is_geometry_current = geometry.step_try != 0 && *geometry.arrays_step_try == geometry.step_try;
   const bool is_amounts_current = amounts.step_try != 0 && amounts.step_try == geometry.step_try;
   if (!is_geometry_current || !is_amounts_current) {
@@ -155,19 +158,14 @@ ViscosityFailure CheckMarks(const pressure::GeometrySnapshot& geometry, const tr
   return {};
 }
 
-// The first problem with the arrays being too short for the grid, else kNone.
-ViscosityFailure
-CheckRoom(const RatePointInputs& inputs, const transfer::CellsFromParticles& amounts, const ViscosityBuffers& buffers) {
+// The first problem with the buffers being too small for the grid, else kNone.
+ViscosityFailure CheckRoom(const RatePointInputs& inputs, const ViscosityBuffers& buffers) {
   const std::uint64_t cell_place_count =
       std::uint64_t{inputs.grid->counts().cell_blocks} * static_cast<std::uint64_t>(grid::kCellPlacesPerBlock);
   const std::uint64_t held_cell_places =
       std::uint64_t{buffers.arrays().cell_viscosity.max_cell_blocks()} * grid::kCellPlacesPerBlock;
   if (held_cell_places < cell_place_count) {
     return BuildBuffersTooSmall(cell_place_count, held_cell_places, {.value = grid::kNoIndex});
-  }
-  const std::uint64_t needed_ingredient_values = cell_place_count * amounts.ingredient_count;
-  if (amounts.ingredient_volume.size() < needed_ingredient_values) {
-    return BuildFailure(ViscosityError::kBadInput);
   }
   return {};
 }
@@ -265,10 +263,14 @@ ViscosityFailure ApplyStretchPoints(const RatePointInputs& inputs, ViscosityBuff
 }  // namespace
 
 std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inputs, ViscosityBuffers& buffers) {
-  // Steps: 1 check the inputs  2 clear the mark and bind the viscosity  3 cell viscosity  4 stretch points
-  //        5 record the counts and the mark
+  // Steps: 1 clear the mark and the counts  2 check the inputs  3 bind the viscosity and write the cell viscosity
+  //        4 stretch points  5 record the counts and the mark
 
-  // Step 1: the checks come in the order of the Fails list; each leaves the buffers as they were.
+  // Step 1: the mark says "not valid" from the start, so every failure below leaves it 0. No array byte changes.
+  buffers.set_rate_point_step_try(0);
+  buffers.set_rate_point_counts(0, 0);
+
+  // Step 2: the checks come in the order of the Fails list; each leaves the arrays as they were.
   ViscosityFailure problem = CheckValues(inputs);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
@@ -282,21 +284,19 @@ std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inp
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
-  problem = CheckRoom(inputs, amounts, buffers);
+  problem = CheckRoom(inputs, buffers);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
 
-  // Step 2: from here the arrays change, so the mark says "not valid" until step 5.
-  buffers.set_rate_point_step_try(0);
-  buffers.set_rate_point_counts(0, 0);
+  // Step 3: from here the arrays change; the mark stays 0 until step 5.
   const std::expected<void, grid::GridFailure> bound =
       grid::ApplyGridVersion(buffers.arrays().cell_viscosity, *inputs.grid);
   if (!bound.has_value()) {
     return std::unexpected(ToViscosityFailure(bound.error()));
   }
 
-  // Step 3: the viscosity of every cell of the range, all cells before any stretch point.
+  // The viscosity of every cell of the range, all cells before any stretch point.
   problem = ApplyCellViscosity(inputs, amounts, buffers);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
@@ -317,7 +317,7 @@ std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inp
 
 RatePointsSnapshot ReadRatePoints(const ViscosityBuffers& buffers) {
   RatePointsSnapshot snapshot;
-  if (buffers.run_on() != RunOn::kCpu) {
+  if (buffers.run_on() != RunOn::kCpu || buffers.rate_point_step_try() == 0) {
     return snapshot;
   }
   const ViscosityArrays& arrays = buffers.arrays();

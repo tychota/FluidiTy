@@ -272,8 +272,8 @@ void CheckRigidMotionHasNoStretch(testing::SceneLayout layout, VelocityFunction 
   ASSERT_TRUE(velocity.has_value());
   const RatePointsSnapshot snapshot = ReadRatePoints(fixture->buffers());
 
-  // The liquid is the cube [0.25, 0.75]^3 on the cell planes: 4 x 4 x 4 cells at the small size, and no cell with a
-  // part of liquid, so every liquid cell has three stretch points.
+  // The liquid is the cube [0.25, 0.75]^3 on the cell planes: 4 x 4 x 4 small cells for kSameSize; for kSizeChange
+  // 32 small and 4 big cells. No cell holds a part of liquid, so every liquid cell has three stretch points.
   std::size_t liquid_cell_count = 0;
   const std::size_t cell_places =
       std::size_t{fixture->staggered_grid().counts().cell_blocks} * grid::kCellPlacesPerBlock;
@@ -286,7 +286,7 @@ void CheckRigidMotionHasNoStretch(testing::SceneLayout layout, VelocityFunction 
   for (const DeformationRatePoint& point : snapshot.points) {
     EXPECT_EQ(point.kind, RatePointKind::kStretch);
     EXPECT_EQ(point.rate_from_solids, 0.0);
-    // The speed is at most 1 m/s and the cells are 0.0625 m or more across: a wrong coefficient would give 10 1/s or
+    // The speed is at most 1 m/s and the cells are 0.125 m or more across: a wrong coefficient would give 10 1/s or
     // more; round-off gives about 1e-15.
     largest_rate = std::max(largest_rate, std::abs(ComputeRateOfPoint(snapshot, point, velocity->values)));
   }
@@ -556,8 +556,11 @@ TEST(BuildRatePoints, StaleGeometry_IsWrongStageOrder) {
   std::expected<void, ViscosityFailure> built = BuildRatePoints(inputs, fixture->buffers());
   ASSERT_FALSE(built.has_value());
   EXPECT_EQ(built.error().error, ViscosityError::kWrongStageOrder);
-  // An input that fails the checks leaves the buffers and their mark as they were.
-  EXPECT_EQ(fixture->buffers().rate_point_step_try(), step_try);
+  // An input that fails a check still clears the mark and the counts (the call before it had set them).
+  EXPECT_EQ(fixture->buffers().rate_point_step_try(), 0U);
+  EXPECT_EQ(fixture->buffers().rate_point_count(), 0);
+  EXPECT_EQ(fixture->buffers().rate_coefficient_count(), 0);
+  EXPECT_TRUE(ReadRatePoints(fixture->buffers()).points.empty());
 
   // Another try: the arrays carry the mark of the try that wrote them.
   pressure::GeometrySnapshot another_try = fixture->geometry();
@@ -670,7 +673,9 @@ TEST(BuildRatePoints, TwoLiquidsAndAGasSet_GiveTheVolumeMixture) {
     EXPECT_NEAR(point.point_weight, 2.0 * expected_viscosity[place] * kCellVolume, 1e-15 * point.point_weight);
   }
 
-  // Passing the same liquid set again, with the gas set changed to other values and not passed, changes no byte.
+  // Passing the same liquid set again, with the gas set changed to other values and not passed, changes no value:
+  // every field of every point and coefficient and every cell viscosity is the same (field by field; the records are
+  // padded, so no memcmp).
   for (std::size_t place = 0; place < 64; ++place) {
     gas->amounts.ingredient_volume.data()[2 * place] = 7.0 * kCellVolume;
   }
@@ -678,18 +683,34 @@ TEST(BuildRatePoints, TwoLiquidsAndAGasSet_GiveTheVolumeMixture) {
   const RatePointsSnapshot second = ReadRatePoints(fixture->buffers());
   ASSERT_EQ(second.points.size(), first.points.size());
   for (std::size_t point = 0; point < first.points.size(); ++point) {
-    EXPECT_EQ(second.points[point].point_weight, first.points[point].point_weight);
+    EXPECT_EQ(second.points[point].kind, first.points[point].kind);
+    EXPECT_EQ(second.points[point].first_axis, first.points[point].first_axis);
+    EXPECT_EQ(second.points[point].second_axis, first.points[point].second_axis);
     EXPECT_EQ(second.points[point].cell.value, first.points[point].cell.value);
+    EXPECT_EQ(second.points[point].first_coefficient, first.points[point].first_coefficient);
+    EXPECT_EQ(second.points[point].coefficient_count, first.points[point].coefficient_count);
+    EXPECT_EQ(second.points[point].point_weight, first.points[point].point_weight);
+    EXPECT_EQ(second.points[point].rate_from_solids, first.points[point].rate_from_solids);
   }
-  for (std::size_t place = 0; place < 64; ++place) {
-    EXPECT_EQ(second.cell_viscosity[place], first.cell_viscosity[place]);
+  ASSERT_EQ(second.coefficients.size(), first.coefficients.size());
+  for (std::size_t coefficient = 0; coefficient < first.coefficients.size(); ++coefficient) {
+    EXPECT_EQ(
+        second.coefficients[coefficient].face_piece_index.value,
+        first.coefficients[coefficient].face_piece_index.value
+    );
+    EXPECT_EQ(second.coefficients[coefficient].coefficient, first.coefficients[coefficient].coefficient);
+  }
+  ASSERT_EQ(second.cell_viscosity.size(), first.cell_viscosity.size());
+  for (std::size_t place = 0; place < first.cell_viscosity.size(); ++place) {
+    EXPECT_EQ(second.cell_viscosity[place], first.cell_viscosity[place]) << "cell place " << place;
   }
 }
 
 TEST(BuildRatePoints, CellWithLiquidAndNoParticle_TakesTheLowestTouchingCell) {
   // Closed box of 4 x 4 x 4 cells, viscosity of cell place p is 1 + p. Cell place 21 (x 1, y 1, z 1) has liquid and no
   // particle: of its 26 touching cells all have particles, and the lowest CellId is place 0 (z, then y, then x).
-  // Cell place 63 (the far corner) and every cell touching it have none: it has viscosity 0.
+  // Cell place 63 (the far corner) and every cell touching it have none: it has viscosity 0. Cell place 62 touches 41,
+  // 45, 57 and 61 with particles, and place 41 has none, so the lowest touching cell with particles is place 45.
   const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
   ASSERT_NE(fixture, nullptr);
   const std::array<double, 64> viscosity_of_ingredient = [] {
@@ -704,7 +725,7 @@ TEST(BuildRatePoints, CellWithLiquidAndNoParticle_TakesTheLowestTouchingCell) {
   ASSERT_TRUE(amounts.has_value());
   const std::array<std::size_t, 8> corner_group = {63, 62, 59, 58, 47, 46, 43, 42};
   for (std::size_t place = 0; place < 64; ++place) {
-    const bool is_empty = place == 21 || std::ranges::find(corner_group, place) != corner_group.end();
+    const bool is_empty = place == 21 || place == 41 || std::ranges::find(corner_group, place) != corner_group.end();
     if (is_empty) {
       continue;
     }
@@ -722,13 +743,17 @@ TEST(BuildRatePoints, CellWithLiquidAndNoParticle_TakesTheLowestTouchingCell) {
   // A cell with particles keeps its own value.
   EXPECT_EQ(snapshot.cell_viscosity[5], 6.0);
   EXPECT_EQ(snapshot.cell_viscosity[0], 1.0);
-  // The empty cell 62 (x 2, y 3, z 3) touches 41, 45, 57 and 61 with particles; the lowest CellId (z, then y, then x)
-  // is place 41, whose ingredient has 42 Pa s.
-  EXPECT_EQ(snapshot.cell_viscosity[62], 42.0);
+  // The cell 62 (x 2, y 3, z 3) touches 41, 45, 57 and 61. Place 41 has no particle, so it is passed over; of the
+  // others the lowest CellId (z, then y, then x) is place 45, whose ingredient has 46 Pa s. Taking place 41 without the
+  // particle test would give 0.
+  EXPECT_EQ(snapshot.cell_viscosity[62], 46.0);
+  // Place 41 is itself a cell with liquid and no particle: it takes place 20, the lowest of its touching cells.
+  EXPECT_EQ(snapshot.cell_viscosity[41], 21.0);
 }
 
-// A grid of one cell of 0.1 m, an empty geometry for it, and the arrays that BuildRatePoints reads, to set by hand.
-struct OneCellFixture {
+// A grid of cells of 0.1 m, an empty geometry for it (no liquid, no open area), and the arrays that BuildRatePoints
+// reads, to set by hand.
+struct HandSetFixture {
   std::unique_ptr<grid::TestGrid> test_grid;
   std::unique_ptr<pressure::SnapshotArrays> snapshot_arrays;
   std::unique_ptr<pressure::HeldCellValues<pressure::CellEighthGeometry>> cell_eighths;
@@ -743,12 +768,11 @@ struct OneCellFixture {
 
 constexpr double kOneCellWidth = 0.1;  // m.
 
-// Builds the one-cell fixture: filled_volume 0.5 w^3 and open_volume 0.75 w^3, a viscosity of 3 Pa s.
-// The open areas, in w^2 (-x, +x, -y, +y, -z, +z): 0.6, 0.9, 0.75, 0.75, 0.5, 0.75. The solid volume rates, in m3/s:
-// the -x piece 1.5e-3 and the +x piece 3e-3, the others 0.
-bool BuildOneCellFixture(OneCellFixture& fixture) {
+// Builds the grid of `cell_count` cells of kOneCellWidth, its empty geometry (step try 5) and amounts of
+// `ingredient_count` ingredients, all 0, in `fixture`. Gives false when something did not build.
+bool BuildEmptyHandSetFixture(HandSetFixture& fixture, grid::CellCoord cell_count, std::uint32_t ingredient_count) {
   std::expected<grid::TestGrid, grid::GridFailure> test_grid =
-      pressure::BuildBoxGrid(RunOn::kCpu, {}, kOneCellWidth, {.x = 1, .y = 1, .z = 1});
+      pressure::BuildBoxGrid(RunOn::kCpu, {}, kOneCellWidth, cell_count);
   if (!test_grid.has_value()) {
     return false;
   }
@@ -764,7 +788,7 @@ bool BuildOneCellFixture(OneCellFixture& fixture) {
       pressure::BuildHeldCellValues<pressure::CellEighthGeometry>(staggered_grid, {});
   std::optional<pressure::HeldFaceValues<pressure::FacePieceCentre>> face_piece_centres =
       pressure::BuildHeldFaceValues<pressure::FacePieceCentre>(staggered_grid, {});
-  std::optional<HeldAmounts> held_amounts = BuildHeldAmounts(staggered_grid, 1, 5);
+  std::optional<HeldAmounts> held_amounts = BuildHeldAmounts(staggered_grid, ingredient_count, 5);
   std::optional<HeldBuffers> held_buffers = BuildHeldBuffers(staggered_grid);
   if (!cell_eighths.has_value() || !face_piece_centres.has_value() || !held_amounts.has_value()
       || !held_buffers.has_value()) {
@@ -776,6 +800,22 @@ bool BuildOneCellFixture(OneCellFixture& fixture) {
       std::make_unique<pressure::HeldFaceValues<pressure::FacePieceCentre>>(std::move(*face_piece_centres));
   fixture.held_amounts = std::make_unique<HeldAmounts>(std::move(*held_amounts));
   fixture.held_buffers = std::make_unique<HeldBuffers>(std::move(*held_buffers));
+  fixture.geometry = fixture.snapshot_arrays->snapshot();
+  fixture.geometry.cell_eighths = &fixture.cell_eighths->values;
+  fixture.geometry.face_piece_centres = &fixture.face_piece_centres->values;
+  fixture.amounts_pointer = &fixture.held_amounts->amounts;
+  return true;
+}
+
+// Builds the one-cell fixture: filled_volume 0.5 w^3 and open_volume 0.75 w^3, a viscosity of 3 Pa s.
+// The open areas, in w^2 (-x, +x, -y, +y, -z, +z): 0.6, 0.9, 0.75, 0.75, 0.5, 0.75. The solid volume rates, in m3/s:
+// the -x piece 1.5e-3 and the +x piece 3e-3, the others 0. The particle volume of the cell is 0.4 w^3, not its filled
+// volume, so a weight read from the particle volume shows.
+bool BuildHandSetFixture(HandSetFixture& fixture) {
+  if (!BuildEmptyHandSetFixture(fixture, {.x = 1, .y = 1, .z = 1}, 1)) {
+    return false;
+  }
+  const grid::StaggeredGrid& staggered_grid = fixture.test_grid->grid;
   const double cell_volume = kOneCellWidth * kOneCellWidth * kOneCellWidth;
   const double side_area = kOneCellWidth * kOneCellWidth;
   fixture.snapshot_arrays->stored->cells.data()[0] = {
@@ -801,23 +841,20 @@ bool BuildOneCellFixture(OneCellFixture& fixture) {
         .solid_volume_rate = solid_volume_rate[piece],
     };
   }
-  fixture.geometry = fixture.snapshot_arrays->snapshot();
-  fixture.geometry.cell_eighths = &fixture.cell_eighths->values;
-  fixture.geometry.face_piece_centres = &fixture.face_piece_centres->values;
-  fixture.held_amounts->amounts.current_volume.data()[0] = 0.5 * cell_volume;
-  fixture.held_amounts->amounts.ingredient_volume.data()[0] = 0.5 * cell_volume;
+  fixture.held_amounts->amounts.current_volume.data()[0] = 0.4 * cell_volume;
+  fixture.held_amounts->amounts.ingredient_volume.data()[0] = 0.4 * cell_volume;
   fixture.ingredient_viscosity = {3.0};
-  fixture.amounts_pointer = &fixture.held_amounts->amounts;
   return true;
 }
 
 TEST(BuildRatePoints, PartlyFilledCell_WeightsByFilledVolumeAndDividesByOpenVolume) {
   // w = 0.1 m: the cell is 1e-3 m3, filled 5e-4 m3 and open 7.5e-4 m3, viscosity 3 Pa s.
-  //   weight = 2 x 3 x 5e-4 = 3e-3 kg m2/s (the open volume would give 4.5e-3).
+  //   The particle volume is 4e-4 m3, below the filled volume.
+  //   weight = 2 x 3 x 5e-4 = 3e-3 kg m2/s (the open volume would give 4.5e-3, the particle volume 2.4e-3).
   //   x coefficients: -0.6e-2 / 7.5e-4 = -8 and +0.9e-2 / 7.5e-4 = +12 1/m (the filled volume would give -12, +18).
   //   x rate_from_solids: (3e-3 - 1.5e-3) / 7.5e-4 = +2 1/s: the high x piece adds +3e-3 and the low piece -1.5e-3.
-  OneCellFixture fixture;
-  ASSERT_TRUE(BuildOneCellFixture(fixture));
+  HandSetFixture fixture;
+  ASSERT_TRUE(BuildHandSetFixture(fixture));
   const grid::StaggeredGrid& staggered_grid = fixture.test_grid->grid;
   const RatePointInputs inputs = {
       .grid = &staggered_grid,
@@ -854,6 +891,45 @@ TEST(BuildRatePoints, PartlyFilledCell_WeightsByFilledVolumeAndDividesByOpenVolu
     EXPECT_NEAR(low.coefficient, expected_coefficient[axis][0], 1e-12);
     EXPECT_NEAR(high.coefficient, expected_coefficient[axis][1], 1e-12);
   }
+}
+
+TEST(BuildRatePoints, CellWithLiquidWithoutParticle_TakesTheLowestCellIdAcrossBlocks) {
+  // Two blocks side by side along x: 8 x 4 x 4 cells, block 0 holds x 0..3 and block 1 holds x 4..7. The cell at
+  // (3, 1, 1), place 23 of block 0, has liquid and no particle. Two of its touching cells have particles: A at
+  // (2, 2, 2), place 42 of block 0, and B at (4, 0, 0), place 64, the first place of block 1. A has the lower place and
+  // B the lower CellId (z comes first), so the cell takes B's 7 Pa s, not A's 5 Pa s.
+  HandSetFixture fixture;
+  ASSERT_TRUE(BuildEmptyHandSetFixture(fixture, {.x = 8, .y = 4, .z = 4}, 2));
+  const grid::StaggeredGrid& staggered_grid = fixture.test_grid->grid;
+  ASSERT_EQ(staggered_grid.counts().cell_blocks, 2U);
+  constexpr std::size_t kCellPlace = 23;
+  constexpr std::size_t kPlaceOfA = 42;
+  constexpr std::size_t kPlaceOfB = 64;
+  const double cell_volume = kOneCellWidth * kOneCellWidth * kOneCellWidth;
+  fixture.snapshot_arrays->stored->cells.data()[kCellPlace] = {
+      .filled_volume = cell_volume,
+      .open_volume = cell_volume,
+      .content = pressure::CellContent::kLiquid,
+  };
+  fixture.held_amounts->amounts.current_volume.data()[kPlaceOfA] = cell_volume;
+  fixture.held_amounts->amounts.ingredient_volume.data()[(2 * kPlaceOfA) + 0] = cell_volume;
+  fixture.held_amounts->amounts.current_volume.data()[kPlaceOfB] = cell_volume;
+  fixture.held_amounts->amounts.ingredient_volume.data()[(2 * kPlaceOfB) + 1] = cell_volume;
+  fixture.ingredient_viscosity = {5.0, 7.0};
+  const RatePointInputs inputs = {
+      .grid = &staggered_grid,
+      .block_range = staggered_grid.all_blocks(),
+      .geometry = &fixture.geometry,
+      .cells_from_particles = std::span<const transfer::CellsFromParticles* const>(&fixture.amounts_pointer, 1),
+      .ingredient_viscosity = fixture.ingredient_viscosity,
+      .solids = {},
+      .solid_slip_length = {},
+      .step_duration = 1e-3,
+  };
+  ASSERT_TRUE(BuildRatePoints(inputs, *fixture.held_buffers->buffers).has_value());
+  const RatePointsSnapshot snapshot = ReadRatePoints(*fixture.held_buffers->buffers);
+  ASSERT_EQ(snapshot.cell_viscosity.size(), 128U);
+  EXPECT_EQ(snapshot.cell_viscosity[kCellPlace], 7.0);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

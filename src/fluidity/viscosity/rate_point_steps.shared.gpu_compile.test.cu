@@ -1,7 +1,7 @@
 // Proves that the shared header viscosity/rate_point_steps.h compiles as GPU code: label no_gpu.
 //
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler generate GPU
-// code for the item of each rate point pass, which GPU code calls for each cell. The CUDA compiler generates GPU code
+// code for each item of the rate point build, which GPU code calls for each cell. The CUDA compiler generates GPU code
 // for a shared function only where GPU code uses it, so each function is used here once. A shared header that
 // includes a CPU-only header fails to compile in the CUDA container. That compile is the proof; the test only takes
 // the function's address, which needs no GPU.

@@ -12,9 +12,10 @@
 //   are read from the geometry alone, not from the equations, so a surface cell whose centre is in air but that
 //   holds liquid keeps its stretch points and its drag. The shear points and the given faces come with the later
 //   steps of the builder; this part writes the coefficients as the plain values in 1/m.
-//   A failed call leaves the rate point mark of the buffers at 0, so a later reader fails kWrongStageOrder.
+//   Every failed call leaves the rate point mark of the buffers at 0, a failed input check included, so a later
+//   reader fails kWrongStageOrder.
 //   Example: a cell of 0.1 m full of liquid at 1 Pa s, open on all six sides: viscosity 1 Pa s; three points of
-//   weight 2 x 1 x 1e-3 = 2e-3 kg m2/s with the coefficients -10 and +10 per 1/m on the pieces of their axis.
+//   weight 2 x 1 x 1e-3 = 2e-3 kg m2/s with the coefficients -10 and +10 1/m on the pieces of their axis.
 //
 // Words:
 //   rate point mark  the step_try of the call that wrote the rate points, kept in ViscosityBuffers
@@ -75,12 +76,12 @@ struct RatePointInputs {
 // mark to the geometry's step_try.
 //
 // Method: steps 1 to 5.
-//   Step 1 checks the inputs, in the order of Fails. Nothing is written when one fails, so the buffers keep their
-//   rate points and their mark.
-//   Step 2 sets the mark and the counts to 0 and binds cell_viscosity to the grid.
-//   Step 3 writes cell_viscosity for every place of the blocks of the range: for an active cell with filled_volume
-//   above 0 the mixture of its ingredients (ComputeCellViscosity), else 0. A cell with liquid and no particle takes
-//   the value of the touching cell with particles and the lowest CellId, or 0 when there is none.
+//   Step 1 sets the mark and the counts to 0, before any check and touching no array.
+//   Step 2 checks the inputs, in the order of Fails. No array is written when one fails; the mark and the counts stay
+//   0.
+//   Step 3 binds cell_viscosity to the grid and writes it for every place of the blocks of the range: for an active
+//   cell with filled_volume above 0 the mixture of its ingredients (ComputeCellViscosity), else 0. A cell with liquid
+//   and no particle takes the value of the touching cell with particles and the lowest CellId, or 0 when there is none.
 //   Step 4 writes, in ascending cell place of each block in order, the three stretch points (x, y, z) of every active
 //   cell with filled_volume above 0, kAir surface cells with liquid included, whether or not it has an equation. A
 //   point's coefficients are by ascending face place, `sign x open_area / open_volume` with sign +1 on the high side,
@@ -95,24 +96,26 @@ struct RatePointInputs {
 //   outflow minus inflow on the other.
 // Requires: the grid, the geometry, the cell amounts and the buffers are on the CPU; the buffers are built for at
 //   least the grid's cells.
-// Fails: kRunOnCallFailed    the buffers or an input array is not on the CPU
-//        kBadInput           a pointer that must not be null is (the grid, the geometry, its cells, face pieces,
-//                            cell eighths or face piece centres, the one entry of cells_from_particles); the
-//                            ingredient viscosities are not one finite non-negative value per ingredient; the slip
+// Fails, in the order of the checks of step 2:
+//        kBadInput           a pointer that must not be null is (the grid, the geometry, its cells, face pieces, cell
+//                            eighths, face piece centres or arrays_step_try, the one entry of cells_from_particles);
+//                            the ingredient viscosities are not one finite non-negative value per ingredient; the slip
 //                            lengths are neither empty nor one value for each solid, or one is negative or NaN;
 //                            step_duration is not positive and finite; the range reaches past the grid's blocks;
-//                            ingredient_volume is shorter than the grid's cells need; an ingredient volume is negative
-//                            or not finite (cell_index the cell that read it); an open volume is not above 0
-//                            (cell_index the cell)
-//        kBuffersTooSmall    cell_viscosity holds fewer cells than the grid, or the points or the coefficients are
-//                            more than the arrays hold (magnitude the number needed, limit the number held)
+//                            ingredient_volume is shorter than the grid's cells need
+//        kRunOnCallFailed    the buffers or an input array is not on the CPU
 //        kWrongGridVersion   the geometry, a geometry array, or the cell amounts is bound to another grid version or
 //                            block count
 //        kWrongStageOrder    the geometry's step_try is 0 or its arrays carry another try, or the cell amounts carry
 //                            another try than the geometry's (including 0)
+//        kBuffersTooSmall    cell_viscosity holds fewer cells than the grid, or the points or the coefficients are
+//                            more than the arrays hold (magnitude the number needed, limit the number held)
+//        Steps 3 and 4 report the first item in this order: the viscosity of all cells before the stretch points.
+//        kBadInput           an ingredient volume is negative or not finite (cell_index the cell that read it); an
+//                            open volume is not above 0 or a piece has a negative open area (cell_index the cell)
 //        kNotFinite          a viscosity, a coefficient, a solid rate or a weight is not finite
-//        Failures from step 3 and 4 are reported at the first item in the order above, the viscosity of all cells
-//        before the stretch points. They leave the mark at 0 and the points and cell_viscosity unspecified.
+//        kBuffersTooSmall    also from step 4, when the points or the coefficients of a cell do not fit
+//        A failure from step 3 or 4 leaves the points and cell_viscosity unspecified.
 // Read: docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
 std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inputs, ViscosityBuffers& buffers);
 
@@ -126,8 +129,9 @@ struct RatePointsSnapshot {
 
 // Copies the rate points, their coefficients and the cell viscosity out of `buffers`.
 //
-// Method: the first rate_point_count() points and the first rate_coefficient_count() coefficients; none while the
-//   buffers' rate point mark is 0. cell_viscosity is all places of the blocks the array is bound to.
+// Method: the first rate_point_count() points and the first rate_coefficient_count() coefficients, and
+//   cell_viscosity for all places of the blocks the array is bound to. While the buffers' rate point mark is 0 the
+//   snapshot is empty.
 // Requires: `buffers` are on the CPU; a snapshot of buffers on the GPU is empty.
 // Read: docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
 RatePointsSnapshot ReadRatePoints(const ViscosityBuffers& buffers);
