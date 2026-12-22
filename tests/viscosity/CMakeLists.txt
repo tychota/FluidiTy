@@ -27,3 +27,15 @@ target_compile_definitions(
   PRIVATE
     FLUIDITY_FITTED_CHANGE_CASES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/data/fitted_change_cases.txt"
 )
+
+fluidity_add_test(
+  viscosity_scenes_functional_test
+  SOURCES
+  viscosity_scenes.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)

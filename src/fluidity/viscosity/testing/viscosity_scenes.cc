@@ -181,7 +181,8 @@ BuildViscousBufferSizes(const grid::StaggeredGrid& staggered_grid, std::uint8_t 
 // The one assembly of every scene, as pressure's BuildEquationSceneFromFunctions assembles an equation scene but
 // with viscous buffers. Steps: 1 check the step and the solids  2 the distance fields  3 the buffers, the geometry and
 // the arrays  4 fill the density, the velocity before pressure and the free solids  5 read the viscosity of each cell
-// 6 build the equations.
+// 6 build the equations. It is written out here, not reused from pressure, because it sets has_viscous_ingredient
+// and sizes the viscous buffers, which pressure's CouplingRoom cannot carry.
 SceneResult BuildAssembledScene(SceneParts parts) {
   // Step 1.
   if (!(parts.step_duration > 0.0) || !std::isfinite(parts.step_duration)) {

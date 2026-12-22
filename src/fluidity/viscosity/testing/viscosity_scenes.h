@@ -24,9 +24,8 @@
 //   given face     a face piece closed by the domain box whose velocity is set by the scene: the same value in the
 //                  velocity before pressure and in the geometry's solid normal velocity, so the flow through it is
 //                  area x velocity
-//   size change    the scene's grid has two size levels: cells of 1/n m and cells of 2/n m, the change at z 0.5 (at x
-//   0.5
-//                  in the planar extension)
+//   size change    the scene's grid has two size levels: cells of 1/n m and cells of 2/n m, the change at z 0.5
+//                  (at x 0.5 in the planar extension)
 // Owns:    SceneLayout, ShearChannelSettings, PlanarExtensionSettings, LiquidBlockInAirSettings, SyrupColumnSettings,
 //          ClosedBoxSettings, CubePlacement, CubeDensities, FloatingCubeSettings, ViscousScene, BuildViscousScene
 //          (six overloads), SnapSolidDistance, SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
@@ -34,10 +33,10 @@
 //          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
 //          PressureEquations, PressureFailure (pressure/testing/pressure_scenes.h and the pressure headers it
 //          includes)
-// Implementation uses: BuildBoxGrid, BuildTwoLevelGrid, BuildEquationSceneFromFunctions, BuildHeldPressureBuffers
-//          (pressure/testing/pressure_scenes.h), FindLiquidSurface (pressure/liquid_surface.h),
-//          BuildPressureEquations (pressure/pressure_equations.h), ComputeDistanceToSolid, ToSolid, CheckSolid
-//          (contact/solid_shapes.h), the corner and face tables of the grid
+// Implementation uses: BuildBoxGrid, BuildTwoLevelGrid, BuildSurfaceFromFunction, BuildSolidFromFunction,
+//          BuildEquationSceneArrays, BuildHeldPressureBuffers (pressure/testing/pressure_scenes.h),
+//          FindLiquidSurface (pressure/liquid_surface.h), BuildPressureEquations (pressure/pressure_equations.h),
+//          ComputeDistanceToSolid, ToSolid, CheckSolid (contact/solid_shapes.h), the corner and face tables of the grid
 // Used by: the tests of the viscosity module (the library fluidity_viscosity_test_support), never the library itself
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity>
 
@@ -115,6 +114,8 @@ struct PlanarExtensionSettings {
 //   viscosity 1 Pa s, no gravity, air around it.
 // Solids: 1 the domain box, closed on every side, 2/n m from the liquid, slip length +infinity; then one free
 //   contact::Box for each entry of `solids`, in order, slip length 0, at rest. A box's planes lie on the lattice.
+//   A free box has no inertia and no pushes yet: the scene lists no FreeSolidInertia for it and gives it no
+//   velocity; a later free-box scene adds them.
 struct LiquidBlockInAirSettings {
   SceneLayout layout = SceneLayout::kSameSize;
   int n = 8;  // At least 5, so the liquid has a cell; a multiple of 4 for kSizeChange.
@@ -249,8 +250,7 @@ struct SolidFacesFailure {
 // ComputeDistanceToSolid at its start pose snapped by SnapSolidDistance.
 //
 // Order: the cells in ascending cell place (a crossed cell before a cell that is not solid, cell by cell), then the
-// face
-//   pieces in ascending face place, then the blocking faces in order; the first problem is returned.
+// face pieces in ascending face place, then the blocking faces in order; the first problem is returned.
 // Fails: kUnknownSolid (place kNoIndex) when `solid_id` is not the id of a solid of the scene; else the first problem.
 std::expected<void, SolidFacesFailure> CheckSolidFacesClosed(const ViscousScene& scene, std::uint32_t solid_id);
 

@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -27,7 +26,6 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
-#include "fluidity/pressure/viscosity_geometry.h"
 
 namespace fluidity::viscosity::testing {
 namespace {
@@ -145,6 +143,7 @@ TEST(BuildViscousScene, ShearChannel_SolidsAndSlipLengthsInOrder) {
     const ShearChannelSettings settings = {
         .layout = layout,
         .n = 8,
+        .ratio = 10.0,
         .top_speed = 0.3,
         .profile = nullptr,
         .base_slip_length = 0.5,
@@ -172,6 +171,24 @@ TEST(BuildViscousScene, ShearChannel_SolidsAndSlipLengthsInOrder) {
     EXPECT_EQ(scene->solids[2].motion.linear_velocity.x, 0.3);
     EXPECT_EQ(scene->solids[1].motion.linear_velocity.x, 0.0);
     EXPECT_EQ(scene->solids[0].motion.linear_velocity.x, 0.0);
+
+    // The viscosity is 1 Pa s below z 0.5 and `ratio` above, in every liquid cell.
+    const grid::GridTables cell_tables = FindTables(*scene);
+    const pressure::CellGeometry* cells = scene->pressure_scene->geometry.cells->data();
+    std::uint32_t liquid_count = 0;
+    for (std::uint32_t place = 0; place < ComputeCellPlaceCount(cell_tables); ++place) {
+      const grid::CellPlaceIndex cell{place};
+      if (!grid::ComputeIsActiveCellPlace(cell_tables, cell)
+          || cells[place].content != pressure::CellContent::kLiquid) {
+        continue;
+      }
+      EXPECT_EQ(scene->cell_viscosity[place], grid::ComputeCellCenter(cell_tables, cell).z < 0.5 ? 1.0 : 10.0);
+      ++liquid_count;
+    }
+    EXPECT_GT(liquid_count, 0U);
+    // The faces on the planes z 0 and z 1 are closed by the base and by the plate.
+    EXPECT_TRUE(CheckSolidFacesClosed(*scene, 2).has_value());
+    EXPECT_TRUE(CheckSolidFacesClosed(*scene, 3).has_value());
 
     // Rule (a) keeps the nearest solid and, on a tie, the lower index: at the centre of every Z face piece on the plane
     // z 0, the end cells included, that is the base (index 1), because the domain box's side is farther away; on the
@@ -206,105 +223,6 @@ TEST(BuildViscousScene, ShearChannel_SolidsAndSlipLengthsInOrder) {
     EXPECT_EQ(plate_faces, 4U);
     EXPECT_EQ(end_faces, layout == SceneLayout::kSameSize ? 32U : 40U);
   }
-}
-
-// The scene of the floating cube of the units: a cube 0.04 to 0.06 m in a box of 0.08 m, cells of 0.01 m (512 cells).
-FloatingCubeSettings BuildSmallCubeSettings() {
-  return {
-      .domain = {.x = 0.08, .y = 0.08, .z = 0.08},
-      .w = 0.01,
-      .cube = {.centre = {.x = 0.05, .y = 0.05, .z = 0.05}, .side = 0.02},
-      .densities = {.liquid = 1400.0, .cube = 2800.0},
-      .viscosity = 10.0,
-  };
-}
-
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(BuildViscousScene, FloatingCube_EighthsSumToFilledVolume) {
-  const std::unique_ptr<ViscousScene> scene = BuildOrFail(BuildSmallCubeSettings());
-  ASSERT_NE(scene, nullptr);
-  const grid::GridTables tables = FindTables(*scene);
-  const pressure::GeometrySnapshot& geometry = scene->pressure_scene->geometry;
-  ASSERT_NE(geometry.cell_eighths, nullptr);
-  ASSERT_NE(geometry.face_piece_centres, nullptr);
-  const double cell_volume = 0.01 * 0.01 * 0.01;
-  double filled_total = 0.0;
-  std::uint32_t solid_cell_count = 0;
-  std::uint32_t cell_count = 0;
-  for (std::uint32_t place = 0; place < ComputeCellPlaceCount(tables); ++place) {
-    if (!grid::ComputeIsActiveCellPlace(tables, grid::CellPlaceIndex{place})) {
-      continue;
-    }
-    ++cell_count;
-    const pressure::CellGeometry& cell = geometry.cells->data()[place];
-    const pressure::CellEighthGeometry& eighths = geometry.cell_eighths->data()[place];
-    double eighths_sum = 0.0;
-    for (const double eighth : eighths.filled_volume_in_cell_eighth) {
-      eighths_sum += eighth;
-    }
-    EXPECT_NEAR(eighths_sum, cell.filled_volume, 1e-12 * cell_volume) << "cell place " << place;
-    filled_total += cell.filled_volume;
-    if (cell.content == pressure::CellContent::kSolid) {
-      ++solid_cell_count;
-    }
-  }
-  EXPECT_EQ(cell_count, 512U);
-  // The cube is 2 x 2 x 2 cells, all solid, and the liquid fills the rest of the box.
-  EXPECT_EQ(solid_cell_count, 8U);
-  EXPECT_NEAR(filled_total, (0.08 * 0.08 * 0.08) - (0.02 * 0.02 * 0.02), 1e-12 * 0.08 * 0.08 * 0.08);
-}
-
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(BuildViscousScene, FloatingCube_FacesAtNonBinaryPlanesClosed) {
-  const std::unique_ptr<ViscousScene> scene = BuildOrFail(BuildSmallCubeSettings());
-  ASSERT_NE(scene, nullptr);
-  ASSERT_EQ(scene->solids.size(), 2U);
-  EXPECT_EQ(scene->solids[1].shape, contact::SolidShape::kBox);
-  EXPECT_EQ(scene->solid_slip_length[1], 0.0);
-  const std::expected<void, SolidFacesFailure> closed = CheckSolidFacesClosed(*scene, 2);
-  EXPECT_TRUE(closed.has_value());
-  const std::expected<void, SolidFacesFailure> domain_closed = CheckSolidFacesClosed(*scene, 1);
-  EXPECT_TRUE(domain_closed.has_value());
-
-  // The planes 0.04 and 0.06 m are not binary fractions: without the snap, some lattice point on them has a distance
-  // to the cube that is not 0.
-  const grid::GridTables tables = FindTables(*scene);
-  const contact::Solid& cube = scene->solids[1];
-  std::uint32_t off_plane_count = 0;
-  for (const double coordinate : {4 * 0.01, 6 * 0.01}) {
-    const Vec3 point = {.x = coordinate, .y = 0.05, .z = 0.05};
-    const double raw = contact::ComputeDistanceToSolid(cube, cube.pose_at_step_start, point).distance;
-    if (raw != 0.0) {
-      ++off_plane_count;
-    }
-  }
-  EXPECT_GT(off_plane_count, 0U);
-
-  // Each of the six cube planes holds 2 x 2 face pieces, all closed.
-  const pressure::FacePieceGeometry* face_pieces = scene->pressure_scene->geometry.face_pieces->data();
-  std::uint32_t closed_piece_count = 0;
-  for (std::uint32_t place = 0; place < ComputeFacePlaceCount(tables); ++place) {
-    const grid::FacePlaceIndex face{place};
-    if (!IsPiece(tables, place)) {
-      continue;
-    }
-    const Vec3 position = grid::ComputeFacePosition(tables, face);
-    const std::array<double, 3> coordinates = {position.x, position.y, position.z};
-    const auto axis = static_cast<std::size_t>(grid::ToAxis(face));
-    const bool is_on_cube_plane =
-        std::abs(coordinates[axis] - 0.04) < 1e-9 || std::abs(coordinates[axis] - 0.06) < 1e-9;
-    bool is_across_inside = true;
-    for (std::size_t other = 0; other < 3; ++other) {
-      if (other != axis && (coordinates[other] <= 0.04 || coordinates[other] >= 0.06)) {
-        is_across_inside = false;
-      }
-    }
-    if (is_on_cube_plane && is_across_inside) {
-      EXPECT_EQ(face_pieces[place].open_area, 0.0) << "face place " << place;
-      ++closed_piece_count;
-    }
-  }
-  EXPECT_EQ(closed_piece_count, 24U);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -468,8 +386,31 @@ TEST(BuildViscousScene, PlanarExtension_GivesEveryBoundaryFace) {
   }
 }
 
-// Cells of 0.025 m: 4 x 4 x 8 cells, so the unit stays small; the stated size of 0.0125 m is built by the tests that
-// run it.
+// The stretched box with a size change at x 0.5: the viscosity splits there and the sides stay closed.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildViscousScene, PlanarExtension_SizeChange) {
+  const PlanarExtensionSettings settings = {.layout = SceneLayout::kSizeChange, .n = 8, .ratio = 10.0};
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(settings);
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->solids.size(), 1U);
+  EXPECT_TRUE(CheckSolidFacesClosed(*scene, 1).has_value());
+  const grid::GridTables tables = FindTables(*scene);
+  EXPECT_EQ(tables.frame.size_level_count, 2U);
+  const pressure::CellGeometry* cells = scene->pressure_scene->geometry.cells->data();
+  std::uint32_t liquid_count = 0;
+  for (std::uint32_t place = 0; place < ComputeCellPlaceCount(tables); ++place) {
+    const grid::CellPlaceIndex cell{place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell) || cells[place].content != pressure::CellContent::kLiquid) {
+      continue;
+    }
+    EXPECT_EQ(scene->cell_viscosity[place], grid::ComputeCellCenter(tables, cell).x < 0.5 ? 1.0 : 10.0);
+    ++liquid_count;
+  }
+  EXPECT_GT(liquid_count, 0U);
+}
+
+// Cells of 0.025 m: 4 x 4 x 8 cells, so the unit stays small; the functional test viscosity_scenes builds the stated
+// size of 0.0125 m.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(BuildViscousScene, SyrupColumn_HasSyrupToTheSurfaceUnderAnOpenTop) {
   const std::unique_ptr<ViscousScene> scene = BuildOrFail(SyrupColumnSettings{.cell_width = 0.025});
