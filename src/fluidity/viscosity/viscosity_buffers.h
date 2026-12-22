@@ -91,9 +91,9 @@ struct ViscosityBufferSettings {
   std::uint32_t max_material_faces = 0;  // At least the material face count.
   std::uint32_t max_free_solids = 0;  // At least the free solid count.
   std::uint32_t max_solids = 0;  // At least RatePointInputs::solids.size(), domain box included.
-  // At least RatePointInputs::ingredient_viscosity.size(): the scene's ingredients. On the GPU the buffers hold a copy
-  // of the solids, their slip lengths and the ingredient viscosities (max_solids and max_ingredients entries), so a
-  // build asks for no memory.
+  // At least RatePointInputs::ingredient_viscosity.size(): the scene's ingredients (a choice beyond the design, stated
+  // in viscosity/rate_points.h). On the GPU the buffers hold a copy of the solids, their slip lengths and the
+  // ingredient viscosities (max_solids and max_ingredients entries), so a build asks for no memory.
   std::uint32_t max_ingredients = 0;
 };
 

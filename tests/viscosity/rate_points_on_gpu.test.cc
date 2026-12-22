@@ -299,17 +299,17 @@ TEST(BuildRatePoints, OnGpuWithMoreSolidsOrIngredientsThanTheBuffersHold_IsBuffe
   ASSERT_NE(fixture, nullptr);
   const std::unique_ptr<GpuRatePointMirror> few_solids = testing::BuildGpuRatePointMirror(
       *fixture,
-      {.max_rate_point_count = 0, .max_coefficient_count = 0, .max_solids = 1, .max_ingredients = 1}
+      {.max_rate_point_count = 0, .max_coefficient_count = 0, .max_solids = 0, .max_ingredients = 1}
   );
   ASSERT_NE(few_solids, nullptr);
   const std::size_t solid_count = few_solids->solids.size();
-  ASSERT_GT(solid_count, 1U);
+  ASSERT_EQ(solid_count, 1U);
   const std::expected<void, ViscosityFailure> too_many_solids =
       BuildRatePoints(few_solids->inputs(), *few_solids->buffers);
   ASSERT_FALSE(too_many_solids.has_value());
   EXPECT_EQ(too_many_solids.error().error, ViscosityError::kBuffersTooSmall);
   EXPECT_EQ(too_many_solids.error().magnitude, static_cast<double>(solid_count));
-  EXPECT_EQ(too_many_solids.error().limit, 1.0);
+  EXPECT_EQ(too_many_solids.error().limit, 0.0);
   EXPECT_EQ(few_solids->buffers->rate_point_step_try(), 0U);
 
   const std::unique_ptr<GpuRatePointMirror> no_ingredients = testing::BuildGpuRatePointMirror(

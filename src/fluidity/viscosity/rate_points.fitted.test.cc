@@ -514,6 +514,51 @@ TEST(BuildRatePoints, TooManyRatePoints_IsBuffersTooSmall) {
   EXPECT_EQ(too_few_coefficients.error().limit, static_cast<double>(coefficient_count - 1));
 }
 
+// The limits of the buffers' settings hold on the CPU as on the GPU: more solids or ingredient viscosities than
+// max_solids or max_ingredients is kBuffersTooSmall (magnitude the number needed, limit the number held) before any
+// array changes.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildRatePoints, MoreSolidsOrIngredientsThanTheBuffersHold_IsBuffersTooSmall) {
+  testing::LiquidBlockInAirSettings settings;
+  settings.layout = SceneLayout::kSizeChange;
+  settings.n = 8;
+  const std::unique_ptr<RatePointFixture> few_solids = BuildRatePointFixture(settings);
+  ASSERT_NE(few_solids, nullptr);
+  const std::size_t solid_count = few_solids->scene->solids.size();
+  ASSERT_EQ(solid_count, 1U);
+  few_solids->held_buffers.buffers.reset();
+  std::optional<testing::HeldBuffers> room_for_no_solid = testing::BuildHeldBuffers(
+      few_solids->staggered_grid(),
+      {.max_rate_point_count = 0, .max_coefficient_count = 0, .max_solids = 0, .max_ingredients = 1}
+  );
+  ASSERT_TRUE(room_for_no_solid.has_value());
+  few_solids->held_buffers = std::move(*room_for_no_solid);
+  const std::expected<void, ViscosityFailure> too_many_solids =
+      BuildRatePoints(few_solids->inputs(), few_solids->buffers());
+  ASSERT_FALSE(too_many_solids.has_value());
+  EXPECT_EQ(too_many_solids.error().error, ViscosityError::kBuffersTooSmall);
+  EXPECT_EQ(too_many_solids.error().magnitude, static_cast<double>(solid_count));
+  EXPECT_EQ(too_many_solids.error().limit, 0.0);
+  EXPECT_EQ(few_solids->buffers().rate_point_step_try(), 0U);
+
+  const std::unique_ptr<RatePointFixture> no_ingredients = BuildRatePointFixture(settings);
+  ASSERT_NE(no_ingredients, nullptr);
+  no_ingredients->held_buffers.buffers.reset();
+  std::optional<testing::HeldBuffers> room_for_no_ingredient = testing::BuildHeldBuffers(
+      no_ingredients->staggered_grid(),
+      {.max_rate_point_count = 0, .max_coefficient_count = 0, .max_solids = 4, .max_ingredients = 0}
+  );
+  ASSERT_TRUE(room_for_no_ingredient.has_value());
+  no_ingredients->held_buffers = std::move(*room_for_no_ingredient);
+  const std::expected<void, ViscosityFailure> too_many_ingredients =
+      BuildRatePoints(no_ingredients->inputs(), no_ingredients->buffers());
+  ASSERT_FALSE(too_many_ingredients.has_value());
+  EXPECT_EQ(too_many_ingredients.error().error, ViscosityError::kBuffersTooSmall);
+  EXPECT_EQ(too_many_ingredients.error().magnitude, 1.0);
+  EXPECT_EQ(too_many_ingredients.error().limit, 0.0);
+  EXPECT_EQ(no_ingredients->buffers().rate_point_step_try(), 0U);
+}
+
 TEST(BuildRatePoints, FittedCellWithNoReadFace_IsTooFewNearbyFaces) {
   // Face inertia 0 on every face: no face is solved, so no fit has a face to read. The first fitted point, of the cell
   // with the lowest place that has one, fails with kTooFewNearbyFaces; the mark stays 0.

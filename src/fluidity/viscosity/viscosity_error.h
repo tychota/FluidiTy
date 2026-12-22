@@ -49,7 +49,8 @@ enum class ViscosityError : std::uint8_t {
   kNotFinite,  // A weight, coefficient or solver value became infinite or NaN.
   kVelocitySolveDidNotConverge,  // The inner solve used all its iterations. Shorten the step.
   kPressureSolveDidNotConverge,  // The outer loop used all its iterations or found no usable direction.
-  kBuffersTooSmall,  // More rate points or coefficients than the buffers were built for.
+  // More cells, face places, rate points, coefficients, solids or ingredients than the buffers were built for.
+  kBuffersTooSmall,
   kRunOnCallFailed,  // CheckCanRunOn failed for the chosen processor, or a call to it failed.
   kCancelled,  // cancel_requested was set; no output was written.
   // The next five are not built yet. The first three stay until their force test meets its target.

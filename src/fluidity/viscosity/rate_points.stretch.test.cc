@@ -115,6 +115,7 @@ BuildHeldBuffers(const grid::StaggeredGrid& staggered_grid, std::int64_t max_rat
       .max_rate_point_count = point_count,
       .max_coefficient_count = point_count * kMaxFacesPerRatePoint,
       .max_solids = 4,
+      .max_ingredients = 64,  // The most any test here gives: one ingredient for each of 64 cells.
   };
   std::expected<RunMemory, BufferError> block =
       BuildRunMemory(RunOn::kCpu, static_cast<std::size_t>(ComputeViscosityBufferBytes(settings)));

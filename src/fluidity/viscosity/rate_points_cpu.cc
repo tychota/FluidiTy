@@ -173,20 +173,18 @@ ViscosityFailure CheckRoom(const RatePointInputs& inputs, const ViscosityBuffers
   if (held_list_entries < face_place_count + 1) {
     return BuildBuffersTooSmall(face_place_count + 1, held_list_entries, {.value = grid::kNoIndex});
   }
-  if (buffers.run_on() == RunOn::kGpu) {
-    // The GPU copies of the spans hold max_solids solids (and as many slip lengths, which are none or one for each
-    // solid) and max_ingredients viscosities.
-    const ViscosityArrays& arrays = buffers.arrays();
-    if (inputs.solids.size() > arrays.input_solids.size()) {
-      return BuildBuffersTooSmall(inputs.solids.size(), arrays.input_solids.size(), {.value = grid::kNoIndex});
-    }
-    if (inputs.ingredient_viscosity.size() > arrays.input_ingredient_viscosity.size()) {
-      return BuildBuffersTooSmall(
-          inputs.ingredient_viscosity.size(),
-          arrays.input_ingredient_viscosity.size(),
-          {.value = grid::kNoIndex}
-      );
-    }
+  // The limits of the buffers' settings hold on both processors; on the GPU the copies of the spans are as large (and
+  // the slip lengths, which are none or one for each solid, are as many as the solids).
+  const ViscosityBufferSettings& settings = buffers.settings();
+  if (inputs.solids.size() > settings.max_solids) {
+    return BuildBuffersTooSmall(inputs.solids.size(), settings.max_solids, {.value = grid::kNoIndex});
+  }
+  if (inputs.ingredient_viscosity.size() > settings.max_ingredients) {
+    return BuildBuffersTooSmall(
+        inputs.ingredient_viscosity.size(),
+        settings.max_ingredients,
+        {.value = grid::kNoIndex}
+    );
   }
   return {};
 }
@@ -647,13 +645,21 @@ FindFailureOfLaunches(const RatePointBuildCall& call, std::uint32_t point_count,
 }
 
 // For this file only: the exclusive prefix sum, in place, over the first `count` entries of `values` (which holds
-// count + 1), as the failure of the call when it fails.
-ViscosityFailure ApplyPrefixSum(Buffer<std::uint32_t>& values, std::size_t count, OrderBuffers& order_buffers) {
+// count + 1), as the failure of the call when it fails. The sizes the scan checks hold here (CheckRoom, and the order
+// buffers hold at least as many entries as the grid has face places), so its kSizeMismatch means a total above
+// 2^32 - 1: more points or coefficients than any buffer holds, which the CPU form reports as kBuffersTooSmall too. Its
+// magnitude is 2^32, the least total that overflows, and its limit the `held_count` entries of the array the scan is
+// for.
+ViscosityFailure
+ApplyPrefixSum(Buffer<std::uint32_t>& values, std::size_t count, std::size_t held_count, OrderBuffers& order_buffers) {
   const std::expected<void, BufferError> summed = ComputeExclusivePrefixSum(values, count, values, order_buffers);
-  if (!summed.has_value()) {
-    return ToViscosityFailure(summed.error(), 0);
+  if (summed.has_value()) {
+    return {};
   }
-  return {};
+  if (summed.error() == BufferError::kSizeMismatch) {
+    return BuildBuffersTooSmall(std::uint64_t{1} << 32, held_count, {.value = grid::kNoIndex});
+  }
+  return ToViscosityFailure(summed.error(), 0);
 }
 
 // For this file only: reads entry `index` of a GPU buffer of 32-bit values.
@@ -730,11 +736,16 @@ std::expected<WrittenCounts, ViscosityFailure> BuildPointsOnGpu(
   // the scan; the failures of the passes so far are the smallest key, read once the write pass has run, because a cell
   // that fails the room check writes nothing and a stretch failure is found there.
   const std::size_t range_cell_count = ComputeRangeCellCount(call);
-  problem = ApplyPrefixSum(arrays.first_point_of_cell, range_cell_count, *arrays.order_buffers);
+  problem = ApplyPrefixSum(arrays.first_point_of_cell, range_cell_count, arrays.points.size(), *arrays.order_buffers);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
-  problem = ApplyPrefixSum(arrays.first_coefficient_of_cell, range_cell_count, *arrays.order_buffers);
+  problem = ApplyPrefixSum(
+      arrays.first_coefficient_of_cell,
+      range_cell_count,
+      arrays.coefficients.size(),
+      *arrays.order_buffers
+  );
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }

@@ -230,6 +230,7 @@ std::optional<HeldBuffers> BuildHeldBuffers(const grid::StaggeredGrid& staggered
       .max_rate_point_count = point_count,
       .max_coefficient_count = point_count * kMaxFacesPerRatePoint,
       .max_solids = 4,
+      .max_ingredients = 2,
   };
   std::expected<RunMemory, BufferError> block =
       BuildRunMemory(RunOn::kCpu, static_cast<std::size_t>(ComputeViscosityBufferBytes(settings)));

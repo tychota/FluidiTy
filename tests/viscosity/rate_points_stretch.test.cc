@@ -292,6 +292,7 @@ std::unique_ptr<FieldScene> BuildFieldScene(const RandomField& field, int field_
       .max_rate_point_count = kMaxRatePointsPerCell * cell_count,
       .max_coefficient_count = kMaxRatePointsPerCell * cell_count * kMaxFacesPerRatePoint,
       .max_solids = 4,
+      .max_ingredients = 2,
   };
   std::expected<RunMemory, BufferError> buffers_memory =
       BuildRunMemory(RunOn::kCpu, static_cast<std::size_t>(ComputeViscosityBufferBytes(settings)));

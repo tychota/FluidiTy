@@ -27,6 +27,14 @@
 //   Example: a cell of 0.1 m full of liquid at 1 Pa s, open on all six sides: viscosity 1 Pa s; three points of
 //   weight 2 x 1 x 1e-3 = 2e-3 kg m2/s with the coefficients -10 and +10 1/m on the pieces of their axis.
 //
+// Choices beyond the design:
+//   - ViscosityBufferSettings::max_ingredients is a field of its own, beside max_solids: the GPU buffers hold copies of
+//     the solids, their slip lengths and the ingredient viscosities, so a build allocates nothing. The joint solve must
+//     set it to at least the scene's ingredient count, or every GPU build fails kBuffersTooSmall with limit 0.
+//   - A count above what the buffers were built for (solids, ingredients, points, coefficients, cells, face places) is
+//     kBuffersTooSmall, as contact's MoveParticles gives for its solids; pressure gives kBadInput for the pushes and
+//     free solids of its own lists. The same counts give the same error on the CPU and on the GPU.
+//
 // Words:
 //   rate point mark  the step_try of the call that wrote the rate points, kept in ViscosityBuffers
 //   missing face     a face of a pair that rule M does not read (no place, not read), see viscosity/rate_point_steps.h
@@ -160,7 +168,7 @@ struct RatePointInputs {
 //        kRunOnCallFailed    an input array (the face inertia and the velocity before pressure included) is not on the
 //                            buffers' processor, or the buffers' processor is the GPU and none is available (the
 //                            build has no GPU code); also from steps 3 to 5 on the GPU, when a copy of a span, a
-//                            launch or the read of the status record fails
+//                            launch, a prefix sum, the grouping or the read of the status record or of a total fails
 //        kWrongGridVersion   the geometry, a geometry array, the cell amounts, the face inertia or the velocity before
 //                            pressure is bound to another grid version or block count
 //        kWrongStageOrder    the geometry's step_try is 0 or its arrays carry another try, or the cell amounts carry
@@ -169,7 +177,10 @@ struct RatePointInputs {
 //                            grid's face places + 1, on the GPU the solids or the ingredient viscosities are more than
 //                            the buffers' GPU arrays hold (settings.max_solids, max_ingredients), or the points or the
 //                            coefficients are more than the arrays hold (magnitude the number needed, limit the
-//                            number held)
+//                            number held); the solids and the ingredient viscosities are checked against
+//                            settings.max_solids and max_ingredients on the CPU too; on the GPU a total of points or
+//                            of coefficients above 2^32 - 1 is this error as well (magnitude 2^32, limit the entries
+//                            of the points or of the coefficients)
 //        Steps 3 and 4 report the first item in this order: the viscosity of all cells before the stretch points.
 //        kBadInput           an ingredient volume is negative or not finite (cell_index the cell that read it, a
 //                            border cell included when an edge point read its viscosity); an open volume is not
@@ -180,9 +191,9 @@ struct RatePointInputs {
 //                            cell); reported after any stretch or edge shear failure
 //        kInternalFault      the search for the faces of a fit failed (cell_index the cell); reported with the fitted
 //                            failures, or the grouping of the list by face failed; on the GPU also the buffers hold no
-//                            order buffers, a prefix sum of the build failed, or the status record holds a key that no
-//                            item gives (every build of the buffers makes the order buffers, so these are faults of
-//                            FluidiTy)
+//                            order buffers, a prefix sum of the build reports a size mismatch that is no overflow of
+//                            the totals, or the status record holds a key that no item gives (every build of the
+//                            buffers makes the order buffers, so these are faults of FluidiTy)
 //        kNotFinite          a viscosity, a coefficient, a solid rate, a weight or a scaled coefficient is not finite
 //        kBuffersTooSmall    also from step 4, when the points or the coefficients of a cell do not fit; it ends
 //                            step 4 at once, so it comes before a failure of a shear point of an earlier cell
