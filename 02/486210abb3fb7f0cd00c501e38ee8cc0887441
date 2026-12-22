@@ -1,0 +1,29 @@
+docs/glossary.md
+  s_3c9d154010e85d::t_4d481b40efb306 422
+docs/method-paper/fluidity-method.typ
+  s_3c9d154010e85d::t_341279dc18bfe3 5910-5914
+src/fluidity/viscosity/testing/coupled_terms_reference.cc
+  s_3c9d154010e85d::t_b020afb8ae9927 490-491
+src/fluidity/viscosity/testing/coupled_terms_reference.h
+  s_3c9d154010e85d::t_ae608869fb1086 27-28,41-51,147-150
+src/fluidity/viscosity/testing/coupled_terms_reference.test.cc
+  s_3c9d154010e85d::t_e889de08b90365 6,10,34-35,96-98,585-596,607-610,635-638,640-644,649,663-667,680,683
+src/fluidity/viscosity/testing/viscosity_scenes.h
+  s_3c9d154010e85d::t_466702998cbffb 207-214
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "02486210abb3fb7f0cd00c501e38ee8cc0887441",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
