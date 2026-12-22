@@ -1,0 +1,53 @@
+src/fluidity/viscosity/rate_point_build_steps.h
+  s_3c9d154010e85d::t_e6ec81f24fcda3 420-426
+src/fluidity/viscosity/rate_points.fitted.test.cc
+  s_3c9d154010e85d::t_0a070a1715eb20 489,506
+src/fluidity/viscosity/rate_points.h
+  s_3c9d154010e85d::t_66f7ae93b37c4e 132-137,147-151,160-163,169-172,182-185,189-194
+src/fluidity/viscosity/rate_points_cpu.cc
+  s_3c9d154010e85d::t_d2a944ddd25e9f 176-190,578-579,581-583,585,587,589,592-604,669-671,674-676,695-700,710-713,715,721,729,733,764-765
+src/fluidity/viscosity/rate_points_gpu.cu
+  s_3c9d154010e85d::t_7a59a43344f776 13-15
+src/fluidity/viscosity/rate_points_gpu.h
+  s_3c9d154010e85d::t_bdd492e973c106 65-70,95
+src/fluidity/viscosity/testing/gpu_rate_point_mirror.cc
+  s_3c9d154010e85d::t_c4ccf413e953bd 211-212
+src/fluidity/viscosity/testing/rate_point_fixture.cc
+  s_3c9d154010e85d::t_9264a17db16644 72-73
+src/fluidity/viscosity/testing/rate_point_fixture.h
+  s_3c9d154010e85d::t_81070b4a9d1936 71-72,76-77
+src/fluidity/viscosity/viscosity_buffers.cc
+  s_3c9d154010e85d::t_6679dc695333ca 20,250-252
+src/fluidity/viscosity/viscosity_buffers.h
+  s_3c9d154010e85d::t_b9edf49ff06245 49,94-97,181-186,295-296
+src/fluidity/viscosity/viscosity_buffers.test.cc
+  s_3c9d154010e85d::t_6ed116dc25ba69 41,344,368-370
+src/fluidity/viscosity/viscosity_memory_estimate.cc
+  s_3c9d154010e85d::t_6910f7a0dfa1a1 13,30-32,76-80,161,166-168
+src/fluidity/viscosity/viscosity_memory_estimate.h
+  s_3c9d154010e85d::t_8cc93f8986dffe 35-36,53-55,72-73
+src/fluidity/viscosity/viscosity_memory_estimate.test.cc
+  s_3c9d154010e85d::t_9f4999281c8e05 32,132-135,147-156,160,170,253-255,257-260,273,276-277,313-320
+src/fluidity/viscosity/viscosity_passes.h
+  s_3c9d154010e85d::t_31eb4a268a2c08 89-90
+tests/viscosity/rate_points_on_gpu.test.cc
+  s_3c9d154010e85d::t_11da4c05398ad4 4-11,81-85,87-99,103,106,109,119-134,139-146,148-155,158-165,168-169,210,246-249,255-258,293-328
+tests/viscosity/rate_points_steps_in_every_thread_order.test.cc
+  s_3c9d154010e85d::t_8b011a4ec74fa0 362-363
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d5261fdc733a964ba3015dadd456fa96acdc99ba",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
