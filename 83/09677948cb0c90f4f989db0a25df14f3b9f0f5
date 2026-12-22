@@ -1,0 +1,47 @@
+docs/glossary.md
+  s_3c9d154010e85d::t_3c94ecc2dbeb5b 418-419,422
+docs/method-paper/fluidity-method.typ
+  s_3c9d154010e85d::t_c9ec180c389187 5979-5992
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_0f2768b91a126c 215-221
+src/fluidity/viscosity/solve_viscosity_and_pressure.coupled.test.cc
+  s_3c9d154010e85d::t_7a3eec2843821b 1-394
+src/fluidity/viscosity/solve_viscosity_and_pressure.h
+  s_3c9d154010e85d::t_54996bf18d09e8 26-33,56-59,100,135-149,162-163,165-169,182-185,197-201,212
+src/fluidity/viscosity/solve_viscosity_and_pressure.test.cc
+  s_3c9d154010e85d::t_41d9ee73660757 233-235,238-239,244
+src/fluidity/viscosity/solve_viscosity_and_pressure_cpu.cc
+  s_3c9d154010e85d::t_458bfa954c9d60 7-8,10,25,37-53,55,60,105-109,177-178,186-187,291-317,320-321,334-339,346-347,357,429-437,440-446,457-463,479-495,499-503,506,508,511-512,516-520,525-528,530-531,539-542,546-552,554-558,567,572,575-577,586,588,601,604-605,611-613,618-619,627-633,645-648,656-658,660,672,685,688-689,699,724-758,776-781,786,855-861
+src/fluidity/viscosity/testing/coupled_terms_reference.cc
+  s_3c9d154010e85d::t_b2a3343e0dff47 43-49,120,127,131,166-169,187-189,204-206,280,295,306,343,354-355,377,390-391,399-401,403-405,411,413,428-429,436-437,448,463-470,479,486-487,502-510,527,539-540,585-593,624,626,646,656,665-674,705,711-721,735,746-750,848,851,864,886-887,910,913-914,916-917
+src/fluidity/viscosity/testing/coupled_terms_reference.h
+  s_3c9d154010e85d::t_ffce31339263f7 163-169,175-177
+src/fluidity/viscosity/testing/coupled_terms_reference.test.cc
+  s_3c9d154010e85d::t_87893884d3d670 394-440,698,700,705,738-739,748-749,758,763,782,852-874
+src/fluidity/viscosity/testing/rate_point_fixture.cc
+  s_3c9d154010e85d::t_7fc6aeb7ed0dde 140-141,150-151,162-166,184-193,211,213-214,225
+src/fluidity/viscosity/testing/rate_point_fixture.h
+  s_3c9d154010e85d::t_ae3cee9d17a0ca 187,191-195,204-208,210-211,213-217,219-222
+src/fluidity/viscosity/testing/viscosity_scenes.cc
+  s_3c9d154010e85d::t_398e95a398031f 566-567,570-572,629
+src/fluidity/viscosity/testing/viscosity_scenes.h
+  s_3c9d154010e85d::t_429385ea977abf 247-252
+tests/viscosity/joint_solve.test.cc
+  s_3c9d154010e85d::t_16fde3c7c60334 478-498
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8309677948cb0c90f4f989db0a25df14f3b9f0f5",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
