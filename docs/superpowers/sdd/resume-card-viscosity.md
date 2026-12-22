@@ -51,6 +51,9 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
 - Rulings 69, 70/75: edge rule (b) departs from main.
 - Ruling 79: a fitted point with too few nearby faces fails the build; surface cells at a size change (a pour or
   splash entering new space) hit it (1.7% of fitted cells on random grids). Fallback rule or wider reach?
+- Rulings 86, 88: where edge points meet fitted points (a size change) the operator does not hold a linear shear
+  steady (a constant stress gives a force there); main shares it. Also open given domain sides beside a fitted point.
+  The size-change linear-shear test is a pin (2e-2, interior 2.5e-3) until the owner rules.
 
 ## Rules that are easy to get wrong
 
@@ -152,3 +155,8 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   briefs. CUDA checks: GPU-only branches fail container clang-tidy the local gate cannot see (include-cleaner,
   swappable params, signed bitwise, unchecked optional, const, push_back in a loop); the GPU figure is 1,317,113,088
   bytes, CPU 1,287,005,696; kViscosityStackBytes 7776 (sm_120). Owner items now also Ruling 79. Rulings to 84.
+- 2026-12-22 (session 2, handover 10): Tasks 0-23 complete (21: 3a15d23f; 22: 9bd521fd with Task 21's follow-up
+  03ce528a; 23: 464bf4d6 after 1 fix round). HEAD 464bf4d6, LOCAL, NOT PUSHED. NEXT: Task 24 (coupled terms on a
+  small dense system); its first commit fixes Task 23 re-review n2, n3, n4 (Ruling 88). OuterCountProbe: 19 outer on
+  both scenes (decision 36 not hit). Agents keep piping the gate through grep: restate it in every dispatch.
+  Rulings to 88.
