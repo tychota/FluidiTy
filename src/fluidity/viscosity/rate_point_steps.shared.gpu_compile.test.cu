@@ -13,8 +13,9 @@
 namespace fluidity::viscosity {
 namespace {
 
-// Runs the viscosity item, the coefficient count, the stretch item and the edge shear points for the one cell at place
-// 0 of `tables`, and writes a number that depends on each result to `output`.
+// Runs the viscosity item, the coefficient count, the stretch item, the edge shear points, the fitted shear points, the
+// given faces and the scale for the one cell at place 0 of `tables`, and writes a number that depends on each result to
+// `output`.
 __global__ void ComputeWithEverySharedRatePointStep(
     grid::GridTables tables,
     const pressure::CellGeometry* cell_geometries,
@@ -33,6 +34,13 @@ __global__ void ComputeWithEverySharedRatePointStep(
       BuildStretchPointsOfCell(tables, cell_geometries[0], face_pieces, cell, cell_viscosity.viscosity, outputs);
   CellShearPoints shear_points;
   const RatePointItemResult shear_item = BuildShearPointsOfCell(shear_inputs, cell, shear_points);
+  CellFittedPoints fitted_points;
+  const RatePointItemResult fitted_item = BuildFittedPointsOfCell(shear_inputs, cell, fitted_points);
+  const RatePointItemResult given_item = ApplyGivenStretchFaces(shear_inputs, points, coefficients);
+  const RatePointItemResult scale_item = ApplyCoefficientScale(points[0], coefficients, 1.0e-3);
+  output[3] = static_cast<double>(static_cast<int>(fitted_item.error)) + static_cast<double>(fitted_points.point_count)
+      + static_cast<double>(fitted_points.coefficient_count) + static_cast<double>(static_cast<int>(given_item.error))
+      + static_cast<double>(static_cast<int>(scale_item.error));
   output[0] = cell_viscosity.viscosity + static_cast<double>(coefficient_count);
   output[1] = static_cast<double>(static_cast<int>(item.error))
       + static_cast<double>(static_cast<int>(cell_viscosity.item.error));

@@ -58,6 +58,7 @@ fluidity_add_test_library(
   SOURCES
   testing/edge_rules_reference.cc
   testing/nearby_face_positions_reference.cc
+  testing/rate_point_fixture.cc
   testing/rate_point_sets_reference.cc
   testing/viscosity_scenes.cc
   LINKS
@@ -107,6 +108,13 @@ fluidity_add_test(
 fluidity_add_test(
   viscosity_rate_points_shear_test
   SOURCES rate_points.shear.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  viscosity_rate_points_fitted_test
+  SOURCES rate_points.fitted.test.cc
   LABEL cpu
   LINKS fluidity_viscosity_test_support
 )

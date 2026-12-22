@@ -470,6 +470,7 @@ TEST(BuildRatePoints, SurfaceCellWithCentreInAir_KeepsStretchPoints) {
   const double cell_width = 0.025;
 
   int surface_cell_count = 0;
+  int given_entry_count = 0;
   const std::size_t cell_places = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
   for (std::size_t place = 0; place < cell_places; ++place) {
     const pressure::CellGeometry& cell_geometry = fixture->geometry().cells->data()[place];
@@ -495,8 +496,15 @@ TEST(BuildRatePoints, SurfaceCellWithCentreInAir_KeepsStretchPoints) {
       for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
         const std::int32_t coefficient_index = point.first_coefficient + entry;
         const FaceCoefficient& coefficient = snapshot.coefficients[static_cast<std::size_t>(coefficient_index)];
-        // The side's piece is open over the whole side: area w^2 over the open volume w^3 is 1/w.
-        EXPECT_NEAR(std::abs(coefficient.coefficient), 1.0 / cell_width, 1e-9);
+        // The side's piece is open over the whole side: area w^2 over the open volume w^3 is 1/w. This fixture gives no
+        // face inertia, so a piece whose ends are not liquid to liquid or to air (a side toward another cell with its
+        // centre in air, which has no equation) has none: it is given, its stored coefficient 0 and its value goes to
+        // rate_from_solids (velocity 0 here).
+        const bool is_given = coefficient.coefficient == 0.0;
+        if (!is_given) {
+          EXPECT_NEAR(std::abs(coefficient.coefficient), 1.0 / cell_width, 1e-9);
+        }
+        given_entry_count += is_given ? 1 : 0;
       }
     }
     EXPECT_EQ(point_count, 3) << "cell place " << place;
@@ -504,6 +512,7 @@ TEST(BuildRatePoints, SurfaceCellWithCentreInAir_KeepsStretchPoints) {
   // 4 x 4 cells of the layer z 0.125 to 0.15 m, and 3 points in each of the 6 layers of cells that hold liquid.
   EXPECT_EQ(surface_cell_count, 16);
   EXPECT_EQ(FindStretchPoints(snapshot).size(), 3U * 4 * 4 * 6);
+  EXPECT_GT(given_entry_count, 0);
 }
 
 TEST(BuildRatePoints, SlipLengthWrongSize_IsBadInput) {
@@ -793,6 +802,9 @@ struct HandSetFixture {
   std::vector<double> ingredient_viscosity;
   const transfer::CellsFromParticles* amounts_pointer = nullptr;
   std::array<grid::FacePlaceIndex, 6> faces{};  // -x, +x, -y, +y, -z, +z.
+  // Face inertia 1 kg on every face, so no face of a stretch point is given, and a velocity before pressure of 0.
+  std::unique_ptr<pressure::HeldFaceValues<double>> face_inertia;
+  std::unique_ptr<pressure::HeldFaceValues<double>> velocity_before_pressure;
 };
 
 constexpr double kOneCellWidth = 0.1;  // m.
@@ -819,10 +831,17 @@ bool BuildEmptyHandSetFixture(HandSetFixture& fixture, grid::CellCoord cell_coun
       pressure::BuildHeldFaceValues<pressure::FacePieceCentre>(staggered_grid, {});
   std::optional<HeldAmounts> held_amounts = BuildHeldAmounts(staggered_grid, ingredient_count, 5);
   std::optional<HeldBuffers> held_buffers = BuildHeldBuffers(staggered_grid);
+  std::optional<pressure::HeldFaceValues<double>> face_inertia =
+      pressure::BuildHeldFaceValues<double>(staggered_grid, 1.0);
+  std::optional<pressure::HeldFaceValues<double>> velocity_before_pressure =
+      pressure::BuildHeldFaceValues<double>(staggered_grid, 0.0);
   if (!cell_eighths.has_value() || !face_piece_centres.has_value() || !held_amounts.has_value()
-      || !held_buffers.has_value()) {
+      || !held_buffers.has_value() || !face_inertia.has_value() || !velocity_before_pressure.has_value()) {
     return false;
   }
+  fixture.face_inertia = std::make_unique<pressure::HeldFaceValues<double>>(std::move(*face_inertia));
+  fixture.velocity_before_pressure =
+      std::make_unique<pressure::HeldFaceValues<double>>(std::move(*velocity_before_pressure));
   fixture.cell_eighths =
       std::make_unique<pressure::HeldCellValues<pressure::CellEighthGeometry>>(std::move(*cell_eighths));
   fixture.face_piece_centres =
@@ -893,6 +912,8 @@ TEST(BuildRatePoints, PartlyFilledCell_WeightsByFilledVolumeAndDividesByOpenVolu
       .ingredient_viscosity = fixture.ingredient_viscosity,
       .solids = {},
       .solid_slip_length = {},
+      .face_inertia = &fixture.face_inertia->values,
+      .velocity_before_pressure = &fixture.velocity_before_pressure->values,
       .step_duration = 1e-3,
   };
   ASSERT_TRUE(BuildRatePoints(inputs, *fixture.held_buffers->buffers).has_value());
@@ -953,6 +974,8 @@ TEST(BuildRatePoints, CellWithLiquidWithoutParticle_TakesTheLowestCellIdAcrossBl
       .ingredient_viscosity = fixture.ingredient_viscosity,
       .solids = {},
       .solid_slip_length = {},
+      .face_inertia = &fixture.face_inertia->values,
+      .velocity_before_pressure = &fixture.velocity_before_pressure->values,
       .step_duration = 1e-3,
   };
   ASSERT_TRUE(BuildRatePoints(inputs, *fixture.held_buffers->buffers).has_value());

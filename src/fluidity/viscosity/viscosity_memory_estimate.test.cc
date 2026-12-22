@@ -53,7 +53,7 @@ ExpectedEntry BuildExpectedEntry(
   return {.name = name, .given_count = given_count, .bytes_each = bytes_each, .copies = copies, .where = where};
 }
 
-// The 21 entries that come before the sum buffers: one for each array or group of identical arrays.
+// The 23 entries that come before the sum buffers: one for each array or group of identical arrays.
 std::vector<ExpectedEntry> BuildExpectedEntries() {
   return {
       BuildExpectedEntry("viscosity: cell viscosity", 640, 8, 1, kInRunMemory),
@@ -64,6 +64,8 @@ std::vector<ExpectedEntry> BuildExpectedEntries() {
       BuildExpectedEntry("viscosity: coefficients", 300, 16, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: point uses", 300, 16, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: first use of face", 2401, 4, 1, kInRunMemory),
+      BuildExpectedEntry("viscosity: grouping destination", 300, 4, 1, kInRunMemory),
+      BuildExpectedEntry("viscosity: grouping item order", 300, 4, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: rate point rates", 100, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: face inertia", 2400, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: face vectors", 2400, 8, 8, kInRunMemory),
@@ -107,7 +109,7 @@ const MemoryEstimateEntry* FindEntry(const std::vector<MemoryEstimateEntry>& est
 TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheCpu) {
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(BuildTenBlockSettings(RunOn::kCpu));
   const std::vector<ExpectedEntry> expected = BuildExpectedEntries();
-  // The 21 above, then the sum buffers and the order buffers; a CPU run has no status record.
+  // The 23 above, then the sum buffers and the order buffers; a CPU run has no status record.
   ASSERT_EQ(estimate.size(), expected.size() + 2);
   for (std::size_t index = 0; index < expected.size(); ++index) {
     CheckEntryIs(estimate[index], expected[index]);
@@ -212,8 +214,8 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
   // Design 06 section 6, the syrup scene: 0.5 million cells, about 3 million rate points and 13 million coefficients,
   // on the GPU, with one solid. The block rule gives 7,813 blocks, so 500,032 cell places and 1,875,120 face places
   // (240 a block, 3.75 a cell). The design's sizing sentence takes 3 faces a cell and eight face vectors and counts
-  // neither the sum buffers nor the order buffers, which is why it says 1.09 GB; the arrays below are the 1.13 GB the
-  // table sums to, and the full figure is 1.21 GB.
+  // neither the sum buffers nor the order buffers, which is why it says 1.09 GB; the arrays below are the 1.23 GB the
+  // table sums to, and the full figure is 1.31 GB.
   //
   // The table (bytes):
   //   cell arrays, 68 doubles a cell (1 viscosity + 3 vectors + 64 kept)  500,032 x 8 x 68       272,017,408
@@ -221,11 +223,12 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
   //   coefficients and point uses, 16 each                                13,000,000 x 32        416,000,000
   //   nine face vectors, 8 each                                           1,875,120 x 72         135,008,640
   //   first use of face, 4 each                                           1,875,121 x 4            7,500,484
+  //   grouping destination and item order, 4 each                         13,000,000 x 8         104,000,000
   //   push partials (7,813 x 1 x 6), push on solids and its CPU copy      (46,878 + 6 + 6) x 8       375,120
-  //   sum                                                                                        1,130,901,652
+  //   sum                                                                                        1,234,901,652
   // Beyond the table: the status record (40), the sum buffers (14 x 7,813 + 128 = 109,510) and the order buffers
-  // (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,646 bytes, 1,209,015,298 unrounded. Each piece rounds up to 256
-  // bytes, which gives 1,209,017,344. On the CPU the order buffers take 4 bytes an item: 1,182,911,488.
+  // (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,646 bytes, 1,313,015,298 unrounded. Each piece rounds up to 256
+  // bytes, which gives 1,313,017,344. On the CPU the order buffers take 4 bytes an item: 1,286,911,488.
   constexpr std::int64_t kBlockCount = 7813;
   ViscosityBufferSettings settings = {
       .run_on = RunOn::kGpu,
@@ -240,10 +243,10 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
       .max_solids = 1,
   };
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
-  EXPECT_EQ(ComputeTableBytes(estimate), 1130901652U);
-  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1209017344U);
+  EXPECT_EQ(ComputeTableBytes(estimate), 1234901652U);
+  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1313017344U);
   settings.run_on = RunOn::kCpu;
-  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1182911488U);
+  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1286911488U);
 
   // The kept directions and responses are 512 bytes a cell of it: 32 + 32 vectors of 8 bytes.
   const MemoryEstimateEntry* const kept = FindEntry(estimate, "viscosity: kept directions");

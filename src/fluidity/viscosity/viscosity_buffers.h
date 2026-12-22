@@ -135,8 +135,14 @@ struct ViscosityArrays {
   std::vector<grid::CellValues<double>> kept_responses;  // kKeptDirectionCount.
   Buffer<DeformationRatePoint> points;  // max_rate_point_count.
   Buffer<FaceCoefficient> coefficients;  // By rate point: max_coefficient_count.
-  Buffer<FaceCoefficient> point_uses;  // By face: max_coefficient_count.
-  Buffer<std::int32_t> first_use_of_face;  // max_face_count + 1.
+  // By face: max_coefficient_count entries. The use of a rate point by a face holds the rate point's index in
+  // face_piece_index (the field is reused: both are 4-byte indexes) and the scaled coefficient.
+  Buffer<FaceCoefficient> point_uses;
+  Buffer<std::uint32_t> first_use_of_face;  // max_face_count + 1.
+  // The work arrays of the grouping that builds the two lists above (BuildGroupsByDestination): the face place of each
+  // coefficient and the coefficients by face. Not read after the call.
+  Buffer<std::uint32_t> grouping_destination;  // max_coefficient_count.
+  Buffer<std::uint32_t> grouping_item_order;  // max_coefficient_count.
   Buffer<double> point_rate;  // max_rate_point_count.
   grid::FaceValues<double> face_inertia;  // kg.
   grid::FaceValues<double> velocity_diagonal;
@@ -212,6 +218,18 @@ class ViscosityBuffers {
     return rate_coefficient_count_;
   }
 
+  // The step duration (s) the stored coefficients of the rate points are scaled with: each is sqrt(step duration x
+  // point weight) times the plain coefficient (1/m). 0 while the mark is 0. Read it with the mark.
+  [[nodiscard]] double rate_point_step_duration() const {
+    return rate_point_step_duration_;
+  }
+
+  // Sets the step duration of the stored coefficients: 0 beside the mark before a writer starts, the step duration of
+  // the call on success.
+  void set_rate_point_step_duration(double step_duration) {
+    rate_point_step_duration_ = step_duration;
+  }
+
   // Sets the two counts of the entries written. A writer sets them to 0 beside the mark before it checks or writes
   // anything, and to the numbers it wrote on success.
   // clang-tidy: the two counts are in the order of their accessors.
@@ -235,6 +253,7 @@ class ViscosityBuffers {
   ViscosityBufferSettings settings_;
   ViscosityArrays arrays_;
   std::uint64_t rate_point_step_try_ = 0;
+  double rate_point_step_duration_ = 0;
   std::int32_t rate_point_count_ = 0;
   std::int32_t rate_coefficient_count_ = 0;
 };

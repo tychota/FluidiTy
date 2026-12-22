@@ -3,8 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <span>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
+#include "fluidity/base/stable_order.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -72,7 +75,8 @@ bool IsEveryArrayOnCpu(
       && geometry.face_pieces->run_on() == RunOn::kCpu && geometry.cell_eighths->run_on() == RunOn::kCpu
       && geometry.face_piece_centres->run_on() == RunOn::kCpu && amounts.current_volume.run_on() == RunOn::kCpu
       && amounts.ingredient_volume.run_on() == RunOn::kCpu && buffers.run_on() == RunOn::kCpu
-      && (inputs.face_inertia == nullptr || inputs.face_inertia->run_on() == RunOn::kCpu);
+      && (inputs.face_inertia == nullptr || inputs.face_inertia->run_on() == RunOn::kCpu)
+      && inputs.velocity_before_pressure->run_on() == RunOn::kCpu;
 }
 
 // Whether the ingredient viscosities are one finite, non-negative value per ingredient of the amounts.
@@ -111,6 +115,9 @@ ViscosityFailure CheckValues(const RatePointInputs& inputs) {
   if (inputs.grid == nullptr || inputs.geometry == nullptr || !HasGeometryArrays(*inputs.geometry)) {
     return BuildFailure(ViscosityError::kBadInput);
   }
+  if (inputs.velocity_before_pressure == nullptr) {
+    return BuildFailure(ViscosityError::kBadInput);
+  }
   if (inputs.cells_from_particles.size() != 1 || inputs.cells_from_particles[0] == nullptr) {
     return BuildFailure(ViscosityError::kBadInput);
   }
@@ -146,7 +153,8 @@ ViscosityFailure CheckPlacesAndVersions(
   const bool is_amounts_of_grid =
       amounts.grid_version.value == grid.version().value && IsBoundToGrid(amounts.current_volume, grid);
   const bool is_inertia_of_grid = inputs.face_inertia == nullptr || IsBoundToGrid(*inputs.face_inertia, grid);
-  if (!is_geometry_of_grid || !is_amounts_of_grid || !is_inertia_of_grid) {
+  const bool is_velocity_of_grid = IsBoundToGrid(*inputs.velocity_before_pressure, grid);
+  if (!is_geometry_of_grid || !is_amounts_of_grid || !is_inertia_of_grid || !is_velocity_of_grid) {
     return BuildFailure(ViscosityError::kWrongGridVersion);
   }
   return {};
@@ -170,6 +178,12 @@ ViscosityFailure CheckRoom(const RatePointInputs& inputs, const ViscosityBuffers
       std::uint64_t{buffers.arrays().cell_viscosity.max_cell_blocks()} * grid::kCellPlacesPerBlock;
   if (held_cell_places < cell_place_count) {
     return BuildBuffersTooSmall(cell_place_count, held_cell_places, {.value = grid::kNoIndex});
+  }
+  const std::uint64_t face_place_count =
+      std::uint64_t{inputs.grid->counts().cell_blocks} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock);
+  const std::uint64_t held_list_entries = buffers.arrays().first_use_of_face.size();
+  if (held_list_entries < face_place_count + 1) {
+    return BuildBuffersTooSmall(face_place_count + 1, held_list_entries, {.value = grid::kNoIndex});
   }
   return {};
 }
@@ -256,127 +270,254 @@ EdgeShearInputs ToEdgeShearInputs(
   };
 }
 
-// Writes the stretch points of every active cell with filled_volume above 0 in the blocks of the range (step 4), each
-// cell's three stretch points then the edge shear points the cell builds, so the points of a cell are one run: this
-// pass writes the stretch points and leaves room after them for the cell's shear points, counted by running the shear
-// step without writing. Gives the failure of the first cell whose stretch points fail; `shear_failure` gets the first
-// failure of a cell's shear points, which ApplyShearPoints reports once no stretch point fails, so the first failure is
-// the one of the smallest item kind and then the smallest cell. A cell whose points do not fit ends the pass at once
-// with kBuffersTooSmall, which then comes before a shear failure held from an earlier cell. `written` holds the counts
-// of the cells before.
-ViscosityFailure ApplyStretchPoints(
-    const RatePointInputs& inputs,
-    const transfer::CellsFromParticles& amounts,
-    ViscosityBuffers& buffers,
-    WrittenCounts& written,
-    ViscosityFailure& shear_failure
+// Writes the points built by one cell after its stretch points: `built` holds `point_count` entries, each with a
+// `point` and its `coefficients`; the coefficients go to the next free places of the coefficient array.
+template <typename BuiltPoint>
+void WriteBuiltPoints(const BuiltPoint* built, int point_count, ViscosityArrays& arrays, WrittenCounts& written) {
+  for (int point_number = 0; point_number < point_count; ++point_number) {
+    DeformationRatePoint point = built[point_number].point;
+    point.first_coefficient = written.coefficient_count;
+    arrays.points.data()[written.point_count] = point;
+    for (int entry = 0; entry < point.coefficient_count; ++entry) {
+      arrays.coefficients.data()[written.coefficient_count + entry] = built[point_number].coefficients[entry];
+    }
+    ++written.point_count;
+    written.coefficient_count += point.coefficient_count;
+  }
+}
+
+// What the item kinds that fail without ending step 4 held: the first failure of the edge shear points and of the
+// fitted points, each by the smallest cell.
+struct HeldFailures {
+  ViscosityFailure shear;
+  ViscosityFailure fitted;
+};
+
+// Keeps the first failure `item` of a kind of item in `held_failure` (the earlier cell's stays) and drops the points of
+// that kind from `cell_points`, which then count none.
+template <typename CellPoints>
+void HoldFirstFailure(
+    const RatePointItemResult& item,
+    grid::CellPlaceIndex cell,
+    ViscosityFailure& held_failure,
+    CellPoints& cell_points
 ) {
-  const EdgeShearInputs shear_inputs = ToEdgeShearInputs(inputs, amounts, buffers);
-  const grid::GridTables& tables = shear_inputs.tables;
-  const pressure::CellGeometry* cell_geometries = shear_inputs.geometry.cells;
-  const pressure::FacePieceGeometry* face_pieces = shear_inputs.geometry.face_pieces;
-  ViscosityArrays& arrays = buffers.arrays();
-  const double* cell_viscosity = arrays.cell_viscosity.data();
-  const std::uint64_t point_room = arrays.points.size();
-  const std::uint64_t coefficient_room = arrays.coefficients.size();
-  const PlaceRange places = FindPlaceRange(inputs);
-  CellShearPoints cell_shear_points;
-  for (std::uint32_t place = places.first_place; place < places.end_place; ++place) {
-    if (tables.cell_states[place] != grid::CellState::kActive) {
-      continue;
-    }
-    const grid::CellPlaceIndex cell{.value = place};
-    const RatePointItemResult shear_item = BuildShearPointsOfCell(shear_inputs, cell, cell_shear_points);
-    if (shear_item.error != ViscosityError::kNone) {
-      if (shear_failure.error == ViscosityError::kNone) {
-        shear_failure = ToItemFailure(shear_item, cell);
-      }
-      cell_shear_points.point_count = 0;
-      cell_shear_points.coefficient_count = 0;
-    }
-    const bool has_liquid = cell_geometries[place].filled_volume > 0.0;
-    const std::int32_t stretch_point_count = has_liquid ? 3 : 0;
-    const std::int32_t stretch_coefficient_count =
-        has_liquid ? ComputeStretchCoefficientCount(tables, face_pieces, cell) : 0;
-    const std::uint64_t points_needed = std::uint64_t{static_cast<std::uint32_t>(written.point_count)}
-        + static_cast<std::uint64_t>(stretch_point_count) + static_cast<std::uint64_t>(cell_shear_points.point_count);
-    if (points_needed > point_room) {
-      return BuildBuffersTooSmall(points_needed, point_room, cell);
-    }
-    const std::uint64_t coefficients_needed = std::uint64_t{static_cast<std::uint32_t>(written.coefficient_count)}
-        + static_cast<std::uint64_t>(stretch_coefficient_count)
-        + static_cast<std::uint64_t>(cell_shear_points.coefficient_count);
-    if (coefficients_needed > coefficient_room) {
-      return BuildBuffersTooSmall(coefficients_needed, coefficient_room, cell);
-    }
-    if (has_liquid) {
-      const StretchPointOutputs outputs = {
-          .points = arrays.points.data() + written.point_count,
-          .coefficients = arrays.coefficients.data(),
-          .first_coefficient = written.coefficient_count,
-      };
-      const RatePointItemResult item =
-          BuildStretchPointsOfCell(tables, cell_geometries[place], face_pieces, cell, cell_viscosity[place], outputs);
-      if (item.error != ViscosityError::kNone) {
-        return ToItemFailure(item, cell);
-      }
-    }
-    written.point_count += stretch_point_count + cell_shear_points.point_count;
-    written.coefficient_count += stretch_coefficient_count + cell_shear_points.coefficient_count;
+  if (item.error == ViscosityError::kNone) {
+    return;
+  }
+  if (held_failure.error == ViscosityError::kNone) {
+    held_failure = ToItemFailure(item, cell);
+  }
+  cell_points.point_count = 0;
+  cell_points.coefficient_count = 0;
+}
+
+// What one cell adds to the points and the coefficients written so far.
+struct CellPointCounts {
+  std::uint64_t point_count = 0;
+  std::uint64_t coefficient_count = 0;
+};
+
+// The failure when the points and coefficients of `cell`, `added`, do not fit after the `written` ones in the arrays
+// of `point_room` and `coefficient_room` entries, else none.
+ViscosityFailure CheckPointRoom(
+    const WrittenCounts& written,
+    const CellPointCounts& added,
+    const ViscosityArrays& arrays,
+    grid::CellPlaceIndex cell
+) {
+  const std::uint64_t points_needed =
+      std::uint64_t{static_cast<std::uint32_t>(written.point_count)} + added.point_count;
+  if (points_needed > arrays.points.size()) {
+    return BuildBuffersTooSmall(points_needed, arrays.points.size(), cell);
+  }
+  const std::uint64_t coefficients_needed =
+      std::uint64_t{static_cast<std::uint32_t>(written.coefficient_count)} + added.coefficient_count;
+  if (coefficients_needed > arrays.coefficients.size()) {
+    return BuildBuffersTooSmall(coefficients_needed, arrays.coefficients.size(), cell);
   }
   return {};
 }
 
-// Writes the edge shear points of every active cell of the blocks of the range into the room ApplyStretchPoints left
-// after each cell's stretch points, with the coefficients after the cell's stretch coefficients. Runs only when no
-// stretch point failed and no cell's shear points failed, so every step gives the points it gave there.
-void ApplyShearPoints(
+// Writes the three stretch points of the active cell at `cell` with liquid after the points written so far, and gives
+// the faces of those points that have no face inertia their value. Gives the failure of the item, else none.
+ViscosityFailure ApplyStretchPointsOfCell(
+    const EdgeShearInputs& step_inputs,
+    grid::CellPlaceIndex cell,
+    ViscosityArrays& arrays,
+    WrittenCounts& written
+) {
+  DeformationRatePoint* stretch_points = arrays.points.data() + written.point_count;
+  const StretchPointOutputs outputs = {
+      .points = stretch_points,
+      .coefficients = arrays.coefficients.data(),
+      .first_coefficient = written.coefficient_count,
+  };
+  RatePointItemResult item = BuildStretchPointsOfCell(
+      step_inputs.tables,
+      step_inputs.geometry.cells[cell.value],
+      step_inputs.geometry.face_pieces,
+      cell,
+      arrays.cell_viscosity.data()[cell.value],
+      outputs
+  );
+  if (item.error == ViscosityError::kNone) {
+    item = ApplyGivenStretchFaces(step_inputs, stretch_points, arrays.coefficients.data());
+  }
+  if (item.error != ViscosityError::kNone) {
+    return ToItemFailure(item, cell);
+  }
+  written.point_count += 3;
+  written.coefficient_count +=
+      ComputeStretchCoefficientCount(step_inputs.tables, step_inputs.geometry.face_pieces, cell);
+  return {};
+}
+
+// Writes the points of every active cell of the blocks of the range (step 4), each cell's run in this order: its three
+// stretch points (when it holds liquid, with its given faces), the edge shear points it builds, then its fitted shear
+// points. Items are reported by kind and then by cell: a stretch failure ends the pass at once; the first edge shear
+// failure and the first fitted failure are held in `held` and reported by the caller, in that order, once the pass is
+// done. A cell whose points do not fit ends the pass at once with kBuffersTooSmall, which comes before a failure held
+// from an earlier cell. A cell whose shear or fitted points fail counts none of that kind. `written` gets the counts.
+ViscosityFailure ApplyPoints(
     const RatePointInputs& inputs,
     const transfer::CellsFromParticles& amounts,
-    ViscosityBuffers& buffers
+    ViscosityBuffers& buffers,
+    WrittenCounts& written,
+    HeldFailures& held
 ) {
-  const EdgeShearInputs shear_inputs = ToEdgeShearInputs(inputs, amounts, buffers);
-  const grid::GridTables& tables = shear_inputs.tables;
-  const pressure::CellGeometry* cell_geometries = shear_inputs.geometry.cells;
-  const pressure::FacePieceGeometry* face_pieces = shear_inputs.geometry.face_pieces;
+  EdgeShearInputs step_inputs = ToEdgeShearInputs(inputs, amounts, buffers);
+  step_inputs.velocity_before_pressure = inputs.velocity_before_pressure->data();
   ViscosityArrays& arrays = buffers.arrays();
   const PlaceRange places = FindPlaceRange(inputs);
   CellShearPoints cell_shear_points;
-  std::int32_t next_point = 0;
-  std::int32_t next_coefficient = 0;
+  CellFittedPoints cell_fitted_points;
   for (std::uint32_t place = places.first_place; place < places.end_place; ++place) {
-    if (tables.cell_states[place] != grid::CellState::kActive) {
+    if (step_inputs.tables.cell_states[place] != grid::CellState::kActive) {
       continue;
     }
     const grid::CellPlaceIndex cell{.value = place};
-    if (cell_geometries[place].filled_volume > 0.0) {
-      next_point += 3;
-      next_coefficient += ComputeStretchCoefficientCount(tables, face_pieces, cell);
+    const bool has_liquid = step_inputs.geometry.cells[place].filled_volume > 0.0;
+    HoldFirstFailure(BuildShearPointsOfCell(step_inputs, cell, cell_shear_points), cell, held.shear, cell_shear_points);
+    HoldFirstFailure(
+        BuildFittedPointsOfCell(step_inputs, cell, cell_fitted_points),
+        cell,
+        held.fitted,
+        cell_fitted_points
+    );
+    const CellPointCounts added = {
+        .point_count = static_cast<std::uint64_t>(has_liquid ? 3 : 0)
+            + static_cast<std::uint64_t>(cell_shear_points.point_count)
+            + static_cast<std::uint64_t>(cell_fitted_points.point_count),
+        .coefficient_count =
+            static_cast<std::uint64_t>(
+                has_liquid ? ComputeStretchCoefficientCount(step_inputs.tables, step_inputs.geometry.face_pieces, cell)
+                           : 0
+            )
+            + static_cast<std::uint64_t>(cell_shear_points.coefficient_count)
+            + static_cast<std::uint64_t>(cell_fitted_points.coefficient_count),
+    };
+    const ViscosityFailure room_failure = CheckPointRoom(written, added, arrays, cell);
+    if (room_failure.error != ViscosityError::kNone) {
+      return room_failure;
     }
-    BuildShearPointsOfCell(shear_inputs, cell, cell_shear_points);
-    for (int point_number = 0; point_number < cell_shear_points.point_count; ++point_number) {
-      const EdgeShearPoint& built = cell_shear_points.points[point_number];
-      DeformationRatePoint point = built.point;
-      point.first_coefficient = next_coefficient;
-      arrays.points.data()[next_point] = point;
-      for (int entry = 0; entry < point.coefficient_count; ++entry) {
-        arrays.coefficients.data()[next_coefficient + entry] = built.coefficients[entry];
+    if (has_liquid) {
+      const ViscosityFailure stretch_failure = ApplyStretchPointsOfCell(step_inputs, cell, arrays, written);
+      if (stretch_failure.error != ViscosityError::kNone) {
+        return stretch_failure;
       }
-      next_point += 1;
-      next_coefficient += point.coefficient_count;
+    }
+    WriteBuiltPoints(cell_shear_points.points, cell_shear_points.point_count, arrays, written);
+    WriteBuiltPoints(cell_fitted_points.points, cell_fitted_points.point_count, arrays, written);
+  }
+  return {};
+}
+
+// Scales the stored coefficients of every written rate point by sqrt(step_duration x point_weight) (step 5). Gives the
+// failure of the first point whose scaled coefficient is not finite, blamed on the point's cell.
+ViscosityFailure
+ApplyCoefficientScales(const RatePointInputs& inputs, ViscosityBuffers& buffers, const WrittenCounts& written) {
+  const grid::GridTables tables = inputs.grid->tables(RunOn::kCpu);
+  ViscosityArrays& arrays = buffers.arrays();
+  for (std::int32_t point_number = 0; point_number < written.point_count; ++point_number) {
+    const DeformationRatePoint& point = arrays.points.data()[point_number];
+    const RatePointItemResult item = ApplyCoefficientScale(point, arrays.coefficients.data(), inputs.step_duration);
+    if (item.error != ViscosityError::kNone) {
+      return ToItemFailure(item, grid::FindCellPlace(tables, point.cell));
     }
   }
+  return {};
+}
+
+// The index of the rate point that holds coefficient `coefficient_index`: the last point whose first coefficient is at
+// or below it (a point with no coefficient shares its first_coefficient with the next one, so the last is the owner).
+std::uint32_t FindPointOfCoefficient(std::span<const DeformationRatePoint> points, std::int32_t coefficient_index) {
+  std::size_t low = 0;
+  std::size_t high = points.size();  // The answer is in [low, high).
+  while (high - low > 1) {
+    const std::size_t middle = low + ((high - low) / 2);
+    if (points[middle].first_coefficient <= coefficient_index) {
+      low = middle;
+    } else {
+      high = middle;
+    }
+  }
+  return static_cast<std::uint32_t>(low);
+}
+
+// Builds the list of rate points by face (step 4): for each face place of the grid, its uses in ascending rate point
+// index. Gives the failure of the grouping, which cannot happen with the room the buffers were built for.
+ViscosityFailure
+ApplyListByFace(const RatePointInputs& inputs, ViscosityBuffers& buffers, const WrittenCounts& written) {
+  ViscosityArrays& arrays = buffers.arrays();
+  if (!arrays.order_buffers.has_value()) {
+    return BuildFailure(ViscosityError::kInternalFault);
+  }
+  const auto item_count = static_cast<std::size_t>(written.coefficient_count);
+  const auto destination_count = static_cast<std::uint32_t>(
+      std::uint64_t{inputs.grid->counts().cell_blocks} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock)
+  );
+  for (std::size_t coefficient = 0; coefficient < item_count; ++coefficient) {
+    arrays.grouping_destination.data()[coefficient] = arrays.coefficients.data()[coefficient].face_piece_index.value;
+  }
+  const std::expected<void, BufferError> grouped = BuildGroupsByDestination(
+      arrays.grouping_destination,
+      item_count,
+      destination_count,
+      arrays.first_use_of_face,
+      arrays.grouping_item_order,
+      *arrays.order_buffers
+  );
+  if (!grouped.has_value()) {
+    return BuildFailure(ViscosityError::kInternalFault);
+  }
+  const std::span<const DeformationRatePoint> written_points(
+      arrays.points.data(),
+      static_cast<std::size_t>(written.point_count)
+  );
+  for (std::size_t use = 0; use < item_count; ++use) {
+    const std::uint32_t coefficient_index = arrays.grouping_item_order.data()[use];
+    const std::uint32_t point_index =
+        FindPointOfCoefficient(written_points, static_cast<std::int32_t>(coefficient_index));
+    arrays.point_uses.data()[use] = {
+        .face_piece_index = {.value = point_index},
+        .coefficient = arrays.coefficients.data()[coefficient_index].coefficient,
+    };
+  }
+  return {};
 }
 
 }  // namespace
 
 std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inputs, ViscosityBuffers& buffers) {
   // Steps: 1 clear the mark and the counts  2 check the inputs  3 bind the viscosity and write the cell viscosity
-  //        4 stretch points and edge shear points  5 record the counts and the mark
+  //        4 the points of every cell, then the list of points by face  5 scale the coefficients, record the counts,
+  //        the step duration and the mark
 
   // Step 1: the mark says "not valid" from the start, so every failure below leaves it 0. No array byte changes.
   buffers.set_rate_point_step_try(0);
   buffers.set_rate_point_counts(0, 0);
+  buffers.set_rate_point_step_duration(0.0);
 
   // Step 2: the checks come in the order of the Fails list; each leaves the arrays as they were.
   ViscosityFailure problem = CheckValues(inputs);
@@ -410,20 +551,34 @@ std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inp
     return std::unexpected(problem);
   }
 
-  // Step 4: the stretch points, with room for the edge shear points of each cell, then the edge shear points.
+  // Step 4: the points of every cell in order, stretch, edge shear and fitted, then the list of points by face. The
+  // failures come by item kind: a stretch failure or too little room at once, then the first edge shear failure, then
+  // the first fitted failure.
   WrittenCounts written;
-  ViscosityFailure shear_failure;
-  problem = ApplyStretchPoints(inputs, amounts, buffers, written, shear_failure);
+  HeldFailures held;
+  problem = ApplyPoints(inputs, amounts, buffers, written, held);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
-  if (shear_failure.error != ViscosityError::kNone) {
-    return std::unexpected(shear_failure);
+  if (held.shear.error != ViscosityError::kNone) {
+    return std::unexpected(held.shear);
   }
-  ApplyShearPoints(inputs, amounts, buffers);
+  if (held.fitted.error != ViscosityError::kNone) {
+    return std::unexpected(held.fitted);
+  }
 
-  // Step 5: the points are valid for the geometry's try.
+  // Step 5: every stored coefficient is scaled by sqrt(step duration x weight), and the list by face is built from the
+  // scaled values, so both lists hold the same numbers. The points are valid for the geometry's try.
+  problem = ApplyCoefficientScales(inputs, buffers, written);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+  problem = ApplyListByFace(inputs, buffers, written);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
   buffers.set_rate_point_counts(written.point_count, written.coefficient_count);
+  buffers.set_rate_point_step_duration(inputs.step_duration);
   buffers.set_rate_point_step_try(inputs.geometry->step_try);
   return {};
 }
@@ -440,9 +595,35 @@ RatePointsSnapshot ReadRatePoints(const ViscosityBuffers& buffers) {
   for (std::size_t point = 0; point < point_count; ++point) {
     snapshot.points[point] = arrays.points.data()[point];
   }
+  // The stored coefficients are scaled by sqrt(step duration x weight): the snapshot divides the scale out, and reads
+  // 0 for a point whose scale is 0.
   snapshot.coefficients.resize(coefficient_count);
-  for (std::size_t coefficient = 0; coefficient < coefficient_count; ++coefficient) {
-    snapshot.coefficients[coefficient] = arrays.coefficients.data()[coefficient];
+  const double step_duration = buffers.rate_point_step_duration();
+  for (std::size_t point = 0; point < point_count; ++point) {
+    const DeformationRatePoint& rate_point = snapshot.points[point];
+    const double scale = std::sqrt(step_duration * rate_point.point_weight);
+    for (std::int32_t entry = 0; entry < rate_point.coefficient_count; ++entry) {
+      const auto index = static_cast<std::size_t>(rate_point.first_coefficient) + static_cast<std::size_t>(entry);
+      FaceCoefficient plain = arrays.coefficients.data()[index];
+      plain.coefficient = scale > 0.0 ? plain.coefficient / scale : 0.0;
+      snapshot.coefficients[index] = plain;
+    }
+  }
+  const std::size_t face_place_count =
+      std::size_t{arrays.cell_viscosity.block_count()} * static_cast<std::size_t>(grid::kFacePlacesPerBlock);
+  snapshot.first_use_of_face.resize(face_place_count + 1);
+  for (std::size_t face = 0; face <= face_place_count; ++face) {
+    snapshot.first_use_of_face[face] = arrays.first_use_of_face.data()[face];
+  }
+  snapshot.point_uses.resize(coefficient_count);
+  for (std::size_t use = 0; use < coefficient_count; ++use) {
+    const FaceCoefficient& stored_use = arrays.point_uses.data()[use];
+    const DeformationRatePoint& rate_point = snapshot.points[stored_use.face_piece_index.value];
+    const double scale = std::sqrt(step_duration * rate_point.point_weight);
+    snapshot.point_uses[use] = {
+        .point_index = stored_use.face_piece_index.value,
+        .coefficient = scale > 0.0 ? stored_use.coefficient / scale : 0.0,
+    };
   }
   const std::size_t cell_place_count =
       std::size_t{arrays.cell_viscosity.block_count()} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);

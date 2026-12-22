@@ -1,5 +1,5 @@
-// The rate points of one step, built from the liquid geometry: the viscosity of each cell, its stretch points and its
-// edge shear points.
+// The rate points of one step, built from the liquid geometry: the viscosity of each cell, its stretch points, its
+// edge shear points and its fitted shear points, with the list of the points that read each face.
 //
 // Purpose: turn the liquid geometry and the particles' amounts into the list of rate points that the viscous
 //   operator applies, so the operator and the pressure solve read one set of coefficients.
@@ -15,15 +15,22 @@
 //   read from a pair of face pieces a cell width apart: a face that is missing sticks to the solid whose face lies on
 //   the plane between the pair (half a cell from the read face, with the solid's slip length), or is replaced by the
 //   nearest read pair of the liquid surface, and an edge where either derivative finds no such pair has no point; a
-//   face closed on the surface of a fixed or driven solid is given at the solid's flow. The fitted points come with the
-//   later steps of the builder; this part writes the coefficients as the plain values in 1/m. Every failed call leaves
-//   the rate point mark of the buffers at 0, a failed input check included, so a later reader fails kWrongStageOrder.
+//   face closed on the surface of a fixed or driven solid is given at the solid's flow. A cell quarter at an edge that
+//   is no edge shear point (the cells around it are not one size, or a solid crosses one of them) joins the cell's
+//   fitted shear point for the axis pair: a local linear fit of the face velocities around the cell centre gives the
+//   derivative of each velocity component along each axis, from four face positions chosen by distance, and the point
+//   is the half sum of two of them; a solid within a cell width adds its own surface point, moved into the solid by
+//   its slip length, with the solid's velocity. A face of a stretch point that has no face inertia is given at the
+//   velocity before pressure. The stored coefficients are scaled: each is sqrt(step_duration x point weight) times
+//   the plain value in 1/m, and ReadRatePoints divides the scale out again. Every failed call leaves the rate point
+//   mark of the buffers at 0, a failed input check included, so a later reader fails kWrongStageOrder.
 //   Example: a cell of 0.1 m full of liquid at 1 Pa s, open on all six sides: viscosity 1 Pa s; three points of
 //   weight 2 x 1 x 1e-3 = 2e-3 kg m2/s with the coefficients -10 and +10 1/m on the pieces of their axis.
 //
 // Words:
 //   rate point mark  the step_try of the call that wrote the rate points, kept in ViscosityBuffers
 //   missing face     a face of a pair that rule M does not read (no place, not read), see viscosity/rate_point_steps.h
+//   list by face    for every face place, the rate points that hold a coefficient on it, in ascending rate point index
 // Owns:    RatePointInputs, BuildRatePoints, RatePointsSnapshot, ReadRatePoints
 // Uses:    CPU-only guard (base/cpu_only.h), Solid (contact/solid_shapes.h), CellBlockRange (grid/grid_ids.h),
 //          FaceValues (grid/grid_values.h), StaggeredGrid (grid/staggered_grid.h), GeometrySnapshot
@@ -40,6 +47,7 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
+#include <cstdint>
 #include <expected>
 #include <span>
 #include <vector>
@@ -74,14 +82,15 @@ struct RatePointInputs {
   // kg; 0 marks a given face. Read by the edge shear points (rule M: a face is solved when its inertia is above 0 and
   // it is not closed). Null: a face has inertia when its piece ends are liquid to liquid or liquid to air.
   const grid::FaceValues<double>* face_inertia = nullptr;
-  // m/s. Read by the later steps of the builder, not by the stretch or shear points: a solid-flow face is given at its
-  // solid flow, never at this array.
+  // m/s. The velocity of a face given in a stretch point: an open piece of a stretch point with no face inertia adds
+  // coefficient x this velocity to its rate_from_solids. A solid-flow face is given at its solid flow, never at this
+  // array. Must not be null.
   const grid::FaceValues<double>* velocity_before_pressure = nullptr;
   double step_duration = 0;  // s, positive.
 };
 
-// Builds the viscosity of each cell, the stretch points and the edge shear points of this step into the buffers, and
-// sets their rate point mark to the geometry's step_try.
+// Builds the viscosity of each cell, the stretch, edge shear and fitted shear points of this step and the list of the
+// points by face into the buffers, and sets their rate point mark to the geometry's step_try.
 //
 // Method: steps 1 to 5.
 //   Step 1 sets the mark and the counts to 0, before any check and touching no array.
@@ -102,10 +111,24 @@ struct RatePointInputs {
 //   surface edge, a grid end or a size change), so a rigid rotation reads rate 0 at every edge point made away from
 //   solids (and at a no-slip solid that turns with the liquid). A cell's shear points come after its stretch points,
 //   by axis pair XY, XZ, YZ and corner 0 to 3.
-//   Step 5 sets the counts and the mark.
+//   Step 4 also writes the fitted shear points, after the edge shear points of the cell. A cell gets one for an axis
+//   pair when a quarter of it joins: the edge at that quarter's corner is no edge shear point because the cells
+//   around it are not one size, or because a solid crosses one of them, and the quarter holds liquid. The weight is
+//   4 x the cell's own viscosity x the sum of the joined quarters' liquid volumes; no point is made at weight 0. The
+//   fit of one velocity axis takes the faces of that axis that rule M reads, the faces of the cell's window whose
+//   place is read as solved or as a solid-flow face, never a closed face of a fixed box. The faces are picked by
+//   squared distance of their open centre from the cell centre, ties by face place, with the solid point of
+//   a solid whose slip length is finite. A pick on a solid-flow face is given (stored coefficient 0, the solid's flow
+//   in rate_from_solids), a pick on the solid point only adds to rate_from_solids; the other picks keep an entry, a
+//   zero fit coefficient included. The coefficients are by ascending face place; at most 8 each.
+//   Step 4 ends with the list by face: BuildGroupsByDestination over the coefficients (point_uses, first_use_of_face).
+//   Step 5 scales every stored coefficient by sqrt(step_duration x point weight), gives the stretch faces without face
+//   inertia their velocity, sets the counts, the step duration and the mark.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, weights in kg m2/s, viscosity in Pa s.
 // Order: points by block of the range, then ascending cell place (the order of CellId inside a block), then kind
-//   (the three stretch points, then the edge shear points), then axis pair, then corner.
+//   (the three stretch points, then the edge shear points, then the fitted shear points), then axis pair, then corner
+//   (edge points only). The list by face holds, for each face place, the coefficients on it by ascending rate point
+//   index.
 // Invariant: in every cell with an equation, pressure::ComputeFlowImbalance is minus open_volume times the sum of the
 //   three stretch rates of the cell, each rate = sum of coefficient x velocity + rate_from_solids, for a velocity
 //   that is the velocity before pressure at the pieces that are no connection. Inflow minus outflow on one side,
@@ -124,15 +147,20 @@ struct RatePointInputs {
 //                            block count
 //        kWrongStageOrder    the geometry's step_try is 0 or its arrays carry another try, or the cell amounts carry
 //                            another try than the geometry's (including 0)
-//        kBuffersTooSmall    cell_viscosity holds fewer cells than the grid, or the points or the coefficients are
-//                            more than the arrays hold (magnitude the number needed, limit the number held)
+//        kBuffersTooSmall    cell_viscosity holds fewer cells than the grid, first_use_of_face fewer entries than the
+//                            grid's face places + 1, or the points or the coefficients are more than the arrays hold
+//                            (magnitude the number needed, limit the number held)
 //        Steps 3 and 4 report the first item in this order: the viscosity of all cells before the stretch points.
 //        kBadInput           an ingredient volume is negative or not finite (cell_index the cell that read it, a
 //                            border cell included when an edge point read its viscosity); an open volume is not
 //                            above 0 or a piece has a negative open area (cell_index the cell)
 //        kLiquidAtEdgeNotConnected  the liquid quarters around an edge are not joined through open face pieces
 //                            (cell_index the cell that builds the edge); reported after any stretch point failure
-//        kNotFinite          a viscosity, a coefficient, a solid rate or a weight is not finite
+//        kTooFewNearbyFaces  the fit of a fitted shear point found no four independent positions (cell_index the
+//                            cell); reported after any stretch or edge shear failure
+//        kInternalFault      the search for the faces of a fit failed (cell_index the cell); reported with the fitted
+//                            failures, or the grouping of the list by face failed
+//        kNotFinite          a viscosity, a coefficient, a solid rate, a weight or a scaled coefficient is not finite
 //        kBuffersTooSmall    also from step 4, when the points or the coefficients of a cell do not fit; it ends
 //                            step 4 at once, so it comes before a failure of a shear point of an earlier cell
 //        A failure from step 3 or 4 leaves the points and cell_viscosity unspecified.
@@ -142,16 +170,24 @@ std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inp
 // A CPU copy of the rate points of the buffers, for tests and diagnostics.
 struct RatePointsSnapshot {
   std::vector<DeformationRatePoint> points;
-  // 1/m. The plain coefficient values: this part of the builder stores them unscaled.
+  // 1/m. The plain coefficient values: the stored ones divided by sqrt(step duration x point weight), 0 for a point
+  // of weight 0.
   std::vector<FaceCoefficient> coefficients;
   std::vector<double> cell_viscosity;  // Pa s, by cell place of the bound grid; empty when no grid is bound.
+  // The list by face: for each face place of the bound grid, its uses in ascending rate point index.
+  struct PointUse {
+    std::uint32_t point_index = 0;
+    double coefficient = 0;  // 1/m, plain.
+  };
+  std::vector<std::uint32_t> first_use_of_face;  // face places + 1 entries: the first use of each face.
+  std::vector<PointUse> point_uses;
 };
 
-// Copies the rate points, their coefficients and the cell viscosity out of `buffers`.
+// Copies the rate points, their coefficients, the cell viscosity and the list by face out of `buffers`.
 //
-// Method: the first rate_point_count() points and the first rate_coefficient_count() coefficients, and
-//   cell_viscosity for all places of the blocks the array is bound to. While the buffers' rate point mark is 0 the
-//   snapshot is empty.
+// Method: the first rate_point_count() points and the first rate_coefficient_count() coefficients, with the scale
+//   divided out of each, and cell_viscosity, first_use_of_face and point_uses for all places of the blocks the
+//   cell_viscosity array is bound to. While the buffers' rate point mark is 0 the snapshot is empty.
 // Requires: `buffers` are on the CPU; a snapshot of buffers on the GPU is empty.
 // Read: docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
 RatePointsSnapshot ReadRatePoints(const ViscosityBuffers& buffers);

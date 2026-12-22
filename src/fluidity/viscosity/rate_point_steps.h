@@ -1,4 +1,5 @@
-// The per-cell items of the rate point builder: the viscosity of a cell, its stretch points and its edge shear points.
+// The per-cell items of the rate point builder: the viscosity of a cell, its stretch points, its edge shear points and
+// its fitted shear points, and the two passes over the stored coefficients (the given faces and the scale).
 //
 // Purpose: give the CPU builder, and later the GPU builder, the same code for one cell, so both write the same bits.
 //
@@ -22,6 +23,18 @@
 //   either one, the edge makes no rate point at all: half a shear is no shear, and a rigid rotation would read half of
 //   du_z/dx there. A read face that is closed, a solid-flow face, is given: its velocity is the solid's flow through
 //   it, so it adds to rate_from_solids and its stored coefficient is 0.
+//   A fitted shear point stands where an edge point cannot: at a corner of a cell whose edge has cells of another size
+//   around it, or a cell crossed by a solid. The cell's quarters at such edges that hold liquid join one fitted point
+//   for the axis pair, of weight 4 x the cell's viscosity x the joined liquid volume. Its rate is the half sum of two
+//   derivatives, du_f/ds and du_s/df, each read from a linear fit of the face velocities of one axis around the cell
+//   centre: the base, the nearest face, the nearest face not in line with those two and the nearest not in their
+//   plane, by squared distance of the open centre of the face in cell widths (ties by face place), over the faces of
+//   the cell's window that rule M reads. A solid that is closer than a cell width to the centre of the liquid's
+//   contact with solids, with a finite slip length, adds a position of its own: its surface point moved into the
+//   solid by the slip length, with the solid's velocity there, and the sort key of the surface point.
+//   A stretch point reads the face pieces of its cell; one with no face inertia is given at the velocity before
+//   pressure, so its stored coefficient is 0 and coefficient x velocity goes into rate_from_solids. Last, each stored
+//   coefficient is scaled by sqrt(step duration x point weight), the form the viscous operator reads.
 //   The weight of an edge point reads the viscosity of its four cells. A cell of the range has it in cell_viscosity; a
 //   border cell, outside the range, gets it from the cell amounts by the same rule, and nothing is written to it.
 //
@@ -40,13 +53,18 @@
 //          ComputeIsEdgeConnected, EdgeDerivativeResult, ComputeHasNoFacePair, ComputeEdgeDerivative, EdgeShearPoint,
 //          BuildEdgeShearPoint, kMaxEdgeShearPointsPerCell, CellShearPoints, BuildShearPointsOfCell,
 //          CellAmountsOnProcessor, kEdgeAxisAlignmentTolerance, WorldAxisOfColumn, FindWorldAxisOfColumn,
-//          SolidFacePlane, ReadAxesColumn, ReadHalfSize, ComputeSolidFacePlaneCount, FindAxisAlignedFacePlane,
-//          FindBoxFacePlane, FindDomainBoxFacePlane, FindSolidFacePlane, ComputeIsInsideSolidFaceExtent,
-//          FindStickSolid, FindEdgeAxis, FindEdgeCellViscosity, ComputeIsEdgeFaceClosed, ComputeIsEdgeFaceRead,
-//          ComputeWithCoordAlongAxis, ReadCoordAlongAxis, ComputeMovedCoord, FindActiveCellAtCoord, FindFaceAtCoord,
-//          ToEdgeCellCoord, ComputeQuarterVolume, ComputeIsEdgeCellCrossed, ComputeIsOpenConnection,
-//          ComputeSquaredCellOffset, ReplacementPairSearch, ApplyBetterReplacementPair, FindReplacementPair,
-//          kMaxEdgeShearCoefficients, EdgeShearTerms, ApplyFaceTerm, ApplyDerivativeTerms
+//          kMaxFittedShearCoefficients, FittedSolidPoint, ComputeOffsetInWidths, FindFittedSolidPoint,
+//          FittedShearPoint, CellFittedPoints, FindFittedFaces, FittedPositionReader, ComputeIsQuarterFitted, AxisFit,
+//          FindAxisFit, FittedShearTerms, ApplyFitTerms, ComputeJoinedQuarterVolume, CellAxisFits, FindFitsOfPair,
+//          CheckAndSortFittedTerms, BuildFittedPointsOfCell, ComputeHasFaceInertia,
+//          ApplyGivenStretchFaces, ApplyCoefficientScale, SolidFacePlane, ReadAxesColumn, ReadHalfSize,
+//          ComputeSolidFacePlaneCount, FindAxisAlignedFacePlane, FindBoxFacePlane, FindDomainBoxFacePlane,
+//          FindSolidFacePlane, ComputeIsInsideSolidFaceExtent, FindStickSolid, FindEdgeAxis, FindEdgeCellViscosity,
+//          ComputeIsEdgeFaceClosed, ComputeIsEdgeFaceRead, ComputeWithCoordAlongAxis, ReadCoordAlongAxis,
+//          ComputeMovedCoord, FindActiveCellAtCoord, FindFaceAtCoord, ToEdgeCellCoord, ComputeQuarterVolume,
+//          ComputeIsEdgeCellCrossed, ComputeIsOpenConnection, ComputeSquaredCellOffset, ReplacementPairSearch,
+//          ApplyBetterReplacementPair, FindReplacementPair, kMaxEdgeShearCoefficients, EdgeShearTerms, ApplyFaceTerm,
+//          ApplyDerivativeTerms
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h),
 //          GridTables, FindCellLow, ToCellId, ToAxis, FindCellPlace, FindFacePlace, ComputeFaceArea,
 //          ComputeFacePosition, ComputeCellCenter, ComputeCellWidth (grid/grid_tables.h), FindFacePieces,
@@ -55,7 +73,9 @@
 //          (pressure/geometry_types.h, pressure/viscosity_geometry.h), Solid, ComputeDistanceToSolid,
 //          ComputeSolidVelocity (contact/solid_shapes.h), DeformationRatePoint, FaceCoefficient, RatePointKind,
 //          ComputeStretchWeight, ComputeShearWeight, ComputeMixtureViscosity, kSolidPlaneTolerance
-//          (viscosity/deformation_rate.h), ViscosityError (viscosity/viscosity_error.h)
+//          (viscosity/deformation_rate.h), ViscosityError (viscosity/viscosity_error.h), FindNearbyFaces
+//          (grid/nearby_face_weights.h), NearbyFacePosition, FittedChange, ComputeFittedChangeFrom
+//          (viscosity/fitted_change.h)
 // Used by: the rate point builder (viscosity/rate_points_cpu.cc) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
 
@@ -72,9 +92,11 @@
 #include "fluidity/grid/cell_corners.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/nearby_face_weights.h"
 #include "fluidity/grid/touching_cells.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/fitted_change.h"
 #include "fluidity/viscosity/viscosity_error.h"
 
 namespace fluidity::viscosity {
@@ -335,6 +357,9 @@ struct EdgeShearInputs {
   const contact::Solid* solids = nullptr;  // The solids of the step, by solid index.
   const double* solid_slip_length = nullptr;  // m, one per solid; null: every slip length is 0.
   int solid_count = 0;
+  // m/s, by face place: the velocity of a face given in a stretch point (a piece with face inertia 0). Read by
+  // ApplyGivenStretchFaces only.
+  const double* velocity_before_pressure = nullptr;
 };
 
 // The class rule M gives one face of a pair, by the first test that holds: no face place, then read as solved, then
@@ -407,6 +432,16 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeIsEdgeFaceClosed(const EdgeShearInputs& 
   return open_area <= kSolidPlaneTolerance * grid::ComputeFaceArea(inputs.tables, face);
 }
 
+// Whether a face piece has face inertia: face_inertia above 0, or without that array a piece whose ends are
+// kLiquidToLiquid or kLiquidToAir.
+FLUIDITY_CPU_AND_GPU inline bool ComputeHasFaceInertia(const EdgeShearInputs& inputs, grid::FacePlaceIndex face) {
+  if (inputs.face_inertia != nullptr) {
+    return inputs.face_inertia[face.value] > 0.0;
+  }
+  const pressure::FacePieceEnds ends = inputs.geometry.face_pieces[face.value].ends;
+  return ends == pressure::FacePieceEnds::kLiquidToLiquid || ends == pressure::FacePieceEnds::kLiquidToAir;
+}
+
 // Gives the class rule M gives the face at `face`. `cell_width` (m) is the width of the cells of the pair, for the
 // tolerance kSolidPlaneTolerance x cell_width.
 //
@@ -420,11 +455,7 @@ ComputeEdgeFaceClass(const EdgeShearInputs& inputs, grid::FacePlaceIndex face, d
   }
   const pressure::FacePieceGeometry& piece = inputs.geometry.face_pieces[face.value];
   const bool is_closed = ComputeIsEdgeFaceClosed(inputs, face);
-  bool has_inertia =
-      piece.ends == pressure::FacePieceEnds::kLiquidToLiquid || piece.ends == pressure::FacePieceEnds::kLiquidToAir;
-  if (inputs.face_inertia != nullptr) {
-    has_inertia = inputs.face_inertia[face.value] > 0.0;
-  }
+  const bool has_inertia = ComputeHasFaceInertia(inputs, face);
   if (has_inertia && !is_closed) {
     return EdgeFaceClass::kSolved;
   }
@@ -1294,6 +1325,456 @@ BuildShearPointsOfCell(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell,
         points.coefficient_count += built.point.coefficient_count;
       }
     }
+  }
+  return {};
+}
+
+// ---- Fitted shear points ----
+
+// The solid point of the fit of a cell: the point of the nearest solid of finite slip length, with its velocity.
+struct FittedSolidPoint {
+  bool is_found = false;  // False: no solid point, and the fit uses faces only.
+  int solid_index = -1;  // The solid it lies on, or -1.
+  // The position the fit reads, in cell widths from the cell centre: the surface point moved by the slip length into
+  // the solid, with the sort key of the surface point. face_piece_index is grid::kNoIndex.
+  NearbyFacePosition position{};
+  Vec3 surface_point{};  // m, world.
+  Vec3 velocity{};  // m/s, world: the solid's at the surface point.
+};
+
+// The offset of `point` from `centre` in cell widths (each component divided by `cell_width`).
+FLUIDITY_CPU_AND_GPU inline Vec3 ComputeOffsetInWidths(Vec3 point, Vec3 centre, double cell_width) {
+  return {
+      .x = (point.x - centre.x) / cell_width,
+      .y = (point.y - centre.y) / cell_width,
+      .z = (point.z - centre.z) / cell_width,
+  };
+}
+
+// Finds the solid point of the fit of the active cell at `cell` (decision 46 of design 06).
+//
+// Method: only a cell whose liquid touches a solid surface in the cell (liquid_covered_area above 0) has one, found
+//   from c, the centre of that surface. The solids considered are those of a finite slip length (a solid_slip_length
+//   of +infinity, free slip, is left out, and a null array means 0 for every solid). Of those, the solid with the
+//   smallest ComputeDistanceToSolid from c at its start pose, at most one cell width away, ties to the lowest solid
+//   index. The surface point is c moved by that distance against the normal out of the solid; the fit reads it moved
+//   by the slip length into the solid. The sort key is that of the surface point.
+// Units: positions in m and in cell widths as stated; velocity in m/s.
+// Requires: `cell` is an active place of the tables; solids and the geometry cover it.
+FLUIDITY_CPU_AND_GPU inline FittedSolidPoint
+FindFittedSolidPoint(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell) {
+  FittedSolidPoint result;
+  const pressure::CellEighthGeometry& eighths = inputs.geometry.cell_eighths[cell.value];
+  if (!(eighths.liquid_covered_area > 0.0)) {
+    return result;
+  }
+  const Vec3 covered_centre = eighths.liquid_covered_solid_centre;
+  const double cell_width =
+      grid::ComputeCellWidth(inputs.tables.frame, grid::ToSizeLevel(inputs.tables, grid::ToCellBlockIndex(cell)));
+  contact::DistanceToSolid nearest{};
+  double nearest_slip_length = 0.0;
+  for (int solid_index = 0; solid_index < inputs.solid_count; ++solid_index) {
+    const double slip_length = inputs.solid_slip_length == nullptr ? 0.0 : inputs.solid_slip_length[solid_index];
+    if (!math::IsFinite(slip_length)) {
+      continue;
+    }
+    const contact::Solid& solid = inputs.solids[solid_index];
+    const contact::DistanceToSolid candidate =
+        contact::ComputeDistanceToSolid(solid, solid.pose_at_step_start, covered_centre);
+    if (!(candidate.distance <= cell_width)) {
+      continue;
+    }
+    if (!result.is_found || candidate.distance < nearest.distance) {
+      result.is_found = true;
+      result.solid_index = solid_index;
+      nearest = candidate;
+      nearest_slip_length = slip_length;
+    }
+  }
+  if (!result.is_found) {
+    return result;
+  }
+  const Vec3 cell_centre = grid::ComputeCellCenter(inputs.tables, cell);
+  result.surface_point = covered_centre - (nearest.distance * nearest.normal_out_of_solid);
+  const Vec3 fit_point = result.surface_point - (nearest_slip_length * nearest.normal_out_of_solid);
+  const Vec3 surface_offset = ComputeOffsetInWidths(result.surface_point, cell_centre, cell_width);
+  result.position.face_piece_index = {.value = grid::kNoIndex};
+  result.position.offset = ComputeOffsetInWidths(fit_point, cell_centre, cell_width);
+  result.position.sort_key = math::Dot(surface_offset, surface_offset);
+  const contact::Solid& nearest_solid = inputs.solids[result.solid_index];
+  result.velocity =
+      contact::ComputeSolidVelocity(nearest_solid, nearest_solid.pose_at_step_start, result.surface_point);
+  return result;
+}
+
+// The most coefficients one fitted shear point holds: four picks in each of the two fits.
+inline constexpr int kMaxFittedShearCoefficients = 8;
+
+// A fitted shear point, or why there is none.
+struct FittedShearPoint {
+  bool is_made = false;
+  RatePointItemResult item{};
+  DeformationRatePoint point{};  // first_coefficient is 0: the caller places the coefficients.
+  FaceCoefficient coefficients[kMaxFittedShearCoefficients]{};  // NOLINT(modernize-avoid-c-arrays): by face place.
+};
+
+// The fitted shear points one cell builds, in axis pair order (XY, XZ, YZ).
+struct CellFittedPoints {
+  FittedShearPoint points[3]{};  // NOLINT(modernize-avoid-c-arrays)
+  int point_count = 0;
+  std::int32_t coefficient_count = 0;  // The coefficients of all the points.
+};
+
+// Lists the faces of `axis` that a fit around `position` (m, world) may take: the candidates of FindNearbyFaces that
+// rule M reads, solved faces and solid-flow faces, in ascending face place. A missing face never enters, so a closed
+// face of a fixed box, or a face of face inertia 0, is not taken. `cell` is the active cell the fit is for: its
+// block is the search hint, and its width gives the tolerance of the solid-flow test.
+// Fails: kInternalFault when FindNearbyFaces fails (a position outside the grid, or no room); `faces` is empty then.
+FLUIDITY_CPU_AND_GPU inline RatePointItemResult FindFittedFaces(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    Vec3 position,
+    Axis axis,
+    grid::NearbyFaceList* faces
+) {
+  grid::GridError error = grid::GridError::kNone;
+  *faces = grid::FindNearbyFaces(inputs.tables, position, axis, grid::ToCellBlockIndex(cell), &error);
+  if (error != grid::GridError::kNone) {
+    faces->count = 0;
+    return {.error = ViscosityError::kInternalFault};
+  }
+  const double cell_width =
+      grid::ComputeCellWidth(inputs.tables.frame, grid::ToSizeLevel(inputs.tables, grid::ToCellBlockIndex(cell)));
+  int kept_count = 0;
+  for (int index = 0; index < faces->count; ++index) {
+    const grid::FacePlaceIndex face = faces->faces[index];
+    if (ComputeIsEdgeFaceRead(ComputeEdgeFaceClass(inputs, face, cell_width))) {
+      faces->faces[kept_count] = face;
+      ++kept_count;
+    }
+  }
+  faces->count = kept_count;
+  return {};
+}
+
+// Reads the positions of the fit of one axis for ComputeFittedChangeFrom: the faces of the list, then the solid point.
+struct FittedPositionReader {
+  const EdgeShearInputs* inputs;
+  const grid::NearbyFaceList* faces;
+  const FittedSolidPoint* solid_point;
+  Vec3 cell_centre;
+  double cell_width;
+
+  FLUIDITY_CPU_AND_GPU NearbyFacePosition operator()(int index) const {
+    if (index >= faces->count) {
+      return solid_point->position;
+    }
+    const grid::FacePlaceIndex face = faces->faces[index];
+    const Vec3 open_centre = inputs->geometry.face_piece_centres[face.value].liquid_covered_open_centre;
+    const Vec3 offset = ComputeOffsetInWidths(open_centre, cell_centre, cell_width);
+    return {.face_piece_index = face, .offset = offset, .sort_key = math::Dot(offset, offset)};
+  }
+};
+
+// Whether the quarter `quarter` of the active cell at `cell` for the axis pair joins the cell's fitted point: the edge
+// at that corner is no edge shear point because the cells around it are not all one size, or because a solid crosses
+// one of them (the cell's own included). Other quarters build an edge point, or none, and add nothing here.
+// Requires: `cell` is an active place of the tables; the axes differ and first_axis is the lower.
+FLUIDITY_CPU_AND_GPU inline bool ComputeIsQuarterFitted(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    Axis first_axis,
+    Axis second_axis,
+    int quarter
+) {
+  const grid::CellsAroundEdge around = grid::FindCellsAroundEdge(inputs.tables, cell, first_axis, second_axis, quarter);
+  if (!around.is_same_size) {
+    return true;
+  }
+  // NOLINTNEXTLINE(readability-use-anyofallof): GPU code cannot call the standard algorithms.
+  for (const grid::CellPlaceIndex place : around.cells) {
+    if (place.value != grid::kNoIndex && ComputeIsEdgeCellCrossed(inputs, place)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The fit of one velocity axis of a cell: the four coefficients of its derivative along each axis.
+struct AxisFit {
+  FittedChange change{};
+  grid::NearbyFaceList faces{};
+};
+
+// Finds the fit of the velocity of `axis` around the centre of the active cell at `cell`: the read faces of the cell's
+// window, the solid point when `solid_point` has one, and ComputeFittedChangeFrom over them.
+// Fails: kInternalFault (FindFittedFaces); kTooFewNearbyFaces when the positions have no four independent ones.
+FLUIDITY_CPU_AND_GPU inline RatePointItemResult FindAxisFit(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    Axis axis,
+    const FittedSolidPoint& solid_point,
+    AxisFit& fit
+) {
+  const double cell_width =
+      grid::ComputeCellWidth(inputs.tables.frame, grid::ToSizeLevel(inputs.tables, grid::ToCellBlockIndex(cell)));
+  const Vec3 cell_centre = grid::ComputeCellCenter(inputs.tables, cell);
+  const RatePointItemResult found = FindFittedFaces(inputs, cell, cell_centre, axis, &fit.faces);
+  if (found.error != ViscosityError::kNone) {
+    return found;
+  }
+  const FittedPositionReader reader = {
+      .inputs = &inputs,
+      .faces = &fit.faces,
+      .solid_point = &solid_point,
+      .cell_centre = cell_centre,
+      .cell_width = cell_width,
+  };
+  const int position_count = fit.faces.count + (solid_point.is_found ? 1 : 0);
+  return {.error = ComputeFittedChangeFrom(position_count, reader, cell_width, &fit.change)};
+}
+
+// Where the coefficients of a fitted shear point are gathered.
+struct FittedShearTerms {
+  FaceCoefficient entries[kMaxFittedShearCoefficients]{};  // NOLINT(modernize-avoid-c-arrays)
+  int entry_count = 0;
+  double rate_from_solids = 0;  // 1/s.
+};
+
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): the two axes are named at every call.
+// Adds the four picks of `fit` along `derivative_axis`, with half the coefficient, to `terms`: a solved face adds its
+// entry; a solid-flow face adds the entry with coefficient 0 and half the coefficient times the solid's flow through it
+// (solid_volume_rate over its area) to rate_from_solids; the solid point adds no entry, only half the coefficient
+// times its velocity along the fit's axis `velocity_axis`.
+FLUIDITY_CPU_AND_GPU inline void ApplyFitTerms(
+    const EdgeShearInputs& inputs,
+    double cell_width,
+    const AxisFit& fit,
+    Axis velocity_axis,
+    Axis derivative_axis,
+    const FittedSolidPoint& solid_point,
+    FittedShearTerms& terms
+) {
+  for (int pick = 0; pick < 4; ++pick) {
+    const FaceCoefficient& picked = fit.change.per_axis[static_cast<int>(derivative_axis)][pick];
+    const double half_coefficient = 0.5 * picked.coefficient;
+    if (picked.face_piece_index.value == grid::kNoIndex) {
+      terms.rate_from_solids += half_coefficient * math::ComputeAlongAxis(solid_point.velocity, velocity_axis);
+      continue;
+    }
+    double stored_coefficient = half_coefficient;
+    if (ComputeEdgeFaceClass(inputs, picked.face_piece_index, cell_width) == EdgeFaceClass::kSolidFlowFace) {
+      const double solid_flow_velocity = inputs.geometry.face_pieces[picked.face_piece_index.value].solid_volume_rate
+          / grid::ComputeFaceArea(inputs.tables, picked.face_piece_index);
+      terms.rate_from_solids += half_coefficient * solid_flow_velocity;
+      stored_coefficient = 0.0;
+    }
+    terms.entries[terms.entry_count] = {.face_piece_index = picked.face_piece_index, .coefficient = stored_coefficient};
+    ++terms.entry_count;
+  }
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// The liquid volume of the quarters of the active cell at `cell` that join the fitted point of the axis pair, added in
+// quarter order (m3): the quarters with liquid whose edge is no edge shear point (ComputeIsQuarterFitted).
+FLUIDITY_CPU_AND_GPU inline double ComputeJoinedQuarterVolume(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    Axis first_axis,
+    Axis second_axis
+) {
+  const pressure::CellEighthGeometry& eighths = inputs.geometry.cell_eighths[cell.value];
+  double joined_volume = 0.0;
+  for (int quarter = 0; quarter < 4; ++quarter) {
+    const double quarter_volume = ComputeQuarterVolume(
+        eighths,
+        first_axis,
+        second_axis,
+        static_cast<unsigned>(quarter % 2),
+        static_cast<unsigned>(quarter / 2)
+    );
+    if (quarter_volume > 0.0 && ComputeIsQuarterFitted(inputs, cell, first_axis, second_axis, quarter)) {
+      joined_volume += quarter_volume;
+    }
+  }
+  return joined_volume;
+}
+
+// The fits of the axes of one pair of a cell, each made on first use and kept for the other pairs.
+struct CellAxisFits {
+  AxisFit fits[3]{};  // NOLINT(modernize-avoid-c-arrays)
+  bool is_made[3] = {false, false, false};  // NOLINT(modernize-avoid-c-arrays)
+};
+
+// Makes the fits of `first_axis` and `second_axis` that `cell_fits` does not hold yet (FindAxisFit).
+// Fails: as FindAxisFit.
+FLUIDITY_CPU_AND_GPU inline RatePointItemResult FindFitsOfPair(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    Axis first_axis,
+    Axis second_axis,
+    const FittedSolidPoint& solid_point,
+    CellAxisFits& cell_fits
+) {
+  for (int fit_side = 0; fit_side < 2; ++fit_side) {
+    const int fit_number = static_cast<int>(fit_side == 0 ? first_axis : second_axis);
+    if (cell_fits.is_made[fit_number]) {
+      continue;
+    }
+    const Axis fit_axis = fit_side == 0 ? first_axis : second_axis;
+    const RatePointItemResult fit_item = FindAxisFit(inputs, cell, fit_axis, solid_point, cell_fits.fits[fit_number]);
+    if (fit_item.error != ViscosityError::kNone) {
+      return fit_item;
+    }
+    cell_fits.is_made[fit_number] = true;
+  }
+  return {};
+}
+
+// Checks that every coefficient and rate_from_solids of `terms` is finite, and sorts the entries by ascending face
+// place (insertion sort: at most eight entries).
+// Fails: kNotFinite (magnitude the first value that is not).
+FLUIDITY_CPU_AND_GPU inline RatePointItemResult CheckAndSortFittedTerms(FittedShearTerms& terms) {
+  if (!math::IsFinite(terms.rate_from_solids)) {
+    return {.error = ViscosityError::kNotFinite, .magnitude = terms.rate_from_solids};
+  }
+  for (int entry = 0; entry < terms.entry_count; ++entry) {
+    if (!math::IsFinite(terms.entries[entry].coefficient)) {
+      return {.error = ViscosityError::kNotFinite, .magnitude = terms.entries[entry].coefficient};
+    }
+  }
+  for (int entry = 1; entry < terms.entry_count; ++entry) {
+    const FaceCoefficient moving = terms.entries[entry];
+    int position = entry;
+    while (position > 0 && terms.entries[position - 1].face_piece_index.value > moving.face_piece_index.value) {
+      terms.entries[position] = terms.entries[position - 1];
+      --position;
+    }
+    terms.entries[position] = moving;
+  }
+  return {};
+}
+
+// Builds the fitted shear points of the active cell at `cell`: for each axis pair in the order XY, XZ, YZ, one point
+// when a quarter of the cell joins it.
+//
+// Method: a quarter joins when ComputeIsQuarterFitted and it holds liquid (ComputeQuarterVolume above 0). The weight
+//   is 4 x the cell's own viscosity x the sum of the joined quarter volumes, added in quarter order; a weight that is
+//   not above 0 makes no point. The shear rate of the pair (f, s) is half the derivative along s of the fit of the
+//   velocity of axis f plus half the derivative along f of the fit of the velocity of axis s (FindAxisFit, each fit
+//   made once and reused by the pairs that need it). Each pick adds an entry with half its coefficient (ApplyFitTerms).
+//   The entries are by ascending face place; a zero coefficient of the fit keeps its entry.
+// Units: coefficients in 1/m, rate_from_solids in 1/s, the weight in kg m2/s.
+// Fails: kTooFewNearbyFaces, kInternalFault  from the fit (points holds the points made before)
+//        kNotFinite                          the weight, a coefficient or rate_from_solids is not finite
+// Requires: `cell` is an active place of the range (its cell_viscosity is written).
+FLUIDITY_CPU_AND_GPU inline RatePointItemResult
+BuildFittedPointsOfCell(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell, CellFittedPoints& points) {
+  points.point_count = 0;
+  points.coefficient_count = 0;
+  const double cell_width =
+      grid::ComputeCellWidth(inputs.tables.frame, grid::ToSizeLevel(inputs.tables, grid::ToCellBlockIndex(cell)));
+  const FittedSolidPoint solid_point = FindFittedSolidPoint(inputs, cell);
+  CellAxisFits cell_fits;
+  for (int pair_number = 0; pair_number < 3; ++pair_number) {
+    const Axis first_axis = pair_number == 2 ? Axis::kY : Axis::kX;
+    const Axis second_axis = pair_number == 0 ? Axis::kY : Axis::kZ;
+    const double weight =
+        4.0 * inputs.cell_viscosity[cell.value] * ComputeJoinedQuarterVolume(inputs, cell, first_axis, second_axis);
+    if (!math::IsFinite(weight)) {
+      return {.error = ViscosityError::kNotFinite, .magnitude = weight};
+    }
+    if (!(weight > 0.0)) {
+      continue;
+    }
+    const RatePointItemResult fits_item = FindFitsOfPair(inputs, cell, first_axis, second_axis, solid_point, cell_fits);
+    if (fits_item.error != ViscosityError::kNone) {
+      return fits_item;
+    }
+    FittedShearTerms terms;
+    ApplyFitTerms(
+        inputs,
+        cell_width,
+        cell_fits.fits[static_cast<int>(first_axis)],
+        first_axis,
+        second_axis,
+        solid_point,
+        terms
+    );
+    ApplyFitTerms(
+        inputs,
+        cell_width,
+        cell_fits.fits[static_cast<int>(second_axis)],
+        second_axis,
+        first_axis,
+        solid_point,
+        terms
+    );
+    const RatePointItemResult terms_item = CheckAndSortFittedTerms(terms);
+    if (terms_item.error != ViscosityError::kNone) {
+      return terms_item;
+    }
+    FittedShearPoint& made = points.points[points.point_count];
+    for (int entry = 0; entry < terms.entry_count; ++entry) {
+      made.coefficients[entry] = terms.entries[entry];
+    }
+    made.is_made = true;
+    made.point = {
+        .kind = RatePointKind::kFittedShear,
+        .first_axis = first_axis,
+        .second_axis = second_axis,
+        .cell = grid::ToCellId(inputs.tables, cell),
+        .first_coefficient = 0,
+        .coefficient_count = terms.entry_count,
+        .point_weight = weight,
+        .rate_from_solids = terms.rate_from_solids,
+    };
+    ++points.point_count;
+    points.coefficient_count += terms.entry_count;
+  }
+  return {};
+}
+
+// Gives the faces of a cell's three stretch points that have no face inertia their value (step 5 of design 06): the
+// stored coefficient becomes 0, the entry stays, and coefficient x velocity_before_pressure of the face goes into the
+// point's rate_from_solids. A face with inertia is left as it is.
+// Fails: kNotFinite when the new rate_from_solids is not finite (magnitude the value).
+// Requires: `points` are the three stretch points of one cell, `coefficients` the array they index into.
+FLUIDITY_CPU_AND_GPU inline RatePointItemResult
+ApplyGivenStretchFaces(const EdgeShearInputs& inputs, DeformationRatePoint* points, FaceCoefficient* coefficients) {
+  for (int point_number = 0; point_number < 3; ++point_number) {
+    DeformationRatePoint& point = points[point_number];
+    double given_rate = 0.0;
+    for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
+      FaceCoefficient& stored = coefficients[point.first_coefficient + entry];
+      if (ComputeHasFaceInertia(inputs, stored.face_piece_index)) {
+        continue;
+      }
+      given_rate += stored.coefficient * inputs.velocity_before_pressure[stored.face_piece_index.value];
+      stored.coefficient = 0.0;
+    }
+    const double rate_from_solids = point.rate_from_solids + given_rate;
+    if (!math::IsFinite(rate_from_solids)) {
+      return {.error = ViscosityError::kNotFinite, .magnitude = rate_from_solids};
+    }
+    point.rate_from_solids = rate_from_solids;
+  }
+  return {};
+}
+
+// Scales the stored coefficients of a rate point in place by sqrt(step_duration x point_weight) (the viscous
+// operator reads them scaled). rate_from_solids stays unscaled.
+// Fails: kNotFinite when a scaled coefficient is not finite (face_place the coefficient's face, magnitude the value).
+FLUIDITY_CPU_AND_GPU inline RatePointItemResult
+ApplyCoefficientScale(const DeformationRatePoint& point, FaceCoefficient* coefficients, double step_duration) {
+  const double scale = math::Sqrt(step_duration * point.point_weight);
+  for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
+    FaceCoefficient& stored = coefficients[point.first_coefficient + entry];
+    const double scaled = stored.coefficient * scale;
+    if (!math::IsFinite(scaled)) {
+      return {.error = ViscosityError::kNotFinite, .face_place = stored.face_piece_index.value, .magnitude = scaled};
+    }
+    stored.coefficient = scaled;
   }
   return {};
 }
