@@ -26,6 +26,8 @@
 #include "fluidity/viscosity/viscosity_error.h"
 
 #if defined(FLUIDITY_HAS_GPU)
+#include <utility>
+
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/viscosity/rate_points_gpu.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
