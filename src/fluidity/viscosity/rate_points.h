@@ -121,9 +121,12 @@ struct RatePointInputs {
 //   a solid whose slip length is finite. A pick on a solid-flow face is given (stored coefficient 0, the solid's flow
 //   in rate_from_solids), a pick on the solid point only adds to rate_from_solids; the other picks keep an entry, a
 //   zero fit coefficient included. The coefficients are by ascending face place; at most 8 each.
-//   Step 4 ends with the list by face: BuildGroupsByDestination over the coefficients (point_uses, first_use_of_face).
-//   Step 5 scales every stored coefficient by sqrt(step_duration x point weight), gives the stretch faces without face
-//   inertia their velocity, sets the counts, the step duration and the mark.
+//   Step 4 also folds in the given stretch faces: a stretch face without face inertia is given at the velocity before
+//   pressure, so its stored coefficient becomes 0 and coefficient x velocity goes into rate_from_solids. This is done
+//   for each cell right after its stretch points, before any scale.
+//   Step 5 scales every stored coefficient by sqrt(step_duration x point weight), then builds the list by face from the
+//   scaled values: BuildGroupsByDestination over the coefficients (point_uses, first_use_of_face). It sets the
+//   counts, the step duration and the mark last.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, weights in kg m2/s, viscosity in Pa s.
 // Order: points by block of the range, then ascending cell place (the order of CellId inside a block), then kind
 //   (the three stretch points, then the edge shear points, then the fitted shear points), then axis pair, then corner
@@ -141,10 +144,12 @@ struct RatePointInputs {
 //                            the ingredient viscosities are not one finite non-negative value per ingredient; the slip
 //                            lengths are neither empty nor one value for each solid, or one is negative or NaN;
 //                            step_duration is not positive and finite; the range reaches past the grid's blocks;
-//                            ingredient_volume is shorter than the grid's cells need
-//        kRunOnCallFailed    the buffers or an input array is not on the CPU
-//        kWrongGridVersion   the geometry, a geometry array, or the cell amounts is bound to another grid version or
-//                            block count
+//                            ingredient_volume is shorter than the grid's cells need;
+//                            velocity_before_pressure is null
+//        kRunOnCallFailed    the buffers or an input array (the face inertia and the velocity before pressure
+//                            included) is not on the CPU
+//        kWrongGridVersion   the geometry, a geometry array, the cell amounts, the face inertia or the velocity before
+//                            pressure is bound to another grid version or block count
 //        kWrongStageOrder    the geometry's step_try is 0 or its arrays carry another try, or the cell amounts carry
 //                            another try than the geometry's (including 0)
 //        kBuffersTooSmall    cell_viscosity holds fewer cells than the grid, first_use_of_face fewer entries than the

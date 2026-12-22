@@ -29,9 +29,9 @@
 //   derivatives, du_f/ds and du_s/df, each read from a linear fit of the face velocities of one axis around the cell
 //   centre: the base, the nearest face, the nearest face not in line with those two and the nearest not in their
 //   plane, by squared distance of the open centre of the face in cell widths (ties by face place), over the faces of
-//   the cell's window that rule M reads. A solid that is closer than a cell width to the centre of the liquid's
-//   contact with solids, with a finite slip length, adds a position of its own: its surface point moved into the
-//   solid by the slip length, with the solid's velocity there, and the sort key of the surface point.
+//   the cell's window that rule M reads. A solid at most one cell width from the centre of the liquid's contact
+//   with solids, with a finite slip length, adds a position of its own: its surface point moved into the solid by the
+//   slip length, with the solid's velocity there, and the sort key of the surface point.
 //   A stretch point reads the face pieces of its cell; one with no face inertia is given at the velocity before
 //   pressure, so its stored coefficient is 0 and coefficient x velocity goes into rate_from_solids. Last, each stored
 //   coefficient is scaled by sqrt(step duration x point weight), the form the viscous operator reads.

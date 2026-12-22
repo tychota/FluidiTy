@@ -188,8 +188,8 @@ TEST(BuildRatePoints, FittedSolidPoint_OnNearestFiniteSlipSolid) {
   EXPECT_NEAR(point.surface_point.y, 1.0 / 6.0, 1e-12);
   EXPECT_NEAR(point.surface_point.z, 1.0, 1e-12);
   EXPECT_EQ(point.position.face_piece_index.value, grid::kNoIndex);
-  // The fit reads the point where the plate's slip length (0) leaves it: z 1, 1/4 cell widths... 0.25 m above the
-  // centre, 0.5 cell widths. The sort key is that of the surface point, here the same.
+  // The fit reads the point where the plate's slip length (0) leaves it: the surface point itself, at z 1, which is
+  // 0.25 m or 0.5 cell widths above the cell centre. The sort key is that of the surface point, here the same.
   EXPECT_NEAR(point.position.offset.z, 0.5, 1e-12);
   EXPECT_NEAR(
       point.position.sort_key,
@@ -665,7 +665,7 @@ TEST(BuildRatePoints, StretchPointOfAnAirFace_IsGivenAtTheVelocityBeforePressure
 
 TEST(BuildRatePoints, StoredCoefficients_AreScaledBySqrtOfStepDurationTimesWeight) {
   // A closed box of 2 x 2 x 2 cells of 0.1 m, full of liquid at 1 Pa s: the stretch points of a cell have the plain
-  // coefficients +/- 1/w = 10 1/m... and the stored coefficient is sqrt(dt x weight) times it; ReadRatePoints divides
+  // coefficients +/- 1/w = 10 1/m, and the stored coefficient is sqrt(dt x weight) times it; ReadRatePoints divides
   // the scale out again.
   const std::unique_ptr<RatePointFixture> fixture = BuildRatePointFixture(testing::ClosedBoxSettings{.n = 2, .w = 0.1});
   ASSERT_NE(fixture, nullptr);

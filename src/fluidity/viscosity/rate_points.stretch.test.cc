@@ -18,6 +18,7 @@
 
 #include "fluidity/base/axis.h"
 #include "fluidity/base/buffer.h"
+#include "fluidity/base/check_can_run_on.h"
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
@@ -631,6 +632,61 @@ TEST(BuildRatePoints, InputsOfAnotherGridVersionOrNull_AreRejected) {
   built = BuildRatePoints(inputs, fixture->buffers());
   ASSERT_FALSE(built.has_value());
   EXPECT_EQ(built.error().error, ViscosityError::kBadInput);
+}
+
+TEST(BuildRatePoints, VelocityBeforePressureNull_IsBadInput) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value());
+  RatePointInputs inputs = fixture->inputs();
+  inputs.velocity_before_pressure = nullptr;
+  const std::expected<void, ViscosityFailure> built = BuildRatePoints(inputs, fixture->buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(fixture->buffers().rate_point_step_try(), 0U);
+  EXPECT_EQ(fixture->buffers().rate_point_count(), 0);
+}
+
+TEST(BuildRatePoints, VelocityBeforePressureOrFaceInertiaOfNoGrid_IsWrongGridVersion) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
+  ASSERT_NE(fixture, nullptr);
+  // An empty face array is bound to no grid (version 0), on the CPU.
+  const grid::FaceValues<double> unbound;
+  RatePointInputs inputs = fixture->inputs();
+  inputs.velocity_before_pressure = &unbound;
+  std::expected<void, ViscosityFailure> built = BuildRatePoints(inputs, fixture->buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, ViscosityError::kWrongGridVersion);
+  EXPECT_EQ(fixture->buffers().rate_point_step_try(), 0U);
+
+  inputs = fixture->inputs();
+  inputs.face_inertia = &unbound;
+  built = BuildRatePoints(inputs, fixture->buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, ViscosityError::kWrongGridVersion);
+}
+
+TEST(BuildRatePoints, VelocityBeforePressureOnTheGpu_IsRunOnCallFailed) {
+  if (!CheckCanRunOn(RunOn::kGpu).has_value()) {
+    GTEST_SKIP() << "this machine has no usable GPU, so no GPU array can be built";
+  }
+  const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
+  ASSERT_NE(fixture, nullptr);
+  const std::uint32_t block_count = fixture->staggered_grid().counts().cell_blocks;
+  std::expected<RunMemory, BufferError> memory = BuildRunMemory(
+      RunOn::kGpu,
+      ComputeRunMemoryPieceBytes(std::size_t{block_count} * grid::kFacePlacesPerBlock * sizeof(double))
+  );
+  ASSERT_TRUE(memory.has_value());
+  std::expected<grid::FaceValues<double>, grid::GridFailure> on_gpu =
+      grid::BuildFaceValues<double>(RunOn::kGpu, block_count, *memory);
+  ASSERT_TRUE(on_gpu.has_value());
+  ASSERT_TRUE(grid::ApplyGridVersion(*on_gpu, fixture->staggered_grid()).has_value());
+  RatePointInputs inputs = fixture->inputs();
+  inputs.velocity_before_pressure = &*on_gpu;
+  const std::expected<void, ViscosityFailure> built = BuildRatePoints(inputs, fixture->buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, ViscosityError::kRunOnCallFailed);
 }
 
 TEST(BuildRatePoints, FewerPointsThanCells_IsBuffersTooSmall) {
