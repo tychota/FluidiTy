@@ -29,7 +29,7 @@ namespace {
 constexpr const char* kCasesPath = FLUIDITY_FITTED_CHANGE_CASES_PATH;
 
 // The agreement asked of the coefficients: this share of the case's largest coefficient.
-constexpr double kShareOfLargestCoefficient = 1e-9;
+constexpr double kShareOfLargestCoefficient = 1e-14;
 
 constexpr int kPickCount = 4;
 constexpr int kAxisCount = 3;

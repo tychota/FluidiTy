@@ -14,8 +14,8 @@
 //   fitted where its slip length moved it to: the slip length changes the value the fit reads at the point, and
 //   must not change which positions are picked.
 //   Precision: the plain double formulas, in the order of the code. The reference
-//   reference/viscosity/fitted_change.py solves the same fit exactly; the coefficients agree to about 1e-9 of the
-//   largest one for independent enough sets.
+//   reference/viscosity/fitted_change.py solves the same fit exactly; the coefficients agree to within a few units in
+//   the last place of the largest one (2.3e-16 of it on the 40 reference cases).
 //
 // Words:
 //   offset      a position minus the cell centre, in cell widths
@@ -49,8 +49,8 @@ namespace fluidity::viscosity {
 inline constexpr double kFitReach = 1.5;  // Cell widths, equal to grid::kWeightCurveReach.
 static_assert(kFitReach == grid::kWeightCurveReach);
 
-// Cell widths, or cell widths squared or cubed for the squared distance, the squared cross product and the triple
-// product it is compared with. `main:native/src/liquid_adaptive_step_3d.cc:132`.
+// Cell widths squared for the squared distance, to the fourth for the squared cross product, cubed for the triple
+// product, each compared with it. `main:native/src/liquid_adaptive_step_3d.cc:132`.
 inline constexpr double kFitIndependence = 1.0e-4;
 
 // The most positions one fit reads: every face grid::FindNearbyFaces can list, and the cell's solid point.

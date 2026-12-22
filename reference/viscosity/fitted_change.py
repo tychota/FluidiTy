@@ -162,7 +162,7 @@ def _near_dependent_cases():
 def _solid_point_cases():
     """Three cases with a solid point whose slip length moved it one cell width from its surface point."""
     cases = []
-    # The surface point is 0.4 from the centre (key 0.16) and is moved to 1.4; it is the third pick by its key.
+    # The surface point is 0.4 from the centre (key 0.16) and is moved to 1.4; it is the base, by its key; sorted by 1.4 it would be last.
     cases.append(
         (
             1.0,
@@ -188,7 +188,8 @@ def _solid_point_cases():
             ],
         )
     )
-    # A key equal to a face's key: the face comes first. Sorted by its moved offset 1.5 it would fall out of the four.
+    # A key equal to a face's key: the face comes first, and with four faces of its key before it the solid point is
+    # not among the four; this pins the tie order.
     cases.append(
         (
             2.0,

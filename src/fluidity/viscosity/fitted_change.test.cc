@@ -100,7 +100,7 @@ TEST(ComputeFittedChange, LinearFieldAtFourPositions_IsFittedExactly) {
   };
   FittedChange fitted_change{};
   ASSERT_EQ(ComputeFittedChange(positions.data(), 4, cell_width, &fitted_change), ViscosityError::kNone);
-  // The change of the field is 3, -5, 7 per cell width, which is 3, -5, 7 per metre here.
+  // The field changes by 3, -5, 7 per metre at any cell width (3, -5, 7 times the width per cell width).
   EXPECT_NEAR(ComputeAppliedToLinearField(fitted_change.per_axis[0], positions, cell_width), 3.0, 1e-12);
   EXPECT_NEAR(ComputeAppliedToLinearField(fitted_change.per_axis[1], positions, cell_width), -5.0, 1e-12);
   EXPECT_NEAR(ComputeAppliedToLinearField(fitted_change.per_axis[2], positions, cell_width), 7.0, 1e-12);
@@ -168,6 +168,24 @@ TEST(ComputeFittedChange, ExactlyMaxFitPositionsOnOneLine_IsTooFewNotAFault) {
   );
 }
 
+TEST(ComputeFittedChange, FirstPickAtExactlyTheThreshold_IsTaken) {
+  // In double, 0.01 * 0.01 == 1e-4 exactly, so face 2 sits on the distance threshold and is taken ("at least").
+  // Its squared cross product with face 3 is 1e-4 too, on the cross threshold, and is taken.
+  const std::vector<NearbyFacePosition> positions = {
+      BuildFaceAt(1, {.x = 0.0, .y = 0.0, .z = 0.0}),
+      BuildFaceAt(2, {.x = 0.01, .y = 0.0, .z = 0.0}),
+      BuildFaceAt(3, {.x = 0.0, .y = 1.0, .z = 0.0}),
+      BuildFaceAt(4, {.x = 0.0, .y = 0.0, .z = 1.0}),
+      BuildFaceAt(5, {.x = 1.0, .y = 0.0, .z = 0.0}),
+  };
+  FittedChange fitted_change{};
+  ASSERT_EQ(ComputeFittedChange(positions.data(), 5, 1.0, &fitted_change), ViscosityError::kNone);
+  EXPECT_EQ(fitted_change.per_axis[0][0].face_piece_index.value, 1U);
+  EXPECT_EQ(fitted_change.per_axis[0][1].face_piece_index.value, 2U);
+  EXPECT_EQ(fitted_change.per_axis[0][2].face_piece_index.value, 3U);
+  EXPECT_EQ(fitted_change.per_axis[0][3].face_piece_index.value, 4U);
+}
+
 TEST(ComputeFittedChange, ThreePositions_AreTooFew_OutputKeepsItsBytes) {
   const std::vector<NearbyFacePosition> positions = {
       BuildFaceAt(1, {.x = 0.0, .y = 0.0, .z = 0.0}),
@@ -230,7 +248,8 @@ TEST(ComputeFittedChange, SolidPoint_IsPickedByItsSurfaceKey_FittedAtItsMovedOff
 
 TEST(ComputeFittedChange, OffsetsAreInCellWidths_TheWidthOnlyScalesTheCoefficients) {
   // At 0.01 m the third position (0.99e-4 off the plane, in cell widths) is still rejected and the far fourth one is
-  // taken; measured in metres it would be 0.99e-6 and every test would fail.
+  // taken; measured in metres, the cross product test would read |0.01 x 0.01|^2 = 1e-8 and no third position would
+  // pass.
   const std::vector<NearbyFacePosition> positions = {
       BuildFaceAt(30, {.x = 0.0, .y = 0.0, .z = 0.0}),
       BuildFaceAt(31, {.x = 1.0, .y = 0.0, .z = 0.0}),
