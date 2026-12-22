@@ -2,6 +2,8 @@ fluidity_add_headers(
   deformation_rate.h
   failure_mapping.h
   fitted_change.h
+  rate_point_steps.h
+  rate_points.h
   viscosity_advice.h
   viscosity_buffers.h
   viscosity_capability.h
@@ -13,6 +15,7 @@ fluidity_add_headers(
 target_sources(
   fluidity
   PRIVATE
+    rate_points_cpu.cc
     viscosity_advice.cc
     viscosity_buffers.cc
     viscosity_capability.cc
@@ -37,6 +40,11 @@ fluidity_add_test(viscosity_fitted_change_test SOURCES fitted_change.test.cc LAB
 fluidity_add_test(
   viscosity_fitted_change_shared_gpu_compile_test
   SOURCES fitted_change.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(
+  viscosity_rate_point_steps_shared_gpu_compile_test
+  SOURCES rate_point_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
 fluidity_add_test(viscosity_advice_test SOURCES viscosity_advice.test.cc LABEL cpu)
@@ -87,4 +95,11 @@ target_compile_definitions(
   viscosity_edge_rules_reference_test
   PRIVATE
     FLUIDITY_EDGE_RULE_CASES_PATH="${CMAKE_SOURCE_DIR}/tests/viscosity/data/edge_rule_cases.txt"
+)
+
+fluidity_add_test(
+  viscosity_rate_points_stretch_test
+  SOURCES rate_points.stretch.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
 )

@@ -1,0 +1,135 @@
+// The rate points of one step, built from the liquid geometry: the viscosity of each cell and its stretch points.
+//
+// Purpose: turn the liquid geometry and the particles' amounts into the list of rate points that the viscous
+//   operator applies, so the operator and the pressure solve read one set of coefficients.
+//
+// Idea: the viscous force on the liquid comes from how fast it deforms, measured at rate points
+//   (viscosity/deformation_rate.h). BuildRatePoints gives every cell that holds liquid a viscosity, the mixture of
+//   its ingredients, and three stretch points, one per axis. A stretch point reads the face pieces of its cell with
+//   the coefficient `sign x open_area / open_volume`, and the flow that moving solids push through blocked pieces
+//   goes into its `rate_from_solids`. Pressure's flow imbalance counts the same pieces, so in a cell with an
+//   equation the three stretch rates add up to minus the flow imbalance over the open volume. The stretch points
+//   are read from the geometry alone, not from the equations, so a surface cell whose centre is in air but that
+//   holds liquid keeps its stretch points and its drag. The shear points and the given faces come with the later
+//   steps of the builder; this part writes the coefficients as the plain values in 1/m.
+//   A failed call leaves the rate point mark of the buffers at 0, so a later reader fails kWrongStageOrder.
+//   Example: a cell of 0.1 m full of liquid at 1 Pa s, open on all six sides: viscosity 1 Pa s; three points of
+//   weight 2 x 1 x 1e-3 = 2e-3 kg m2/s with the coefficients -10 and +10 per 1/m on the pieces of their axis.
+//
+// Words:
+//   rate point mark  the step_try of the call that wrote the rate points, kept in ViscosityBuffers
+// Owns:    RatePointInputs, BuildRatePoints, RatePointsSnapshot, ReadRatePoints
+// Uses:    CPU-only guard (base/cpu_only.h), Solid (contact/solid_shapes.h), CellBlockRange (grid/grid_ids.h),
+//          FaceValues (grid/grid_values.h), StaggeredGrid (grid/staggered_grid.h), GeometrySnapshot
+//          (pressure/geometry_snapshot.h), CellsFromParticles (transfer/cells_from_particles.h),
+//          DeformationRatePoint, FaceCoefficient (viscosity/deformation_rate.h), ViscosityBuffers
+//          (viscosity/viscosity_buffers.h), ViscosityFailure (viscosity/viscosity_error.h)
+// Implementation uses: the items of viscosity/rate_point_steps.h, ApplyGridVersion (grid/grid_values.h),
+//          ToViscosityFailure (viscosity/failure_mapping.h)
+// Used by: the viscous operator, the joint solve of velocity and pressure and the tests of the viscosity module
+// Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <expected>
+#include <span>
+#include <vector>
+
+#include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/pressure/geometry_snapshot.h"
+#include "fluidity/transfer/cells_from_particles.h"
+#include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
+#include "fluidity/viscosity/viscosity_error.h"
+
+namespace fluidity::viscosity {
+
+// What BuildRatePoints reads. Nothing is copied: the pointers and spans stay alive for the call.
+struct RatePointInputs {
+  const grid::StaggeredGrid* grid = nullptr;
+  // The cell blocks to work on; border cells are read only. Any range of the grid's blocks is accepted; the joint
+  // solve needs every block.
+  grid::CellBlockRange block_range{};
+  // Same step try as the cell amounts. cell_eighths and face_piece_centres must not be null.
+  const pressure::GeometrySnapshot* geometry = nullptr;
+  // One entry: the liquid material set's amounts. Only ingredient_volume, current_volume and step_try are read.
+  std::span<const transfer::CellsFromParticles* const> cells_from_particles;
+  std::span<const double> ingredient_viscosity;  // Pa s, by scene ingredient index. Zero for snow.
+  std::span<const contact::Solid> solids;  // Ascending solid_id.
+  // m, one per entry of `solids`, or empty (every solid sticks). 0 is full stick; +infinity is free slip.
+  std::span<const double> solid_slip_length;
+  // kg; 0 marks a given face. Read by the later steps of the builder, not by the stretch points.
+  const grid::FaceValues<double>* face_inertia = nullptr;
+  // m/s. Read by the later steps of the builder, not by the stretch points.
+  const grid::FaceValues<double>* velocity_before_pressure = nullptr;
+  double step_duration = 0;  // s, positive.
+};
+
+// Builds the viscosity of each cell and the stretch points of this step into the buffers, and sets their rate point
+// mark to the geometry's step_try.
+//
+// Method: steps 1 to 5.
+//   Step 1 checks the inputs, in the order of Fails. Nothing is written when one fails, so the buffers keep their
+//   rate points and their mark.
+//   Step 2 sets the mark and the counts to 0 and binds cell_viscosity to the grid.
+//   Step 3 writes cell_viscosity for every place of the blocks of the range: for an active cell with filled_volume
+//   above 0 the mixture of its ingredients (ComputeCellViscosity), else 0. A cell with liquid and no particle takes
+//   the value of the touching cell with particles and the lowest CellId, or 0 when there is none.
+//   Step 4 writes, in ascending cell place of each block in order, the three stretch points (x, y, z) of every active
+//   cell with filled_volume above 0, kAir surface cells with liquid included, whether or not it has an equation. A
+//   point's coefficients are by ascending face place, `sign x open_area / open_volume` with sign +1 on the high side,
+//   and its rate_from_solids is the sum of `sign x solid_volume_rate / open_volume`. The weight is 2 x viscosity x
+//   filled_volume. Points are written compactly from index 0.
+//   Step 5 sets the counts and the mark.
+// Units: coefficients in 1/m, rate_from_solids in 1/s, weights in kg m2/s, viscosity in Pa s.
+// Order: points by block of the range, then ascending cell place (the order of CellId inside a block), then axis.
+// Invariant: in every cell with an equation, pressure::ComputeFlowImbalance is minus open_volume times the sum of the
+//   three stretch rates of the cell, each rate = sum of coefficient x velocity + rate_from_solids, for a velocity
+//   that is the velocity before pressure at the pieces that are no connection. Inflow minus outflow on one side,
+//   outflow minus inflow on the other.
+// Requires: the grid, the geometry, the cell amounts and the buffers are on the CPU; the buffers are built for at
+//   least the grid's cells.
+// Fails: kRunOnCallFailed    the buffers or an input array is not on the CPU
+//        kBadInput           a pointer that must not be null is (the grid, the geometry, its cells, face pieces,
+//                            cell eighths or face piece centres, the one entry of cells_from_particles); the
+//                            ingredient viscosities are not one finite non-negative value per ingredient; the slip
+//                            lengths are neither empty nor one value for each solid, or one is negative or NaN;
+//                            step_duration is not positive and finite; the range reaches past the grid's blocks;
+//                            ingredient_volume is shorter than the grid's cells need; an ingredient volume is negative
+//                            or not finite (cell_index the cell that read it); an open volume is not above 0
+//                            (cell_index the cell)
+//        kBuffersTooSmall    cell_viscosity holds fewer cells than the grid, or the points or the coefficients are
+//                            more than the arrays hold (magnitude the number needed, limit the number held)
+//        kWrongGridVersion   the geometry, a geometry array, or the cell amounts is bound to another grid version or
+//                            block count
+//        kWrongStageOrder    the geometry's step_try is 0 or its arrays carry another try, or the cell amounts carry
+//                            another try than the geometry's (including 0)
+//        kNotFinite          a viscosity, a coefficient, a solid rate or a weight is not finite
+//        Failures from step 3 and 4 are reported at the first item in the order above, the viscosity of all cells
+//        before the stretch points. They leave the mark at 0 and the points and cell_viscosity unspecified.
+// Read: docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
+std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inputs, ViscosityBuffers& buffers);
+
+// A CPU copy of the rate points of the buffers, for tests and diagnostics.
+struct RatePointsSnapshot {
+  std::vector<DeformationRatePoint> points;
+  // 1/m. The plain coefficient values: this part of the builder stores them unscaled.
+  std::vector<FaceCoefficient> coefficients;
+  std::vector<double> cell_viscosity;  // Pa s, by cell place of the bound grid; empty when no grid is bound.
+};
+
+// Copies the rate points, their coefficients and the cell viscosity out of `buffers`.
+//
+// Method: the first rate_point_count() points and the first rate_coefficient_count() coefficients; none while the
+//   buffers' rate point mark is 0. cell_viscosity is all places of the blocks the array is bound to.
+// Requires: `buffers` are on the CPU; a snapshot of buffers on the GPU is empty.
+// Read: docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
+RatePointsSnapshot ReadRatePoints(const ViscosityBuffers& buffers);
+
+}  // namespace fluidity::viscosity

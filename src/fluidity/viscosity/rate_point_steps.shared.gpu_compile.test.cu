@@ -1,0 +1,44 @@
+// Proves that the shared header viscosity/rate_point_steps.h compiles as GPU code: label no_gpu.
+//
+// The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler generate GPU
+// code for the item of each rate point pass, which GPU code calls for each cell. The CUDA compiler generates GPU code
+// for a shared function only where GPU code uses it, so each function is used here once. A shared header that
+// includes a CPU-only header fails to compile in the CUDA container. That compile is the proof; the test only takes
+// the function's address, which needs no GPU.
+
+#include <gtest/gtest.h>
+
+#include "fluidity/viscosity/rate_point_steps.h"
+
+namespace fluidity::viscosity {
+namespace {
+
+// Runs the viscosity item, the coefficient count and the stretch item for the one cell at place 0 of `tables`, and
+// writes a number that depends on each result to `output`.
+__global__ void ComputeWithEverySharedRatePointStep(
+    grid::GridTables tables,
+    const pressure::CellGeometry* cell_geometries,
+    const pressure::FacePieceGeometry* face_pieces,
+    const CellAmountsOnProcessor amounts,
+    DeformationRatePoint* points,
+    FaceCoefficient* coefficients,
+    double* output
+) {
+  const grid::CellPlaceIndex cell{.value = 0};
+  const CellViscosityResult cell_viscosity = ComputeCellViscosity(tables, cell, amounts);
+  const std::int32_t coefficient_count = ComputeStretchCoefficientCount(tables, face_pieces, cell);
+  const StretchPointOutputs outputs = {.points = points, .coefficients = coefficients, .first_coefficient = 0};
+  const RatePointItemResult item =
+      BuildStretchPointsOfCell(tables, cell_geometries[0], face_pieces, cell, cell_viscosity.viscosity, outputs);
+  output[0] = cell_viscosity.viscosity + static_cast<double>(coefficient_count);
+  output[1] = static_cast<double>(static_cast<int>(item.error))
+      + static_cast<double>(static_cast<int>(cell_viscosity.item.error));
+}
+
+TEST(ComputeWithEverySharedRatePointStep, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &ComputeWithEverySharedRatePointStep;
+  EXPECT_NE(function_address, nullptr);
+}
+
+}  // namespace
+}  // namespace fluidity::viscosity

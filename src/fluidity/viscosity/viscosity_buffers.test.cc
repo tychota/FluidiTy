@@ -404,6 +404,13 @@ TEST(BuildViscosityBuffers, NoSolidsOrGas_BuildsEmptyArrays) {
   EXPECT_EQ(built->rate_point_step_try(), 7U);
   built->set_rate_point_step_try(0);
   EXPECT_EQ(built->rate_point_step_try(), 0U);
+
+  // The counts of the written rate points are 0 until a writer sets them.
+  EXPECT_EQ(built->rate_point_count(), 0);
+  EXPECT_EQ(built->rate_coefficient_count(), 0);
+  built->set_rate_point_counts(12, 31);
+  EXPECT_EQ(built->rate_point_count(), 12);
+  EXPECT_EQ(built->rate_coefficient_count(), 31);
 }
 
 }  // namespace

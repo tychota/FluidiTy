@@ -166,7 +166,8 @@ struct ViscosityArrays {
 
 // The working buffers of the viscosity module on one processor. Owns every array of the memory estimate and the
 // validity mark of the rate points it holds: the step_try of the BuildRatePoints call that wrote them, 0 before the
-// first call and after a failure. Move-only. No allocation after it is built.
+// first call and after a failure, and the number of rate points and coefficients that call wrote. Move-only. No
+// allocation after it is built.
 class ViscosityBuffers {
  public:
   ViscosityBuffers(const ViscosityBuffers&) = delete;
@@ -202,6 +203,24 @@ class ViscosityBuffers {
     rate_point_step_try_ = step_try;
   }
 
+  // How many entries of `points` and of `coefficients` the call that set the mark wrote, from index 0; 0 and 0 while
+  // the mark is 0.
+  [[nodiscard]] std::int32_t rate_point_count() const {
+    return rate_point_count_;
+  }
+  [[nodiscard]] std::int32_t rate_coefficient_count() const {
+    return rate_coefficient_count_;
+  }
+
+  // Sets the two counts of the entries written. A writer sets them to 0 before it writes and to the numbers it wrote on
+  // success, beside the mark.
+  // clang-tidy: the two counts are in the order of their accessors.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  void set_rate_point_counts(std::int32_t rate_point_count, std::int32_t rate_coefficient_count) {
+    rate_point_count_ = rate_point_count;
+    rate_coefficient_count_ = rate_coefficient_count;
+  }
+
  private:
   friend std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstimate(
       const ViscosityBufferSettings& settings,
@@ -216,6 +235,8 @@ class ViscosityBuffers {
   ViscosityBufferSettings settings_;
   ViscosityArrays arrays_;
   std::uint64_t rate_point_step_try_ = 0;
+  std::int32_t rate_point_count_ = 0;
+  std::int32_t rate_coefficient_count_ = 0;
 };
 
 // Builds the working buffers for the limits `settings`: one buffer for each array of

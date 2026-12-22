@@ -68,3 +68,15 @@ target_compile_definitions(
   PRIVATE
     FLUIDITY_EDGE_RULE_CASES_PATH="${CMAKE_SOURCE_DIR}/tests/viscosity/data/edge_rule_cases.txt"
 )
+
+fluidity_add_test(
+  rate_points_stretch_functional_test
+  SOURCES
+  rate_points_stretch.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
