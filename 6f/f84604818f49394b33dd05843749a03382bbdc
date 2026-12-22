@@ -1,0 +1,25 @@
+docs/method-paper/figures/viscosity_rate_points.typ
+  s_3c9d154010e85d::t_919f1b0d242280 1-155
+docs/method-paper/figures/viscosity_size_change.typ
+  s_3c9d154010e85d::t_a1d46bc9157248 1-137
+docs/method-paper/figures/viscosity_two_passes.typ
+  s_3c9d154010e85d::t_4dbeef19c45305 1-96
+docs/method-paper/fluidity-method.typ
+  s_3c9d154010e85d::t_6d9ac0426bebb3 53-55,5435-5444,5506-5516,5526-5533
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6ff84604818f49394b33dd05843749a03382bbdc",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
