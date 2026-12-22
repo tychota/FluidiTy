@@ -1,0 +1,39 @@
+CMakeLists.txt
+  s_3c9d154010e85d::t_15d61b3b9231a3 82
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_e1412d84e58e0b 1-19
+src/fluidity/viscosity/failure_mapping.h
+  s_3c9d154010e85d::t_a3fdacda3e89e4 1-86
+src/fluidity/viscosity/failure_mapping.test.cc
+  s_3c9d154010e85d::t_0f82e262e125a9 1-144
+src/fluidity/viscosity/viscosity_error.h
+  s_3c9d154010e85d::t_6020cf367f0744 1-94
+src/fluidity/viscosity/viscosity_error.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_fc66e16c6f6e2d 1-31
+src/fluidity/viscosity/viscosity_error_message.cc
+  s_3c9d154010e85d::t_096b81c8b1e846 1-117
+src/fluidity/viscosity/viscosity_error_message.h
+  s_3c9d154010e85d::t_63a6eae5b7865e 1-35
+src/fluidity/viscosity/viscosity_error_message.test.cc
+  s_3c9d154010e85d::t_c664c533167101 1-135
+tests/CMakeLists.txt
+  s_3c9d154010e85d::t_538fe2f1240cfb 9
+tests/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_013993128958f3 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "26e4a639505f052a40f5a15e544cc06a87539750",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
