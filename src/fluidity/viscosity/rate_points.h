@@ -191,9 +191,10 @@ struct RatePointInputs {
 //                            cell); reported after any stretch or edge shear failure
 //        kInternalFault      the search for the faces of a fit failed (cell_index the cell); reported with the fitted
 //                            failures, or the grouping of the list by face failed; on the GPU also the buffers hold no
-//                            order buffers, a prefix sum of the build reports a size mismatch that is no overflow of
-//                            the totals, or the status record holds a key that no item gives (every build of the
-//                            buffers makes the order buffers, so these are faults of FluidiTy)
+//                            order buffers, a prefix sum of the build fails with a buffer error that is neither a
+//                            size mismatch (that is kBuffersTooSmall, as an overflow of the totals) nor a failed
+//                            launch (kRunOnCallFailed), or the status record holds a key that no item gives
+//                            (every build of the buffers makes the order buffers, so these are faults of FluidiTy)
 //        kNotFinite          a viscosity, a coefficient, a solid rate, a weight or a scaled coefficient is not finite
 //        kBuffersTooSmall    also from step 4, when the points or the coefficients of a cell do not fit; it ends
 //                            step 4 at once, so it comes before a failure of a shear point of an earlier cell

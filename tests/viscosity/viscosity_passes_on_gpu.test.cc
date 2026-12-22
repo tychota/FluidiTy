@@ -1,9 +1,9 @@
 // Needs a CUDA GPU: label gpu. Built in the CUDA container, run only on the owner's machine with a GPU.
 //
 // Runs the point pass, the face pass and the power lost on the GPU for a sheared channel with a size change and for a
-// cube of liquid with a free solid, and compares what they write with the CPU's on the same scene and the same random
-// velocity (design 06 section 6): each scaled rate, each momentum, each power partial and the total is within
-// 1e-15 + 1e-13 |value| of the CPU's value, compared one by one. The GPU runs the same steps as the CPU with
+// cube of liquid in air across a size change, and compares what they write with the CPU's on the same scene and the
+// same random velocity (design 06 section 6): each scaled rate, each momentum, each power partial and the total is
+// within 1e-15 + 1e-13 |value| of the CPU's value, compared one by one. The GPU runs the same steps as the CPU with
 // contraction off, so the two are expected to be the same bytes; the largest difference is printed, so the hardware run
 // shows it, and only a difference past the bound fails. The passes are also run twice and must write the same words. A
 // velocity that is NaN at a face a rate point reads, and a face inertia that is not finite, give the CPU's failure. The
@@ -136,11 +136,6 @@ std::unique_ptr<TwoProcessors> BuildTwoProcessors(std::unique_ptr<RatePointFixtu
   auto both = std::make_unique<TwoProcessors>();
   both->fixture = std::move(fixture);
   RatePointFixture& cpu = *both->fixture;
-  const bool has_face_inertia = cpu.face_inertia.has_value();
-  EXPECT_TRUE(has_face_inertia);
-  if (!has_face_inertia) {
-    return nullptr;
-  }
   both->face_place_count = std::size_t{cpu.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
   const bool is_cpu_built = BuildRatePoints(cpu.inputs(), cpu.buffers()).has_value();
   EXPECT_TRUE(is_cpu_built);
@@ -437,6 +432,14 @@ TEST(ViscosityPasses, OnGpuWithNotFiniteFaceInertia_IsTheCpuMomentumFailure) {
   CheckSameFailure(*failures.gpu, *failures.cpu);
 }
 
+// Checks that `result` is a failure and that its error is kRunOnCallFailed. The failure is checked to exist before it
+// is read, so a call that succeeds fails the test and names its line instead of reading a value that is not there.
+template <typename Value>
+void CheckIsRunOnCallFailed(const std::expected<Value, ViscosityFailure>& result) {
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, ViscosityError::kRunOnCallFailed);
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(ViscosityPasses, FaceArrayOnTheOtherProcessorThanTheBuffers_IsRunOnCallFailed) {
   const std::unique_ptr<TwoProcessors> both = BuildTwoProcessors(BuildChannel());
@@ -451,66 +454,39 @@ TEST(ViscosityPasses, FaceArrayOnTheOtherProcessorThanTheBuffers_IsRunOnCallFail
   ViscosityBuffers& cpu_buffers = both->fixture->buffers();
 
   // Buffers on the GPU, a velocity on the CPU.
-  EXPECT_EQ(
-      ComputeScaledPointRates(gpu_buffers, cpu_velocity->values, nullptr, nullptr).error().error,
-      ViscosityError::kRunOnCallFailed
-  );
-  EXPECT_EQ(
-      ComputePowerLostToViscosity(gpu_buffers, cpu_velocity->values).error().error,
-      ViscosityError::kRunOnCallFailed
-  );
-  EXPECT_EQ(
-      ComputeMomentumFromVelocity(
-          gpu_buffers,
-          cpu_velocity->values,
-          nullptr,
-          nullptr,
-          gpu_arrays.momentum,
-          nullptr,
-          nullptr
-      )
-          .error()
-          .error,
-      ViscosityError::kRunOnCallFailed
-  );
+  CheckIsRunOnCallFailed(ComputeScaledPointRates(gpu_buffers, cpu_velocity->values, nullptr, nullptr));
+  CheckIsRunOnCallFailed(ComputePowerLostToViscosity(gpu_buffers, cpu_velocity->values));
+  CheckIsRunOnCallFailed(ComputeMomentumFromVelocity(
+      gpu_buffers,
+      cpu_velocity->values,
+      nullptr,
+      nullptr,
+      gpu_arrays.momentum,
+      nullptr,
+      nullptr
+  ));
   // Buffers and velocity on the GPU, a momentum on the CPU.
-  EXPECT_EQ(
-      ComputeMomentumFromVelocity(
-          gpu_buffers,
-          gpu_arrays.velocity,
-          nullptr,
-          nullptr,
-          cpu_momentum->values,
-          nullptr,
-          nullptr
-      )
-          .error()
-          .error,
-      ViscosityError::kRunOnCallFailed
-  );
+  CheckIsRunOnCallFailed(ComputeMomentumFromVelocity(
+      gpu_buffers,
+      gpu_arrays.velocity,
+      nullptr,
+      nullptr,
+      cpu_momentum->values,
+      nullptr,
+      nullptr
+  ));
   // Buffers on the CPU, a velocity on the GPU.
-  EXPECT_EQ(
-      ComputeScaledPointRates(cpu_buffers, gpu_arrays.velocity, nullptr, nullptr).error().error,
-      ViscosityError::kRunOnCallFailed
-  );
-  EXPECT_EQ(
-      ComputePowerLostToViscosity(cpu_buffers, gpu_arrays.velocity).error().error,
-      ViscosityError::kRunOnCallFailed
-  );
-  EXPECT_EQ(
-      ComputeMomentumFromVelocity(
-          cpu_buffers,
-          cpu_velocity->values,
-          nullptr,
-          nullptr,
-          gpu_arrays.momentum,
-          nullptr,
-          nullptr
-      )
-          .error()
-          .error,
-      ViscosityError::kRunOnCallFailed
-  );
+  CheckIsRunOnCallFailed(ComputeScaledPointRates(cpu_buffers, gpu_arrays.velocity, nullptr, nullptr));
+  CheckIsRunOnCallFailed(ComputePowerLostToViscosity(cpu_buffers, gpu_arrays.velocity));
+  CheckIsRunOnCallFailed(ComputeMomentumFromVelocity(
+      cpu_buffers,
+      cpu_velocity->values,
+      nullptr,
+      nullptr,
+      gpu_arrays.momentum,
+      nullptr,
+      nullptr
+  ));
 }
 
 // kViscosityPassStackBytes is the measured frame of the pass functions (0 bytes on sm_86, sm_89 and sm_120); this

@@ -91,10 +91,9 @@ std::expected<void, ViscosityFailure> ComputeScaledPointRates(
 // Units: kg m/s for a velocity in m/s and a face inertia in kg.
 // Order: one sum per face, in the order of the list by face. No sum across faces.
 // Requires: as ComputeScaledPointRates; `momentum` is on the buffers' processor, bound to the same grid, and is not
-//   `velocity`;
-//   the buffers' face_inertia is bound to that grid too and holds the inertia the rate points were built with (a face
-//   that BuildRatePoints solved must not read 0 there: its momentum would be 0 while its coefficients still enter the
-//   other faces' momentum); the material face and free solid arrays, in and out, are null.
+//   `velocity`; the buffers' face_inertia is bound to that grid too and holds the inertia the rate points were built
+//   with (a face that BuildRatePoints solved must not read 0 there: its momentum would be 0 while its coefficients
+//   still enter the other faces' momentum); the material face and free solid arrays, in and out, are null.
 // Fails: kBadInput          a material face or free solid array is not null; `momentum` is `velocity` or the buffers'
 //                           face_inertia
 //        kRunOnCallFailed   `buffers`, `velocity`, `momentum` or the buffers' face_inertia are not on one processor, a
@@ -139,10 +138,10 @@ std::expected<void, ViscosityFailure> ComputeMomentumFromVelocity(
 // Fails: kBadInput          material_face_velocity or free_solid_motion is not empty
 //        kRunOnCallFailed   `buffers` and `velocity` are not on one processor, a build without GPU code is given GPU
 //                           arrays, or on the GPU a launch or the sum of the partials failed
-//        kInternalFault     the buffers hold no sum buffers, or the sum of the partials reports a size mismatch (a
-//                           fault of FluidiTy)
 //        kWrongStageOrder   the rate point mark of `buffers` is 0
 //        kWrongGridVersion  `velocity` is not bound to the grid version and block count of the rate points
+//        kInternalFault     the buffers hold no sum buffers (checked after the mark and the grid), or the sum of the
+//                           partials reports a size mismatch (a fault of FluidiTy)
 //        kNotFinite         a partial or the total is not finite (magnitude the total)
 //        On failure no total is returned; power_partials holds unspecified values and nothing else changes.
 std::expected<double, ViscosityFailure> ComputePowerLostToViscosity(

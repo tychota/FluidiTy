@@ -69,7 +69,7 @@ RunOnCallStatus ApplyPowerPartialsOnGpu(const ViscosityPassCall& call);
 
 // Lets one thread find again the failure of the item whose key is `failure_key` (FindPassFailureOfKey) and write it to
 // record->failure. The failure is kInternalFault when no item holds the key. Needs point_rate and momentum as the
-// passes wrote them.
+// passes wrote them. Fails as ApplyPointRatesOnGpu.
 RunOnCallStatus
 WritePassFailureOnGpu(const ViscosityPassCall& call, std::uint64_t failure_key, ViscosityStatusRecord* record);
 

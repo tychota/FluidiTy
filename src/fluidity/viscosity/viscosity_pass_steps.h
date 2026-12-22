@@ -1,7 +1,7 @@
 // The per-item steps of the two viscosity passes and of the power lost: one rate point, one face and one cell block,
 // shared by the CPU and the GPU.
 //
-// Purpose: give the CPU loops, and later the GPU functions, the same code for one item, so both add the same numbers in
+// Purpose: give the CPU loops and the GPU functions the same code for one item, so both add the same numbers in
 //   the same order and write the same bits.
 //
 // Idea: the viscous operator is two passes. The point pass gives each rate point its scaled rate, the sum over its
