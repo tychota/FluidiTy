@@ -9,7 +9,8 @@
 //   the edge's plane across a, one cell width apart along b, on either side of the edge. Each face of the pair is read
 //   or missing (rule M). One missing face is replaced by the solid that lies on the plane between the two faces (rule
 //   (a), or the material stick); two missing faces, and a missing face with no solid, go to rule (b): another pair of
-//   faces, both read, takes its place (see Rule (b) below), and the result holds no solid.
+//   faces, both read, takes its place (see Rule (b) below), and the result holds no solid. When rule (b) finds no pair
+//   the derivative contributes nothing: coefficient 0, no solid, no replacement pair, and no failure.
 //   Rule M gives each face one class, the first test that holds, in this order: no face place (beyond the grid), a near
 //   material face, in or on a free solid, then the read test (solved, or a solid-flow face), then not read. A face is
 //   solved when the pressure connection of its place has inertia (a liquid end and a not closed piece) and the piece is
@@ -26,7 +27,7 @@
 //   The lower solid index wins a tie. The distance is h / 2, the coefficient on the read face is
 //   -/+ 0.5 / sqrt(d (d + lambda)) (minus for the lower face of the pair), and the velocity is the solid's at Q.
 //   Before any of this, the wet quarters around the edge must connect through open faces (kLiquidAtEdgeNotConnected
-//   otherwise, see Rule (b)).
+//   otherwise, see Rule (b)): the one failure the rules give for a well-formed edge.
 //   The scene's own pieces. EdgeRuleScene is a view of an EdgeRuleSceneData, which owns the lists and the arrays
 //   behind them. Three builders make one: BuildEdgeRuleScene of a shared viscosity scene, BuildRandomGridEdgeRuleScene
 //   of a random grid with a box, and BuildHandEdgeRuleScene of a closed box grid with solids and a liquid layer. The
@@ -36,44 +37,54 @@
 //   takes the base box, with d 1/8 m and the coefficient +4 1/m on the upper face.
 //
 // Rule (b), exactly. design 06 step 3 says "the nearest face pair that shares an open connection with the edge,
-//   smallest squared offset first, ties by lower FacePlaceIndex, both of its faces read" and "check the wet quarters
-//   connect through open faces". The two words "open connection" are read from the prototype on main,
-//   native/src/viscosity.cc (read only; main's Y is up, so main's y is z here and main's z is -y, the Foundation
-//   quarter turn; the rule below is written for the rebuild's axes). Nothing is ported: the test is stated here from
-//   the rebuild's own face pieces.
-//   Open connection (main 968-971, IsOpenCutConnection): a face whose pressure connection joins two pressure cells and
-//   whose open area is above 0. The pressure cells of main are the cells with a positive liquid volume (the pressure
-//   cell type of main's host headers); a face with one such end is a connection to a fixed pressure, one with none a
-//   sealed face. Here: the face piece exists at the face place, its open area is above 0, and both cells it joins hold
-//   liquid (filled_volume above 0, a surface cell whose centre lies in air included, as the viscosity cells are). A
-//   face that pressure gives the ends kLiquidToAir, because one of its cells has no equation, is still an open
-//   connection when that cell holds liquid. Connected quarters (main 973-995, CutEdgeLiquidIsConnected, called at
-//   1162): the four cells around the edge are numbered q = side_first + 2 side_second, side 0 the cell on the low side
-//   of the edge along that axis of the plane of the edge (q 0 is the cell on the low side along both axes). A quarter
-//   is wet when the two eighths of its cell at the edge hold liquid (volume above 0; main 1129-1148). Two wet quarters
-//   that are neighbours along an axis (q 0 and 1, 2 and 3, 0 and 2, 1 and 3) are joined when the face between their
-//   cells is an open connection. The wet quarters are connected when joining from the lowest wet q reaches all of them
-//   in at most three passes. Not connected: kLiquidAtEdgeNotConnected (main 1162-1164). Zero or one wet quarter is
-//   connected. Pair search (main 999-1045, FindCutBoundaryDerivative, called at 1165-1168): for the derivative of u_a
-//   along b of an edge, a candidate is made from each wet cell C around the edge and each side along b: the neighbour N
-//   of C on that side along b must be a cell of the grid, and the face of axis b between C and N must be an open
-//   connection (main 1022). The two cells, in order along b, are `low` and `high`. For each of the two sides of those
-//   cells along a (the faces of axis a on the low side of low and high, or on the low side of the cells one further
-//   along a), the pair is the two faces of axis a at the cells low and high. The squared offset is the sum of the
-//   squares of the three differences, in cells, between the cell of the pair's lower face and the cell of the nominal
-//   pair's lower face (main 1033-1036). The smallest wins (main 1037, strictly smaller). The rebuild differs from main
-//   in two ways, both the design's: both faces of the pair must be read faces by rule M (main asks that both have a
-//   pressure face, a weaker test, because main has no rule M), and a tie goes to the lower FacePlaceIndex of the pair's
-//   lower face (main keeps the first candidate in its scan order: wet cells in q order, the low side before the high
-//   side, the pair on the low side of the cells along the faces' axis before the pair on the high side). No pair:
-//   kNoFacePairForShear (main 1169-1174, reached for a positive weight). The coefficient of each face is -/+ 0.5 / h
-//   (main 1093, applied at 1184), minus on the lower face.
+//   smallest squared offset first, ties by lower FacePlaceIndex of the pair's lower face, both of its faces read" and
+//   "check the wet quarters connect through open faces". The search and the walk over the quarters follow the
+//   prototype on main, native/src/viscosity.cc (read only; main's Y is up, so main's y is z here and main's z is -y,
+//   the Foundation quarter turn; the rule below is written for the rebuild's axes). Nothing is ported. Two things
+//   differ from main, and both are the rebuild's own rules.
+//   First, the open connection. Main (968-971, IsOpenCutConnection): the face has an internal pressure link, which
+//   joins two cells that both have an equation (liquid_boundary_geometry_3d.cc:1237-1238; the cells with an equation
+//   are those with the centre in liquid and a volume above 0, liquid_boundary_geometry_3d.cc:890; here kLiquidToLiquid
+//   at an open piece), and its open area is above 0. (A face with one end that has an equation is a link to a fixed
+//   pressure when it is open and a sealed face when it is closed; a face with no such end fails,
+//   liquid_boundary_geometry_3d.cc:1218-1219; none of the three is an internal link.) Main's wet quarters come from the
+//   same cells only (1123-1148: a cell with no equation is no wet quarter and an edge with none is no rate point). The
+//   rebuild: the face piece exists at the face place, its open area is above 0, and both cells it joins hold liquid
+//   (filled_volume above 0, a surface cell whose centre lies in air included), which is the wet set of the edge weight.
+//   A face that pressure gives the ends kLiquidToAir, because one of its cells has no equation, is still an open
+//   connection when that cell holds liquid. Second, the pair and the ties. Both faces of the pair must be read by rule
+//   M (main asks that both have a pressure face, a weaker test, because main has no rule M), and a tie goes to the
+//   lower FacePlaceIndex of the pair's lower face. That departs from main's scan order, which keeps the first
+//   candidate: wet cells in the order low cell, high cell along its first plane axis, high cell along its second,
+//   diagonal cell; the low side before the high side along the derivative's axis; the pair on the low side of the cells
+//   along the faces' axis before the one on the high side. In the rebuild's axes that order changes where main's y or z
+//   is involved: a low side along main's z is the high side along y, and for the plane of y and z the first and second
+//   axis of main's order exchange. Connected quarters (main 973-995, CutEdgeLiquidIsConnected, called at 1162): the
+//   four cells around the edge are numbered q = side_first + 2 side_second, side 0 the cell on the low side of the edge
+//   along that axis of the plane of the edge (q 0 is the cell on the low side along both axes). A quarter is wet when
+//   the two eighths of its cell at the edge hold liquid (volume above 0; main 1129-1148, over the cells with an
+//   equation only). Two wet quarters that are neighbours along an axis (q 0 and 1, 2 and 3, 0 and 2, 1 and 3) are
+//   joined when the face between their cells is an open connection. The wet quarters are connected when joining from
+//   the lowest wet q reaches all of them in at most three passes. Not connected: kLiquidAtEdgeNotConnected (main
+//   1162-1164). Zero or one wet quarter is connected. Pair search (main 999-1045, FindCutBoundaryDerivative, called at
+//   1165-1168): for the derivative of u_a along b of an edge, a candidate is made from each wet cell C around the edge
+//   and each side along b: the neighbour N of C on that side along b must be a cell of the grid of the same size, and
+//   the face of axis b between C and N must be an open connection (main 1022). The two cells, in order along b, are
+//   `low` and `high`. For each of the two sides of those cells along a (the faces of axis a on the low side of low and
+//   high, or on the low side of the cells one further along a), the pair is the two faces of axis a at the cells low
+//   and high. The squared offset is the sum of the squares of the three differences, in cells, between the cell of the
+//   pair's lower face and the cell of the nominal pair's lower face (main 1033-1036). The smallest wins (main 1037,
+//   strictly smaller). No pair: main fails (1169-1174, reached for a positive weight); the rebuild does not. The
+//   derivative then contributes nothing, as the stress-free condition at a free surface, a grid end with no solid, a
+//   size change one cell away and a layer of liquid one cell thick on a solid: no coefficient, no solid, no replacement
+//   pair, and no failure. The coefficient of each face of a pair that is found is -/+ 0.5 / h (main 1093, applied at
+//   1184), minus on the lower face.
 //
 // Words:
 //   pair           the two faces of axis a, one cell width apart along b, that an edge derivative reads; the lower
 //                  face is the one with the smaller b, index 0 of face_class
 //   read face P    the face of the pair that rule M reads; F is the missing one; Q = (P + F) / 2
-//   open connection a face between two liquid cells with an open area above 0 (Rule (b) above)
+//   open connection a face with an open area above 0 between two cells that hold liquid (Rule (b) above)
 //   solid-flow face  a closed face on the surface of a fixed solid, a driven solid or the domain box, given at its
 //                  solid's flow (design 06 5.7)
 //   corner number  0 to 3, the quarter of the edge's lowest cell: bit 0 is the high side of the first axis of the
@@ -163,8 +174,8 @@ enum class FaceClass : std::uint8_t {
 // zero when solid_index is -1. replacement_faces is the pair of rule (b) (see Rule (b) above), lower face first (the
 // smaller coordinate along the axis the pair differentiates along), the faces of the differentiated velocity; kNoIndex
 // both when the result is not rule (b). Rule (b) leaves solid_index -1, stick_distance 0, coefficient 0 and velocity
-// zero; the faces carry
-// -/+ 0.5 / h (minus on the lower face), which is not stored.
+// zero; the faces carry -/+ 0.5 / h (minus on the lower face), which is not stored. A derivative with no usable pair of
+// rule (b) is the same with replacement_faces both kNoIndex: it contributes nothing and is not a failure.
 struct EdgeRuleResult {
   std::array<FaceClass, 2> face_class = {FaceClass::kSolved, FaceClass::kSolved};  // Lower face, upper face.
   int solid_index = -1;
@@ -192,6 +203,7 @@ struct EdgeRuleVariant {
   bool cylinder_cap_slides = false;  // The flat ends of a cylinder are no candidates, as for a free-slip solid.
   bool nearest_solid_from_q = false;  // The solid nearest Q, whatever its faces (decision 46 rejects it).
   bool extent_without_tolerance = false;  // Q must lie inside the exact extent, with no widening.
+  bool fail_on_no_pair = false;  // A derivative with no pair fails with kNoFacePairForShear instead of contributing 0.
 };
 
 // The two faces of one edge derivative, where they meet and how far apart they are.
@@ -233,8 +245,9 @@ FaceClass ComputeFaceClass(
 //   cases: both read, both missing, one missing and a near material face, one missing and a solid; rule (b) (both
 //   missing, or one missing with no solid) searches the replacement pair.
 // Fails: kBadInput as FindEdgePair says (the edge is no edge point);
-//   kLiquidAtEdgeNotConnected when the wet quarters around the edge do not connect through open connections;
-//   kNoFacePairForShear when rule (b) applies and no candidate pair exists.
+//   kLiquidAtEdgeNotConnected when the wet quarters around the edge do not connect through open connections.
+//   Never kNoFacePairForShear: when rule (b) applies and no candidate pair exists the result is a success that
+//   contributes nothing (the header's Rule (b)), unless `variant.fail_on_no_pair`.
 std::expected<EdgeRuleResult, ViscosityFailure>
 ComputeEdgeRuleResult(const EdgeRuleScene& scene, const RateEdge& edge, Axis derivative, EdgeRuleVariant variant = {});
 
@@ -347,8 +360,8 @@ struct EdgeRuleCase {
   std::string scene_name;
   RateEdge edge;
   Axis derivative = Axis::kX;
-  // kNone when the table gives a result, else the status (kLiquidAtEdgeNotConnected or kNoFacePairForShear); `expected`
-  // then holds only the default.
+  // kNone when the table gives a result, else the status (kLiquidAtEdgeNotConnected); `expected` then holds only the
+  // default.
   ViscosityError expected_status = ViscosityError::kNone;
   EdgeRuleResult expected;  // replacement_faces stay at kNoIndex: see replacement_lower_cell.
   // The cell of the replacement pair's lower face when the table gives a pair (a face of axis `derivative`; the upper
@@ -360,14 +373,15 @@ struct EdgeRuleCase {
 //   name scene size_level x y z edge_axis corner derivative class_low class_high solid d coefficient vx vy vz status
 //   pair
 // with the axes and the classes as words (X Y Z; solved, solid_flow, no_place, near_material, in_free_solid,
-// not_read), `status` one of ok, not_connected, no_pair (kLiquidAtEdgeNotConnected, kNoFacePairForShear), and `pair`
+// not_read), `status` one of ok, not_connected (kLiquidAtEdgeNotConnected), and `pair`
 // the cell of the replacement pair's lower face as x,y,z (no spaces) or `-` for none. For a status the classes and the
 // numbers are ignored. Fails with the line number and the problem.
 std::expected<std::vector<EdgeRuleCase>, std::string> ReadEdgeRuleCases(const std::string& path);
 
 // Builds the scene of a table's `scene_name`: channel_n4, channel_n4_base_slip, channel_n4_top_speed, closed_box_n2,
 // boxes_seam, boxes_overlap, box_border, floating_cube, near_layer_low, near_layer_mid, cylinder_cap_fixed,
-// cylinder_cap_free, air_face, air_face_tie, air_face_on_box, diagonal_liquid, closed_side_layer, fitted_box_off_plane.
+// cylinder_cap_free, air_face, air_face_tie, air_face_on_box, diagonal_liquid, closed_side_layer, fitted_box_off_plane,
+// air_film, one_layer_open, block_size_change.
 // A name that is not listed fails the calling test and gives null.
 std::unique_ptr<EdgeRuleSceneData> BuildNamedEdgeRuleScene(std::string_view scene_name);
 

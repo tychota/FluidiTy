@@ -561,8 +561,9 @@ grid::FacePlaceIndex FindFaceAtCell(
   );
 }
 
-// Whether the face of `axis` whose high cell is at `high_cell` is an open connection (Rule (b) in the header; main's
-// IsOpenCutConnection): the face piece has an open area above 0 and both cells it joins hold liquid.
+// Whether the face of `axis` whose high cell is at `high_cell` is an open connection (Rule (b) in the header, the
+// rebuild's own rule, which departs from main's IsOpenCutConnection): the face piece has an open area above 0 and both
+// cells it joins hold liquid (filled_volume above 0, whatever the content at the centre).
 bool ComputeIsOpenConnection(
     const EdgeRuleScene& scene,
     const grid::GridTables& tables,
@@ -621,8 +622,8 @@ unsigned FindWetQuarterMask(const EdgeRuleScene& scene, const grid::GridTables& 
   return mask;
 }
 
-// Whether the wet quarters in `wet_mask` connect through open connections (Rule (b) in the header; main's
-// CutEdgeLiquidIsConnected).
+// Whether the wet quarters in `wet_mask` connect through open connections (Rule (b) in the header; the walk is main's
+// CutEdgeLiquidIsConnected, over the rebuild's open connections).
 bool ComputeAreWetQuartersConnected(
     const EdgeRuleScene& scene,
     const grid::GridTables& tables,
@@ -773,6 +774,22 @@ std::optional<std::array<grid::FacePlaceIndex, 2>> FindReplacementPair(const Rep
   return best->faces;
 }
 
+// Rule (b) for a derivative whose result so far is `result` (classes set): the replacement pair when there is one. A
+// derivative with no usable pair contributes nothing: the result keeps its classes, with no solid, no coefficient and
+// no replacement pair, and is not a failure. The variant `fail_on_no_pair` makes it one, for the test that shows the
+// hand table catches that.
+std::expected<EdgeRuleResult, ViscosityFailure> ApplyRuleB(const ReplacementQuery& query, EdgeRuleResult result) {
+  const std::optional<std::array<grid::FacePlaceIndex, 2>> replacement = FindReplacementPair(query);
+  if (!replacement.has_value()) {
+    if (query.variant.fail_on_no_pair) {
+      return std::unexpected(ViscosityFailure{.error = ViscosityError::kNoFacePairForShear});
+    }
+    return result;
+  }
+  result.replacement_faces = *replacement;
+  return result;
+}
+
 // The coefficient of rule (a) on the read face: sign x 0.5 / sqrt(d (d + lambda)).
 double ComputeStickCoefficient(int sign, double stick_distance, double slip_length) {
   return sign * 0.5 / std::sqrt(stick_distance * (stick_distance + slip_length));
@@ -901,26 +918,19 @@ ComputeEdgeRuleResult(const EdgeRuleScene& scene, const RateEdge& edge, Axis der
   // on the low side of that cell's faces), and cell 0's own coordinate along the axis the pair differentiates along.
   std::array<std::int32_t, 3> nominal_lower_cell = cells.low_cell;
   nominal_lower_cell[static_cast<std::size_t>(ToIndex(derivative))] += 1;
-  const auto find_replacement_result = [&] -> std::expected<EdgeRuleResult, ViscosityFailure> {
-    const std::optional<std::array<grid::FacePlaceIndex, 2>> replacement = FindReplacementPair({
-        .scene = scene,
-        .tables = tables,
-        .cells = cells,
-        .wet_mask = wet_mask,
-        .derivative = derivative,
-        .along_axis = pair->along_axis,
-        .nominal_lower_cell = nominal_lower_cell,
-        .cell_width = pair->cell_width,
-        .variant = variant,
-    });
-    if (!replacement.has_value()) {
-      return std::unexpected(ViscosityFailure{.error = ViscosityError::kNoFacePairForShear});
-    }
-    result.replacement_faces = *replacement;
-    return result;
+  const ReplacementQuery query = {
+      .scene = scene,
+      .tables = tables,
+      .cells = cells,
+      .wet_mask = wet_mask,
+      .derivative = derivative,
+      .along_axis = pair->along_axis,
+      .nominal_lower_cell = nominal_lower_cell,
+      .cell_width = pair->cell_width,
+      .variant = variant,
   };
   if (!is_lower_read && !is_upper_read) {
-    return find_replacement_result();  // Both missing: rule (b).
+    return ApplyRuleB(query, result);  // Both missing: rule (b).
   }
   const int sign = is_upper_read ? 1 : -1;
   const FaceClass missing_class = result.face_class[is_upper_read ? 0 : 1];
@@ -932,7 +942,7 @@ ComputeEdgeRuleResult(const EdgeRuleScene& scene, const RateEdge& edge, Axis der
   }
   const int solid_index = FindRuleASolid(scene, pair->along_axis, sign, pair->point_q, pair->cell_width, variant);
   if (solid_index < 0) {
-    return find_replacement_result();  // No solid on the plane: rule (b).
+    return ApplyRuleB(query, result);  // No solid on the plane: rule (b).
   }
   const EdgeRuleSolid& solid = scene.solids[static_cast<std::size_t>(solid_index)];
   const double slip_length = solid.is_free ? 0.0 : solid.slip_length;
@@ -1315,16 +1325,13 @@ std::optional<Axis> ToAxisFromWord(std::string_view word) {
   return std::nullopt;
 }
 
-// The status a table word names: ok (no status), not_connected or no_pair.
+// The status a table word names: ok (no status) or not_connected.
 std::optional<ViscosityError> ToStatusFromWord(std::string_view word) {
   if (word == "ok") {
     return ViscosityError::kNone;
   }
   if (word == "not_connected") {
     return ViscosityError::kLiquidAtEdgeNotConnected;
-  }
-  if (word == "no_pair") {
-    return ViscosityError::kNoFacePairForShear;
   }
   return std::nullopt;
 }
@@ -1564,6 +1571,27 @@ std::optional<std::unique_ptr<EdgeRuleSceneData>> BuildNamedHandScene(std::strin
         .liquid_height = 0.5,
     });
   }
+  if (scene_name == "air_film") {
+    // A film of liquid 0.03 m deep on the floor of a closed box of 4 x 4 x 3 cells of 0.1 m: every cell with liquid
+    // has its centre (0.05 m up) in air, so no cell of the scene has an equation.
+    return BuildFromHandSettings({
+        .cell_counts = {4, 4, 3},
+        .cell_width = 0.1,
+        .closed_sides = kAllClosed,
+        .solids = {},
+        .liquid_height = 0.03,
+    });
+  }
+  if (scene_name == "one_layer_open") {
+    // A box of 4 x 4 x 1 cells of 0.1 m full of liquid, closed only on the left (the domain box needs one closed side)
+    // and open at the bottom and the top: no solid has a face there, and no cell has a neighbour above or below.
+    return BuildFromHandSettings({
+        .cell_counts = {4, 4, 1},
+        .cell_width = 0.1,
+        .closed_sides = {.left = true, .right = false, .front = false, .back = false, .bottom = false, .top = false},
+        .solids = {},
+    });
+  }
   if (scene_name == "diagonal_liquid") {
     // A closed box of 4 x 4 x 8 cells of 0.1 m full of liquid, with a fixed box in the cell x 2, z 4 and another in the
     // cell x 1, z 5, both spanning y: around the edge x 0.2, z 0.5 only the cells x 1, z 4 and x 2, z 5 hold liquid.
@@ -1618,6 +1646,12 @@ std::unique_ptr<EdgeRuleSceneData> BuildNamedEdgeRuleScene(std::string_view scen
     testing::ShearChannelSettings settings;
     settings.n = 4;
     settings.top_speed = 1.0;
+    return BuildFromViscousScene(settings);
+  }
+  if (scene_name == "block_size_change") {
+    testing::LiquidBlockInAirSettings settings;
+    settings.layout = testing::SceneLayout::kSizeChange;
+    settings.n = 8;
     return BuildFromViscousScene(settings);
   }
   if (scene_name == "closed_box_n2") {
@@ -1721,7 +1755,7 @@ int ComputeOffTableCaseCount(
     return -1;
   }
   const bool is_rule = !variant.class_from_face_inertia_alone && !variant.cylinder_cap_slides
-      && !variant.nearest_solid_from_q && !variant.extent_without_tolerance;
+      && !variant.nearest_solid_from_q && !variant.extent_without_tolerance && !variant.fail_on_no_pair;
   int off_table_count = 0;
   for (const std::string_view scene_name : scene_names) {
     const std::unique_ptr<EdgeRuleSceneData> data = BuildNamedEdgeRuleScene(scene_name);

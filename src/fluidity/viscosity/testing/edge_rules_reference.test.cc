@@ -112,8 +112,33 @@ TEST(EdgeRulesReference, AirFaceWithTwoPairsAtTheSameOffset_TakesTheLowerFacePla
   EXPECT_EQ(ComputeCaseCountOffTable({"air_face_tie"}, {}), 0);
 }
 
-TEST(EdgeRulesReference, AirFaceOnABoxWithNoOpenConnection_HasNoFacePair) {
+// The four derivatives with no usable pair: each is a result with no coefficient, no solid and no replacement pair,
+// not a failure (the table gives them as `ok` with solid -1, d 0, coefficient 0).
+TEST(EdgeRulesReference, LayerOneCellThickOnABox_ContributesNothing) {
   EXPECT_EQ(ComputeCaseCountOffTable({"air_face_on_box"}, {}), 0);
+}
+
+TEST(EdgeRulesReference, EdgeWetOnlyInCellsWhoseCentreIsInAir_ContributesNothing) {
+  EXPECT_EQ(ComputeCaseCountOffTable({"air_film"}, {}), 0);
+}
+
+TEST(EdgeRulesReference, GridEndWithNoSolid_ContributesNothing) {
+  EXPECT_EQ(ComputeCaseCountOffTable({"one_layer_open"}, {}), 0);
+}
+
+TEST(EdgeRulesReference, SizeChangeOneCellAway_ContributesNothing) {
+  EXPECT_EQ(ComputeCaseCountOffTable({"block_size_change"}, {}), 0);
+}
+
+// The wrong rule that fails the build for a derivative with no pair: each of the four cases above differs from the
+// table.
+TEST(EdgeRulesReference, FailOnNoPair_FailsEachOfTheFourCases) {
+  EdgeRuleVariant variant;
+  variant.fail_on_no_pair = true;
+  EXPECT_EQ(ComputeCaseCountOffTable({"air_face_on_box"}, variant), 1);
+  EXPECT_EQ(ComputeCaseCountOffTable({"air_film"}, variant), 1);
+  EXPECT_EQ(ComputeCaseCountOffTable({"one_layer_open"}, variant), 1);
+  EXPECT_EQ(ComputeCaseCountOffTable({"block_size_change"}, variant), 1);
 }
 
 TEST(EdgeRulesReference, WetQuartersThatMeetOnlyAtTheEdge_AreNotConnected) {
@@ -301,16 +326,19 @@ TEST(EdgeRulesReference, CheckEdgeRules_RejectsAPairThatIsNotTheReferences) {
   EXPECT_NE(disagreement.find("size level"), std::string::npos) << disagreement;
 }
 
-TEST(EdgeRulesReference, CheckEdgeRules_RejectsAMissingOrWrongStatus) {
-  const std::string missing = FindDisagreementWithChange("air_face_on_box", [](auto answer) {
+TEST(EdgeRulesReference, CheckEdgeRules_RejectsAMissingStatus) {
+  const std::string missing = FindDisagreementWithChange("diagonal_liquid", [](auto answer) {
     return answer.has_value() ? answer : std::expected<EdgeRuleResult, ViscosityFailure>{EdgeRuleResult{}};
   });
   EXPECT_NE(missing.find("build gives classes"), std::string::npos) << missing;
   EXPECT_NE(missing.find("reference gives status"), std::string::npos) << missing;
-  const std::string wrong = FindDisagreementWithChange("air_face_on_box", [](auto answer) {
+}
+
+TEST(EdgeRulesReference, CheckEdgeRules_RejectsAWrongStatus) {
+  const std::string wrong = FindDisagreementWithChange("diagonal_liquid", [](auto answer) {
     if (!answer.has_value()) {
       return std::expected<EdgeRuleResult, ViscosityFailure>{
-          std::unexpected(ViscosityFailure{.error = ViscosityError::kLiquidAtEdgeNotConnected})
+          std::unexpected(ViscosityFailure{.error = ViscosityError::kNoFacePairForShear})
       };
     }
     return answer;

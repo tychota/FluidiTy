@@ -5,11 +5,12 @@
 // Checks: every edge's two faces get one class, the same for a face seen from every edge that holds it; every rule (a)
 //   solid has a face through Q with d = h / 2 and exactly one read face; and the crossed-cell test of the rate points
 //   and the solid-plane test (design 06 5.7) agree at the box.
+//   A derivative with no usable pair of rule (b) contributes nothing and is no failure: the only status an edge gives
+//   is kLiquidAtEdgeNotConnected, and the output counts the derivatives with no pair.
 //   The hand cases of the table whose scenes build slowly (the cylinder scenes and the stretched closed-side layer, 46
 //   to 50 ms in debug) run here, not in the unit file (the 50 ms limit of a unit test).
 // Uses:    ComputeOffTableCaseCount, ComputeEdgeRuleResult, FindEdgePair, ComputeFaceClass, CheckEdgeRules,
-// BuildEdgeRuleScene,
-//          BuildRandomGridEdgeRuleScene (viscosity/testing/edge_rules_reference.h)
+//          BuildEdgeRuleScene, BuildRandomGridEdgeRuleScene (viscosity/testing/edge_rules_reference.h)
 
 #include <gtest/gtest.h>
 
@@ -63,7 +64,7 @@ struct Totals {
   std::size_t rule_a_count = 0;  // One face missing, a solid found.
   std::size_t no_solid_count = 0;  // One face missing, no solid: rule (b).
   std::size_t not_connected_count = 0;  // The edge answers kLiquidAtEdgeNotConnected.
-  std::size_t no_pair_count = 0;  // The edge answers kNoFacePairForShear.
+  std::size_t no_pair_count = 0;  // Rule (b) finds no pair: the derivative contributes nothing and is no failure.
   std::size_t solid_flow_face_count = 0;
   std::size_t no_place_count = 0;
 };
@@ -103,7 +104,8 @@ void CheckRuleASolid(
   EXPECT_EQ(result.coefficient == 0.0, std::isinf(scene.solids[solid_index].slip_length)) << label;
 }
 
-// Checks a rule (b) result: no solid, distance or coefficient, and a replacement pair of two faces that are read.
+// Checks a rule (b) result: no solid, distance or coefficient, and a replacement pair of two faces that are read, or
+// no pair at all (the derivative contributes nothing).
 void CheckRuleBPair(
     const EdgeRuleScene& scene,
     const EdgePair& pair,
@@ -112,6 +114,9 @@ void CheckRuleBPair(
 ) {
   const bool has_no_solid = result.solid_index == -1 && result.stick_distance == 0.0 && result.coefficient == 0.0;
   EXPECT_TRUE(has_no_solid) << label;
+  if (result.replacement_faces[0].value == grid::kNoIndex && result.replacement_faces[1].value == grid::kNoIndex) {
+    return;
+  }
   const bool is_pair_read = std::ranges::all_of(result.replacement_faces, [&](grid::FacePlaceIndex face) {
     return face.value != grid::kNoIndex && ComputeIsRead(ComputeFaceClass(scene, face, pair.cell_width));
   });
@@ -131,11 +136,12 @@ void CheckSolidOfPair(
   const bool is_pair_replaced = result.replacement_faces[0].value != grid::kNoIndex;
   const bool is_both_missing = !is_lower_read && !is_upper_read;
   const bool is_rule_b = is_both_missing || (result.solid_index < 0 && is_lower_read != is_upper_read);
-  EXPECT_EQ(is_pair_replaced, is_rule_b) << label;
+  EXPECT_TRUE(is_rule_b || !is_pair_replaced) << label << ": a pair replaced outside rule (b)";
   totals.both_read_count += is_lower_read && is_upper_read ? 1 : 0;
   totals.both_missing_count += is_both_missing ? 1 : 0;
   totals.no_solid_count += is_rule_b && !is_both_missing ? 1 : 0;
   if (is_rule_b) {
+    totals.no_pair_count += is_pair_replaced ? 0 : 1;
     CheckRuleBPair(scene, pair, result, label);
     return;
   }
@@ -169,12 +175,12 @@ void CheckFaceOfPair(
   EXPECT_EQ(entry->second, face_class) << label << ": a face has two classes, place " << entry->first;
 }
 
-// Counts the status an edge point answered, which must be one of the two the build stops with.
+// Counts the status an edge point answered, which must be kLiquidAtEdgeNotConnected: the reference never fails with
+// kNoFacePairForShear.
 void CheckStatus(ViscosityError status, const std::string& label, grid::CellId cell, Totals& totals) {
-  EXPECT_TRUE(status == ViscosityError::kLiquidAtEdgeNotConnected || status == ViscosityError::kNoFacePairForShear)
+  EXPECT_EQ(status, ViscosityError::kLiquidAtEdgeNotConnected)
       << label << " cell " << cell.value << " status " << static_cast<int>(status);
   totals.not_connected_count += status == ViscosityError::kLiquidAtEdgeNotConnected ? 1 : 0;
-  totals.no_pair_count += status == ViscosityError::kNoFacePairForShear ? 1 : 0;
 }
 
 // Checks one derivative of one edge: its faces, its classes and its solid or pair, or counts its status.
@@ -229,9 +235,9 @@ void WriteTotals(const std::string& label, const Totals& totals) {
   std::cout << label << ": " << totals.edge_count << " edge points, " << totals.derivative_count
             << " derivatives: " << totals.both_read_count << " both read, " << totals.rule_a_count << " rule (a), "
             << totals.no_solid_count << " one missing and no solid (rule (b)), " << totals.both_missing_count
-            << " both missing (rule (b)); " << totals.not_connected_count << " not connected, " << totals.no_pair_count
-            << " no pair; " << totals.solid_flow_face_count << " solid-flow faces, " << totals.no_place_count
-            << " faces with no place\n";
+            << " both missing (rule (b)); " << totals.not_connected_count << " not connected; " << totals.no_pair_count
+            << " derivatives with no pair (no failure); " << totals.solid_flow_face_count << " solid-flow faces, "
+            << totals.no_place_count << " faces with no place\n";
 }
 
 TEST(EdgeRules, FixedCylinderCap_IsTheSolidOfRuleA) {
@@ -320,6 +326,12 @@ RandomGridBox BuildShiftedBox(double shift) {
   };
 }
 
+// Checks that no edge failed and that some derivatives had no pair (the totals of the random grids hold some).
+void CheckNoFailureAndSomeWithNoPair(const Totals& totals) {
+  EXPECT_EQ(totals.not_connected_count, 0U);
+  EXPECT_GT(totals.no_pair_count, 0U);
+}
+
 // Builds random grid `grid_number` with the box shifted by `shift`, checks every edge and the two plane tests, and
 // returns whether a cell is crossed.
 bool CheckRandomGrid(
@@ -355,6 +367,7 @@ TEST(EdgeRules, RandomGridsWithABoxOnLatticePlanes_FollowTheRulesAndCrossNoCell)
   EXPECT_EQ(crossed_grid_count, 0U);
   EXPECT_GT(totals.rule_a_count, 0U);
   EXPECT_GT(totals.no_place_count, 0U);
+  CheckNoFailureAndSomeWithNoPair(totals);
   const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
   std::cout << "random grids on planes: " << elapsed.count() << " s\n";
 }
@@ -371,6 +384,7 @@ TEST(EdgeRules, RandomGridsWithABoxOffTheLatticePlanes_FollowTheRulesAndCrossACe
   }
   WriteTotals("random grids, box 0.3 w off the planes", totals);
   EXPECT_EQ(crossed_grid_count, kCheckedGridCount);
+  CheckNoFailureAndSomeWithNoPair(totals);
   const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
   std::cout << "random grids off planes: " << elapsed.count() << " s\n";
 }
