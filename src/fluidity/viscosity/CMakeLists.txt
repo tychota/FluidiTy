@@ -1,6 +1,7 @@
 fluidity_add_headers(
   deformation_rate.h
   failure_mapping.h
+  viscosity_advice.h
   viscosity_error.h
   viscosity_error_message.h
 )
@@ -8,6 +9,7 @@ fluidity_add_headers(
 target_sources(
   fluidity
   PRIVATE
+    viscosity_advice.cc
     viscosity_error_message.cc
 )
 
@@ -24,3 +26,4 @@ fluidity_add_test(
   SOURCES deformation_rate.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
+fluidity_add_test(viscosity_advice_test SOURCES viscosity_advice.test.cc LABEL cpu)
