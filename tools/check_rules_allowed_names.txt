@@ -23,3 +23,6 @@ ResetSolveCopyReport  # decided name (design 05, section 3): sets the copy count
 JoinLabelsAcrossBatches  # decided name (design 05, section 3): joins the labels the solve batches gave, smallest label wins; glossary entry label
 ResetFinalLabels  # name given by the task brief: sets every label to its own group before the first join, like ResetSolveCopyReport
 CompareBatchedWithOnePiece  # name given by the plan (Task 77): solves a scene in one piece and in batches and checks the batched tolerance of design 6
+IsSizeChangeAllowed  # private predicate of the viscosity test scenes: true when the cell count n lets the size change lie on a cell plane of both sizes
+SnapSolidDistance  # decided name (design 06 D5): snaps a solid distance within the plane tolerance of zero to zero, read as a phrase
+IsPiece  # test predicate of the viscosity scene tests: true when a face place holds a face piece

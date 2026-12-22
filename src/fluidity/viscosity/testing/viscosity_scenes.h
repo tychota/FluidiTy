@@ -1,0 +1,257 @@
+// Test-only: the scenes that the tests of the viscosity module share, each a grid with its solids and its liquid.
+//
+// Purpose: give every viscosity test the same few hand-built scenes (a sheared channel, a stretched box, a block of
+//   liquid in air, a column of syrup, a closed box, a cube in liquid), each built once from a settings struct and held
+//   in one object, so a test starts from the grid, the pressure geometry and the solids and repeats no set-up.
+//
+// Idea: a ViscousScene is pressure's EquationScene (the grid, the distance to the solids, the pressure buffers, the
+//   geometry of one step and the equations' input arrays), built through pressure's testing helpers with the one
+//   change that the geometry also holds the cell eighths and face piece centres that viscosity reads. Beside it the
+//   scene keeps the solids (contact::Solid, ascending solid_id: the domain box, then the fixed boxes, then the moving
+//   solids), one slip length for each, the density and viscosity of every cell, and the pressure equations built from
+//   it. The distance to the solids that the geometry sees is the smallest contact::ComputeDistanceToSolid over those
+//   same solids (the closed sides of the domain box only), so the geometry and the rate points see one set of solids.
+//   Z is up. Solid planes lie on lattice planes, but a plane at 0.04 m with cells of 0.01 m is not a binary fraction:
+//   the distance to it differs from 0 by round-off, and pressure's geometry tests the exact 0. SnapSolidDistance turns
+//   a distance within kSolidPlaneTolerance cell widths of 0 into exactly 0, in the distance function of every scene,
+//   and CheckSolidFacesClosed checks the result for one solid before a test runs on it.
+//   A scene holds the pose and the geometry built at the start: a step only changes velocities. Example:
+//   BuildViscousScene(ShearChannelSettings{.n = 8}) is a channel of 2 x 2 x 8 cells of 0.125 m, 32 cells, with the
+//   domain box (slip length +infinity), a fixed base box below it and a driven plate on top, each slip length 0.
+//
+// Words:
+//   slip length    m, per solid, how far beyond the solid's surface the liquid would reach the solid's velocity
+//   given face     a face piece closed by the domain box whose velocity is set by the scene: the same value in the
+//                  velocity before pressure and in the geometry's solid normal velocity, so the flow through it is
+//                  area x velocity
+//   size change    the scene's grid has two size levels: cells of 1/n m and cells of 2/n m, the change at z 0.5 (at x
+//   0.5
+//                  in the planar extension)
+// Owns:    SceneLayout, ShearChannelSettings, PlanarExtensionSettings, LiquidBlockInAirSettings, SyrupColumnSettings,
+//          ClosedBoxSettings, CubePlacement, CubeDensities, FloatingCubeSettings, ViscousScene, BuildViscousScene
+//          (six overloads), SnapSolidDistance, SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
+// Uses:    CPU-only guard (base/cpu_only.h), Vec3, Solid, Box, ClosedSides (contact/solid_shapes.h),
+//          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
+//          PressureEquations, PressureFailure (pressure/testing/pressure_scenes.h and the pressure headers it
+//          includes)
+// Implementation uses: BuildBoxGrid, BuildTwoLevelGrid, BuildEquationSceneFromFunctions, BuildHeldPressureBuffers
+//          (pressure/testing/pressure_scenes.h), FindLiquidSurface (pressure/liquid_surface.h),
+//          BuildPressureEquations (pressure/pressure_equations.h), ComputeDistanceToSolid, ToSolid, CheckSolid
+//          (contact/solid_shapes.h), the corner and face tables of the grid
+// Used by: the tests of the viscosity module (the library fluidity_viscosity_test_support), never the library itself
+// Read:    docs/method-paper/fluidity-method.typ <sec-viscosity>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <cmath>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
+#include "fluidity/viscosity/deformation_rate.h"
+
+namespace fluidity::viscosity::testing {
+
+// How a scene's cells are cut. kSameSize: one size level of cells 1/n m wide. kSizeChange: cells 1/n m wide below z 0.5
+// and 2/n m wide above, below x 0.5 and above in the planar extension (n a multiple of 4, so the change lies on a cell
+// plane of both sizes).
+enum class SceneLayout : std::uint8_t {
+  kSameSize,
+  kSizeChange,
+};
+
+// A channel of liquid between a fixed base and a driven plate, sheared along X.
+//
+// Grid: kSameSize 2 x 2 x n cells of 1/n m over [0, 2/n]^2 x [0, 1]; kSizeChange the cells of SceneLayout over
+//   [0, 4/n]^2 x [0, 1]. Liquid: 1000 kg/m3, viscosity 1 Pa s below z 0.5 and `ratio` Pa s above, no gravity.
+// Solids: 1 the domain box, its x and y sides closed, bottom and top open, slip length +infinity; 2 the base, a fixed
+//   contact::Box that fills z in [-0.25, 0] and runs past the domain in x and y, slip length `base_slip_length`; 3 the
+//   plate, a driven contact::FlatSolid at z 1 (normal -z) that moves +x at `top_speed`, slip length
+//   `plate_slip_length`.
+// The X faces at both x ends, which the domain box closes, are given at `profile` evaluated at the face's centre height
+//   (the velocity before pressure and the geometry's solid normal velocity). Every other velocity is 0.
+struct ShearChannelSettings {
+  SceneLayout layout = SceneLayout::kSameSize;
+  int n = 8;  // Cells across the height at the small size; at least 2, and a multiple of 4 for kSizeChange.
+  double ratio = 1;  // Upper viscosity over lower viscosity; positive.
+  double top_speed = 0;  // m/s along +x, of the plate.
+  double dt = pressure::kEquationStepDuration;  // s, the step duration of the geometry and the equations.
+  // m/s along +x as a function of the height z (m) of the face's centre. Empty gives 0.
+  std::function<double(double height)> profile;
+  double base_slip_length = 0;  // m.
+  double plate_slip_length = 0;  // m.
+};
+
+// A box of liquid stretched in X and Z.
+//
+// Grid: kSameSize n x 2 x n cells of 1/n m over [0, 1] x [0, 2/n] x [0, 1]; kSizeChange cells of 1/n m for x < 0.5 and
+//   2/n m for x >= 0.5 over [0, 1] x [0, 4/n] x [0, 1] (n a multiple of 4). Liquid: 1000 kg/m3, viscosity 1 Pa s for
+//   x < 0.5 and `ratio` Pa s above, no gravity.
+// Solids: 1 the domain box, closed on every side, slip length +infinity. Every face on the box's sides is given at the
+//   velocity u = (x - 0.5, 0, 0.5 - z), its normal component, in both arrays.
+struct PlanarExtensionSettings {
+  SceneLayout layout = SceneLayout::kSameSize;
+  int n = 8;  // At least 2.
+  double ratio = 1;  // Positive.
+  double dt = pressure::kEquationStepDuration;  // s.
+};
+
+// A cube of liquid in air, for rigid motion.
+//
+// Grid: n^3 cells of 1/n m over [0, 1]^3 (kSizeChange: cells of 2/n m for z >= 0.5, the liquid block across the
+//   change; n a multiple of 4). Liquid: the cube [2/n, 1 - 2/n]^3 on the lattice of both layouts, 1000 kg/m3,
+//   viscosity 1 Pa s, no gravity, air around it.
+// Solids: 1 the domain box, closed on every side, 2/n m from the liquid, slip length +infinity; then one free
+//   contact::Box for each entry of `solids`, in order, slip length 0, at rest. A box's planes lie on the lattice.
+struct LiquidBlockInAirSettings {
+  SceneLayout layout = SceneLayout::kSameSize;
+  int n = 8;  // At least 5, so the liquid has a cell; a multiple of 4 for kSizeChange.
+  std::vector<contact::Box> solids;
+  double dt = pressure::kEquationStepDuration;  // s.
+};
+
+// A column of syrup under gravity: 0.1 x 0.1 x 0.2 m, cells of `cell_width` (8 x 8 x 16 cells at 0.0125 m), syrup of
+// `viscosity` and `density` up to z `surface_height`, the top open. Solids: 1 the domain box, its sides and bottom
+// closed, slip length 0. The velocity before pressure is 0; the step loop adds gravity.
+struct SyrupColumnSettings {
+  double cell_width = 0.0125;  // m.
+  double viscosity = 10;  // Pa s.
+  double density = 1400;  // kg/m3.
+  double surface_height = 0.145;  // m.
+  double gravity = 9.81;  // m/s2, along -z.
+  double dt = pressure::kEquationStepDuration;  // s.
+};
+
+// n^3 cells of `w` m full of liquid at rest. Solids: 1 the domain box, closed on every side, slip length 0; no other
+// solid. No gravity.
+struct ClosedBoxSettings {
+  int n = 4;
+  double w = 0.01;  // m, the cell width.
+  double density = 1000;  // kg/m3.
+  double viscosity = 1;  // Pa s.
+  double dt = pressure::kEquationStepDuration;  // s.
+};
+
+// An axis-aligned cube in m, world: its centre and its side.
+struct CubePlacement {
+  Vec3 centre{};
+  double side = 0;
+};
+
+// kg/m3.
+struct CubeDensities {
+  double liquid = 0;
+  double cube = 0;
+};
+
+// A free cube in a closed box full of liquid.
+//
+// Grid: cells of `w` m over [0, domain.x] x [0, domain.y] x [0, domain.z] (each extent a whole number of cells).
+//   Liquid: `densities.liquid`, `viscosity`, filling the box. Solids: 1 the domain box, closed on every side, slip
+//   length 0; 2 the free cube, a contact::Box at rest with its faces on cell planes, slip length 0. The scene holds
+//   the pose and geometry built here (the cube's cells are solid, its mass is `densities.cube` times its volume and its
+//   inertia is that of a uniform cube). The cube lies inside the domain; the caller keeps it at least two cells from
+//   each side (a channel one cell across between two closed sides closes whole), and CheckSolidFacesClosed checks the
+//   faces.
+struct FloatingCubeSettings {
+  Vec3 domain{};  // m, the extent of the domain box from the origin.
+  double w = 0.01;  // m, the cell width.
+  CubePlacement cube{};
+  CubeDensities densities{};
+  double viscosity = 1;  // Pa s.
+  double gravity = 9.81;  // m/s2, along -z.
+  double dt = pressure::kEquationStepDuration;  // s.
+};
+
+// A built scene. Held by a unique_ptr: the equations and the geometry point into the members, so the object is not
+// moved or copied.
+struct ViscousScene {
+  // The grid, the solid distance and velocity, the pressure buffers, the geometry of the step (with the cell eighths
+  // and the face piece centres) and the arrays that the equations read. Declared first, so it is destroyed last.
+  std::unique_ptr<pressure::EquationScene> pressure_scene;
+  // The equations of the pressure solve built from the scene's inputs, blocking_faces included.
+  pressure::PressureEquations equations;
+  // The blocking-material faces given to the equations, ascending by face place. Empty in every scene this file builds.
+  std::vector<pressure::BlockingMaterialFace> blocking_faces;
+  std::vector<contact::Solid> solids;  // Ascending solid_id, from 1.
+  std::vector<double> solid_slip_length;  // m, one for each entry of `solids`.
+  std::vector<double> cell_viscosity;  // Pa s, by cell place: the liquid's in a cell of content kLiquid, else 0.
+  double step_duration = 0;  // s.
+  double gravity = 0;  // m/s2, along -z.
+  double smallest_cell_width = 0;  // m, the w of the plane rule.
+};
+
+// Builds a scene of the settings given, with the equations built. A solid that fails contact::CheckSolid, a
+// size that the settings do not allow or a count that is not a whole number of cells is kBadInput.
+//
+// Fails: kBadInput        a setting outside its stated range
+//        (others)         the failure of a pressure builder, of the geometry or of the equations
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const ShearChannelSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const PlanarExtensionSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const LiquidBlockInAirSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const SyrupColumnSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const ClosedBoxSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const FloatingCubeSettings& settings
+);
+
+// The plane rule: gives 0 for a distance within kSolidPlaneTolerance x `smallest_cell_width` of 0, else the distance.
+//
+// Why: a solid plane on a lattice plane of cells that are not a binary fraction (0.04 m with cells of 0.01 m) gives a
+//   distance of about 1e-18 m at its lattice points, and pressure's geometry reads an exact 0 as "on the plane".
+// Units: m.
+// Example: (1e-12, 0.01) gives 0, since 1e-12 <= 1e-9 x 0.01 = 1e-11; (2e-11, 0.01) gives 2e-11.
+inline double SnapSolidDistance(double distance, double smallest_cell_width) {
+  return std::abs(distance) <= kSolidPlaneTolerance * smallest_cell_width ? 0.0 : distance;
+}
+
+// What CheckSolidFacesClosed found wrong.
+enum class SolidFacesProblem : std::uint8_t {
+  kCellCrossed,  // A cell has corners strictly inside and strictly outside the solid: a plane off the lattice.
+  kFaceOpen,  // A face piece whose four corners lie on the solid has an open area above 0.
+  kCellNotSolid,  // A cell whose centre is inside the solid has a content other than kSolid.
+  kBlockingFaceBesideSolid,  // A blocking-material face has the solid's cell at one end.
+  kUnknownSolid,  // `solid_id` is not the id of a solid of the scene.
+};
+
+// The first problem of CheckSolidFacesClosed, and where.
+struct SolidFacesFailure {
+  SolidFacesProblem problem = SolidFacesProblem::kCellCrossed;
+  std::uint32_t place = grid::kNoIndex;  // The cell place, or the face place of the problem.
+};
+
+// Checks that pressure's geometry of `scene` treats the solid `solid_id` as the plane rule says, before a test runs on
+// it: no cell is crossed by the solid (its corners, snapped, are not of both signs strictly), every face piece whose
+// four corners lie on the solid is closed (open area 0), every cell whose centre is inside the solid is kSolid, and no
+// blocking-material face of the scene has such a cell at an end. The distances are those of the solid alone,
+// ComputeDistanceToSolid at its start pose snapped by SnapSolidDistance.
+//
+// Order: the cells in ascending cell place (a crossed cell before a cell that is not solid, cell by cell), then the
+// face
+//   pieces in ascending face place, then the blocking faces in order; the first problem is returned.
+// Fails: kUnknownSolid (place kNoIndex) when `solid_id` is not the id of a solid of the scene; else the first problem.
+std::expected<void, SolidFacesFailure> CheckSolidFacesClosed(const ViscousScene& scene, std::uint32_t solid_id);
+
+}  // namespace fluidity::viscosity::testing

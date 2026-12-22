@@ -1,0 +1,791 @@
+#include "fluidity/viscosity/testing/viscosity_scenes.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/axis.h"
+#include "fluidity/base/mat3.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/contact/contact_error.h"
+#include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/cell_corners.h"
+#include "fluidity/grid/grid_error.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/testing/grid_support.h"
+#include "fluidity/pressure/failure_mapping.h"
+#include "fluidity/pressure/geometry_snapshot.h"
+#include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/liquid_surface.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
+
+namespace fluidity::viscosity::testing {
+namespace {
+
+// A solid that stays where it is: no linear and no angular velocity.
+constexpr contact::SolidMotion kNoMotion = {};
+
+constexpr double kInfinity = std::numeric_limits<double>::infinity();
+constexpr double kBaseThickness = 0.25;  // m, the shear channel's base box.
+constexpr double kWholeCellTolerance = 1e-9;  // Cell widths: how far a length may be from a whole number of cells.
+
+using SceneResult = std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure>;
+
+std::unexpected<pressure::PressureFailure> BuildBadInput() {
+  return std::unexpected(pressure::PressureFailure{.error = pressure::PressureError::kBadInput});
+}
+
+// What pressure's builder reads as the context of both solid functions: the solids, for the distance, and the given
+// velocity of the faces the scene sets, for the solid normal velocity.
+struct SolidFunctionsContext {
+  std::span<const contact::Solid> solids;
+  double smallest_cell_width = 0;  // m.
+  pressure::SolidNormalVelocityFunction given_velocity = nullptr;  // Null: every solid at rest.
+  const void* given_velocity_context = nullptr;
+};
+
+// The distance to the solids written into the geometry: the smallest ComputeDistanceToSolid over every solid at its
+// start pose (the domain box counts its closed sides only), snapped to 0 within the plane tolerance.
+double ComputeSceneSolidDistance(Vec3 position, const void* context) {
+  const SolidFunctionsContext& functions = *static_cast<const SolidFunctionsContext*>(context);
+  double nearest_distance = kInfinity;
+  for (const contact::Solid& solid : functions.solids) {
+    const double distance = contact::ComputeDistanceToSolid(solid, solid.pose_at_step_start, position).distance;
+    nearest_distance = std::min(nearest_distance, distance);
+  }
+  return SnapSolidDistance(nearest_distance, functions.smallest_cell_width);
+}
+
+// The solid velocity along +axis at a face: the scene's given velocity there, or 0.
+double ComputeSceneSolidVelocity(Vec3 face_position, Axis axis, const void* context) {
+  const SolidFunctionsContext& functions = *static_cast<const SolidFunctionsContext*>(context);
+  if (functions.given_velocity == nullptr) {
+    return 0.0;
+  }
+  return functions.given_velocity(face_position, axis, functions.given_velocity_context);
+}
+
+// The distance to the liquid surface of a scene whose liquid fills the grid: below 0 everywhere.
+double ComputeDistanceInsideLiquid(Vec3 /*position*/, const void* /*context*/) {
+  return -1.0;
+}
+
+// z - height: the surface of liquid that fills the grid up to the z coordinate (m) behind `context`.
+double ComputeDistanceBelowHeight(Vec3 position, const void* context) {
+  return position.z - *static_cast<const double*>(context);
+}
+
+// The cube of liquid [low, high]^3 (m, lattice values).
+struct LiquidCube {
+  double low = 0;
+  double high = 0;
+};
+
+// Negative inside the cube, 0 on its faces: the largest of the distances beyond each face, written as a difference of
+// a coordinate and a lattice value, so a position on a face gives exactly 0.
+double ComputeDistanceToLiquidCube(Vec3 position, const void* context) {
+  const LiquidCube& cube = *static_cast<const LiquidCube*>(context);
+  const double along_x = std::max(cube.low - position.x, position.x - cube.high);
+  const double along_y = std::max(cube.low - position.y, position.y - cube.high);
+  const double along_z = std::max(cube.low - position.z, position.z - cube.high);
+  return std::max({along_x, along_y, along_z});
+}
+
+// The given velocity of a shear channel's x ends: `profile` at the height of a face at either end, 0 elsewhere.
+struct ShearEnds {
+  const std::function<double(double)>* profile = nullptr;
+  double low_end_x = 0;  // m.
+  double high_end_x = 0;  // m.
+  double tolerance = 0;  // m.
+};
+
+double ComputeShearEndVelocity(Vec3 face_position, Axis axis, const void* context) {
+  const ShearEnds& ends = *static_cast<const ShearEnds*>(context);
+  if (axis != Axis::kX || ends.profile == nullptr || !*ends.profile) {
+    return 0.0;
+  }
+  const bool is_at_end = std::abs(face_position.x - ends.low_end_x) <= ends.tolerance
+      || std::abs(face_position.x - ends.high_end_x) <= ends.tolerance;
+  return is_at_end ? (*ends.profile)(face_position.z) : 0.0;
+}
+
+// The given velocity of the planar extension's box sides: the normal component of u = (x - 0.5, 0, 0.5 - z) on a face
+// on a side of the box, 0 on every other face.
+struct ExtensionBox {
+  Vec3 high_corner{};  // m; the low corner is the origin.
+  double tolerance = 0;  // m.
+};
+
+double ComputeExtensionVelocity(Vec3 face_position, Axis axis, const void* context) {
+  const ExtensionBox& box = *static_cast<const ExtensionBox*>(context);
+  const auto is_on_side = [&box](double coordinate, double high_coordinate) {
+    return std::abs(coordinate) <= box.tolerance || std::abs(coordinate - high_coordinate) <= box.tolerance;
+  };
+  if (axis == Axis::kX && is_on_side(face_position.x, box.high_corner.x)) {
+    return face_position.x - 0.5;
+  }
+  if (axis == Axis::kZ && is_on_side(face_position.z, box.high_corner.z)) {
+    return 0.5 - face_position.z;
+  }
+  return 0.0;
+}
+
+// Everything the one assembly needs: the grid, the solids and what the liquid is.
+struct SceneParts {
+  grid::TestGrid test_grid;
+  std::vector<contact::Solid> solids;
+  std::vector<double> solid_slip_length;
+  std::vector<pressure::FreeSolidInertia> free_solids;
+  pressure::SurfaceDistanceFunction distance_to_surface = nullptr;
+  const void* surface_context = nullptr;
+  pressure::SolidNormalVelocityFunction given_velocity = nullptr;  // Null: every solid at rest.
+  const void* given_velocity_context = nullptr;
+  double density = 0;  // kg/m3.
+  std::function<double(Vec3 cell_centre)> viscosity_at;  // Pa s, asked at the centre of each cell of content kLiquid.
+  double step_duration = 0;  // s.
+  double gravity = 0;  // m/s2.
+};
+
+// The buffer limits of a scene: its blocks, its size levels, and the viscous arrays.
+pressure::BufferSizes
+BuildViscousBufferSizes(const grid::StaggeredGrid& staggered_grid, std::uint8_t size_level_count) {
+  const std::uint32_t block_count = staggered_grid.counts().cell_blocks;
+  return {
+      .max_cells = block_count * 64,
+      .max_face_pieces = block_count * 240,
+      .max_corners = block_count * 125,
+      .max_air_pockets = 8,
+      .max_free_solids = 3,
+      .max_free_solid_pushes = 64,
+      .has_viscous_ingredient = true,
+      .size_level_count = size_level_count,
+  };
+}
+
+// The one assembly of every scene, as pressure's BuildEquationSceneFromFunctions assembles an equation scene but
+// with viscous buffers. Steps: 1 check the step and the solids  2 the distance fields  3 the buffers, the geometry and
+// the arrays  4 fill the density, the velocity before pressure and the free solids  5 read the viscosity of each cell
+// 6 build the equations.
+SceneResult BuildAssembledScene(SceneParts parts) {
+  // Step 1.
+  if (!(parts.step_duration > 0.0) || !std::isfinite(parts.step_duration)) {
+    return BuildBadInput();
+  }
+  for (const contact::Solid& solid : parts.solids) {
+    if (contact::CheckSolid(solid, parts.step_duration) != contact::ContactError::kNone) {
+      return BuildBadInput();
+    }
+  }
+  const grid::GridTables tables = parts.test_grid.grid.tables(RunOn::kCpu);
+  const std::uint8_t size_level_count = tables.frame.size_level_count;
+  const double smallest_cell_width =
+      grid::ComputeCellWidth(tables.frame, static_cast<grid::SizeLevel>(size_level_count - 1));
+  const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  const std::size_t cell_place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+
+  // Step 2.
+  auto scene = std::make_unique<ViscousScene>();
+  scene->solids = std::move(parts.solids);
+  scene->solid_slip_length = std::move(parts.solid_slip_length);
+  scene->step_duration = parts.step_duration;
+  scene->gravity = parts.gravity;
+  scene->smallest_cell_width = smallest_cell_width;
+  const SolidFunctionsContext solid_functions = {
+      .solids = scene->solids,
+      .smallest_cell_width = smallest_cell_width,
+      .given_velocity = parts.given_velocity,
+      .given_velocity_context = parts.given_velocity_context,
+  };
+  auto pressure_scene_owner = std::make_unique<pressure::EquationScene>(std::move(parts.test_grid));
+  scene->pressure_scene = std::move(pressure_scene_owner);
+  pressure::EquationScene& pressure_scene = *scene->pressure_scene;
+  const grid::StaggeredGrid& staggered_grid = pressure_scene.test_grid.grid;
+  auto surface =
+      pressure::BuildSurfaceFromFunction(staggered_grid, parts.distance_to_surface, parts.surface_context, 0.0);
+  if (!surface.has_value()) {
+    return std::unexpected(pressure::ToPressureFailure(surface.error()));
+  }
+  pressure_scene.surface = std::move(*surface);
+  auto solid = pressure::BuildSolidFromFunction(
+      staggered_grid,
+      ComputeSceneSolidDistance,
+      ComputeSceneSolidVelocity,
+      &solid_functions
+  );
+  if (!solid.has_value()) {
+    return std::unexpected(pressure::ToPressureFailure(solid.error()));
+  }
+  pressure_scene.solid = std::move(*solid);
+
+  // Step 3: the buffers carry the cell eighths and face piece centres that viscosity reads, which pressure's own
+  // builder of this scene (BuildEquationSceneFromFunctions) does not ask for.
+  std::expected<pressure::PressureBuffersHeld, pressure::PressureFailure> held =
+      pressure::BuildHeldPressureBuffers(BuildViscousBufferSizes(staggered_grid, size_level_count), RunOn::kCpu);
+  if (!held.has_value()) {
+    return std::unexpected(held.error());
+  }
+  pressure_scene.held = std::move(*held);
+  const pressure::LiquidSurfaceInputs surface_inputs = {
+      .grid = &staggered_grid,
+      .blocks = staggered_grid.all_blocks(),
+      .distance_to_surface = pressure_scene.surface.distances(),
+      .solids = pressure_scene.solid.coverage(),
+      .step_start_time = 0.0,
+      .step_duration = scene->step_duration,
+      .has_viscous_ingredient = true,
+      .step_try = pressure::kEquationStepTry,
+  };
+  const std::expected<pressure::GeometrySnapshot, pressure::PressureFailure> geometry =
+      pressure::FindLiquidSurface(surface_inputs, *pressure_scene.held.buffers);
+  if (!geometry.has_value()) {
+    return std::unexpected(geometry.error());
+  }
+  pressure_scene.geometry = *geometry;
+  auto arrays = pressure::BuildEquationSceneArrays(staggered_grid);
+  if (!arrays.has_value()) {
+    return std::unexpected(pressure::ToPressureFailure(arrays.error()));
+  }
+  pressure_scene.arrays = std::move(*arrays);
+
+  // Step 4: the velocity before pressure is 0 except at a given face, where it equals the solid normal velocity.
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece) {
+      pressure_scene.arrays.velocity_before_pressure.data()[place] =
+          ComputeSceneSolidVelocity(grid::ComputeFacePosition(tables, face), grid::ToAxis(face), &solid_functions);
+    }
+  }
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    pressure_scene.arrays.mixture_density.data()[place] = parts.density;
+  }
+  pressure_scene.arrays.lightest_density = parts.density;
+  pressure_scene.arrays.free_solids = std::move(parts.free_solids);
+
+  // Step 5.
+  scene->cell_viscosity.assign(cell_place_count, 0.0);
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
+    if (grid::ComputeIsActiveCellPlace(tables, cell)
+        && pressure_scene.geometry.cells->data()[place].content == pressure::CellContent::kLiquid) {
+      scene->cell_viscosity[place] = parts.viscosity_at(grid::ComputeCellCenter(tables, cell));
+    }
+  }
+
+  // Step 6.
+  pressure::EquationInputs inputs = pressure_scene.inputs();
+  inputs.blocking_material_faces = std::span<const pressure::BlockingMaterialFace>(scene->blocking_faces);
+  const std::expected<pressure::PressureEquations, pressure::PressureFailure> equations =
+      pressure::BuildPressureEquations(inputs, *pressure_scene.held.buffers);
+  if (!equations.has_value()) {
+    return std::unexpected(equations.error());
+  }
+  scene->equations = *equations;
+  return scene;
+}
+
+// Counts of cells at the small size on each axis.
+struct GridCells {
+  int x = 0;
+  int y = 0;
+  int z = 0;
+};
+
+// A grid builder's result with the failure mapped to a pressure failure.
+std::expected<grid::TestGrid, pressure::PressureFailure> ToPressureResult(
+    std::expected<grid::TestGrid, grid::GridFailure> built
+) {
+  if (!built.has_value()) {
+    return std::unexpected(pressure::ToPressureFailure(built.error()));
+  }
+  return std::move(*built);
+}
+
+// Builds the grid of a layout. kSameSize: `cells` cells of `small_width` m from the origin. kSizeChange: cells of
+// 2 `small_width` m, half as many on each axis (each count even), the big cells whose centre lies in `split_box`
+// replaced by their 8 small cells.
+std::expected<grid::TestGrid, pressure::PressureFailure>
+BuildLayoutGrid(SceneLayout layout, double small_width, GridCells cells, contact::DomainBox split_box) {
+  if (layout == SceneLayout::kSameSize) {
+    return ToPressureResult(
+        pressure::BuildBoxGrid(RunOn::kCpu, {}, small_width, {.x = cells.x, .y = cells.y, .z = cells.z})
+    );
+  }
+  const bool is_every_count_even = cells.x % 2 == 0 && cells.y % 2 == 0 && cells.z % 2 == 0;
+  if (!is_every_count_even) {
+    return BuildBadInput();
+  }
+  return ToPressureResult(
+      pressure::BuildTwoLevelGrid(
+          RunOn::kCpu,
+          {},
+          small_width,
+          {.x = cells.x / 2, .y = cells.y / 2, .z = cells.z / 2},
+          split_box
+      )
+  );
+}
+
+// The far corner of a box of `cells` cells of `small_width` m from the origin: the product the grid's corners use.
+Vec3 ToBoxCorner(GridCells cells, double small_width) {
+  return {
+      .x = static_cast<double>(cells.x) * small_width,
+      .y = static_cast<double>(cells.y) * small_width,
+      .z = static_cast<double>(cells.z) * small_width,
+  };
+}
+
+// A size change puts the change on a cell plane of both sizes only when n is a multiple of 4.
+bool IsSizeChangeAllowed(SceneLayout layout, int n) {
+  return layout == SceneLayout::kSameSize || n % 4 == 0;
+}
+
+contact::Solid BuildDomainSolid(Vec3 high_corner, contact::ClosedSides closed) {
+  return contact::ToSolid(contact::DomainBox{.low_corner = {}, .high_corner = high_corner, .closed = closed}, 1);
+}
+
+constexpr contact::ClosedSides kAllSidesClosed = {
+    .left = true,
+    .right = true,
+    .front = true,
+    .back = true,
+    .bottom = true,
+    .top = true,
+};
+
+// The number of whole cells of `cell_width` in `length`, or -1 when `length` is not a whole number of them (within
+// kWholeCellTolerance cell widths) or is not above 0.
+int ComputeWholeCellCount(double length, double cell_width) {
+  const double count = std::round(length / cell_width);
+  const bool is_whole = count >= 1.0 && std::abs((count * cell_width) - length) <= kWholeCellTolerance * cell_width;
+  return is_whole ? static_cast<int>(count) : -1;
+}
+
+}  // namespace
+
+SceneResult BuildViscousScene(const ShearChannelSettings& settings) {
+  const bool is_valid =
+      settings.n >= 2 && IsSizeChangeAllowed(settings.layout, settings.n) && settings.ratio > 0.0 && settings.dt > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const double small_width = 1.0 / settings.n;
+  const int across_cells = settings.layout == SceneLayout::kSameSize ? 2 : 4;
+  const GridCells cells = {.x = across_cells, .y = across_cells, .z = settings.n};
+  const Vec3 high_corner = ToBoxCorner(cells, small_width);
+  // The size change lies at z 0.5: big cells above, small cells below.
+  const contact::DomainBox split_box = {
+      .low_corner = {},
+      .high_corner = {.x = high_corner.x, .y = high_corner.y, .z = 0.5},
+  };
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(settings.layout, small_width, cells, split_box);
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+
+  // Solids: the domain box (x and y sides closed), the fixed base below z 0, the driven plate at the top.
+  const contact::ClosedSides sides_across = {
+      .left = true,
+      .right = true,
+      .front = true,
+      .back = true,
+      .bottom = false,
+      .top = false,
+  };
+  const contact::Box base = {
+      .center = {.x = 0.5 * high_corner.x, .y = 0.5 * high_corner.y, .z = -0.5 * kBaseThickness},
+      .axes = kIdentity,
+      .half_size = {.x = high_corner.x, .y = high_corner.y, .z = 0.5 * kBaseThickness},
+  };
+  const contact::FlatSolid plate = {
+      .point_on_surface = {.x = 0.5 * high_corner.x, .y = 0.5 * high_corner.y, .z = high_corner.z},
+      .normal_out_of_solid = {.x = 0.0, .y = 0.0, .z = -1.0},
+  };
+  const contact::SolidMotion plate_motion = {.linear_velocity = {.x = settings.top_speed, .y = 0.0, .z = 0.0}};
+  contact::Solid plate_solid = contact::ToSolid(plate, plate_motion, 3);
+  plate_solid.reports_reaction = true;
+
+  const ShearEnds ends = {
+      .profile = &settings.profile,
+      .low_end_x = 0.0,
+      .high_end_x = high_corner.x,
+      .tolerance = 0.5 * small_width,
+  };
+  const double viscosity_above = settings.ratio;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(high_corner, sides_across), contact::ToSolid(base, kNoMotion, 2), plate_solid},
+      .solid_slip_length = {kInfinity, settings.base_slip_length, settings.plate_slip_length},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceInsideLiquid,
+      .surface_context = nullptr,
+      .given_velocity = ComputeShearEndVelocity,
+      .given_velocity_context = &ends,
+      .density = 1000.0,
+      .viscosity_at =
+          [viscosity_above](Vec3 cell_centre) {
+            return cell_centre.z < 0.5 ? 1.0 : viscosity_above;
+          },
+      .step_duration = settings.dt,
+      .gravity = 0.0,
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+SceneResult BuildViscousScene(const PlanarExtensionSettings& settings) {
+  const bool is_valid =
+      settings.n >= 2 && IsSizeChangeAllowed(settings.layout, settings.n) && settings.ratio > 0.0 && settings.dt > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const double small_width = 1.0 / settings.n;
+  const int across_cells = settings.layout == SceneLayout::kSameSize ? 2 : 4;
+  const GridCells cells = {.x = settings.n, .y = across_cells, .z = settings.n};
+  const Vec3 high_corner = ToBoxCorner(cells, small_width);
+  // The size change lies at x 0.5: small cells below, big cells above.
+  const contact::DomainBox split_box = {
+      .low_corner = {},
+      .high_corner = {.x = 0.5, .y = high_corner.y, .z = high_corner.z},
+  };
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(settings.layout, small_width, cells, split_box);
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  const ExtensionBox box = {.high_corner = high_corner, .tolerance = 0.5 * small_width};
+  const double viscosity_above = settings.ratio;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(high_corner, kAllSidesClosed)},
+      .solid_slip_length = {kInfinity},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceInsideLiquid,
+      .surface_context = nullptr,
+      .given_velocity = ComputeExtensionVelocity,
+      .given_velocity_context = &box,
+      .density = 1000.0,
+      .viscosity_at =
+          [viscosity_above](Vec3 cell_centre) {
+            return cell_centre.x < 0.5 ? 1.0 : viscosity_above;
+          },
+      .step_duration = settings.dt,
+      .gravity = 0.0,
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+SceneResult BuildViscousScene(const LiquidBlockInAirSettings& settings) {
+  const bool is_valid = settings.n >= 5 && IsSizeChangeAllowed(settings.layout, settings.n) && settings.dt > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const double small_width = 1.0 / settings.n;
+  const GridCells cells = {.x = settings.n, .y = settings.n, .z = settings.n};
+  const Vec3 high_corner = ToBoxCorner(cells, small_width);
+  const contact::DomainBox split_box = {
+      .low_corner = {},
+      .high_corner = {.x = high_corner.x, .y = high_corner.y, .z = 0.5},
+  };
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(settings.layout, small_width, cells, split_box);
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  // The liquid cube [2/n, 1 - 2/n]^3, on the lattice planes of both layouts.
+  const LiquidCube liquid = {.low = 2.0 * small_width, .high = static_cast<double>(settings.n - 2) * small_width};
+  std::vector<contact::Solid> solids = {BuildDomainSolid(high_corner, kAllSidesClosed)};
+  std::vector<double> slip_length = {kInfinity};
+  for (const contact::Box& box : settings.solids) {
+    contact::Solid free_box = contact::ToSolid(box, kNoMotion, static_cast<std::uint32_t>(solids.size() + 1));
+    free_box.reports_reaction = true;
+    solids.push_back(free_box);
+    slip_length.push_back(0.0);
+  }
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = std::move(solids),
+      .solid_slip_length = std::move(slip_length),
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceToLiquidCube,
+      .surface_context = &liquid,
+      .given_velocity = nullptr,
+      .given_velocity_context = nullptr,
+      .density = 1000.0,
+      .viscosity_at =
+          [](Vec3 /*cell_centre*/) {
+            return 1.0;
+          },
+      .step_duration = settings.dt,
+      .gravity = 0.0,
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+SceneResult BuildViscousScene(const SyrupColumnSettings& settings) {
+  const bool is_valid = settings.cell_width > 0.0 && std::isfinite(settings.cell_width) && settings.viscosity > 0.0
+      && settings.density > 0.0 && settings.dt > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const int across_cells = ComputeWholeCellCount(0.1, settings.cell_width);
+  const int high_cells = ComputeWholeCellCount(0.2, settings.cell_width);
+  if (across_cells < 0 || high_cells < 0) {
+    return BuildBadInput();
+  }
+  const GridCells cells = {.x = across_cells, .y = across_cells, .z = high_cells};
+  const Vec3 high_corner = ToBoxCorner(cells, settings.cell_width);
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, settings.cell_width, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  // The domain box closes its sides and bottom; the top is open to the air.
+  const contact::ClosedSides open_top = {
+      .left = true,
+      .right = true,
+      .front = true,
+      .back = true,
+      .bottom = true,
+      .top = false,
+  };
+  const double surface_height = settings.surface_height;
+  const double viscosity = settings.viscosity;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(high_corner, open_top)},
+      .solid_slip_length = {0.0},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceBelowHeight,
+      .surface_context = &surface_height,
+      .given_velocity = nullptr,
+      .given_velocity_context = nullptr,
+      .density = settings.density,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = settings.dt,
+      .gravity = settings.gravity,
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+SceneResult BuildViscousScene(const ClosedBoxSettings& settings) {
+  const bool is_valid = settings.n >= 1 && settings.w > 0.0 && std::isfinite(settings.w) && settings.density > 0.0
+      && settings.viscosity > 0.0 && settings.dt > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const GridCells cells = {.x = settings.n, .y = settings.n, .z = settings.n};
+  const Vec3 high_corner = ToBoxCorner(cells, settings.w);
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, settings.w, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  const double viscosity = settings.viscosity;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(high_corner, kAllSidesClosed)},
+      .solid_slip_length = {0.0},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceInsideLiquid,
+      .surface_context = nullptr,
+      .given_velocity = nullptr,
+      .given_velocity_context = nullptr,
+      .density = settings.density,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = settings.dt,
+      .gravity = 0.0,
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
+  const bool is_valid = settings.w > 0.0 && std::isfinite(settings.w) && settings.viscosity > 0.0
+      && settings.densities.liquid > 0.0 && settings.densities.cube > 0.0 && settings.cube.side > 0.0
+      && settings.dt > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const GridCells cells = {
+      .x = ComputeWholeCellCount(settings.domain.x, settings.w),
+      .y = ComputeWholeCellCount(settings.domain.y, settings.w),
+      .z = ComputeWholeCellCount(settings.domain.z, settings.w),
+  };
+  if (cells.x < 0 || cells.y < 0 || cells.z < 0) {
+    return BuildBadInput();
+  }
+  const Vec3 high_corner = ToBoxCorner(cells, settings.w);
+  const double half_side = 0.5 * settings.cube.side;
+  const Vec3 centre = settings.cube.centre;
+  const bool is_cube_inside = centre.x - half_side > 0.0 && centre.x + half_side < high_corner.x
+      && centre.y - half_side > 0.0 && centre.y + half_side < high_corner.y && centre.z - half_side > 0.0
+      && centre.z + half_side < high_corner.z;
+  if (!is_cube_inside) {
+    return BuildBadInput();
+  }
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, settings.w, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  const contact::Box cube = {
+      .center = centre,
+      .axes = kIdentity,
+      .half_size = {.x = half_side, .y = half_side, .z = half_side},
+  };
+  contact::Solid cube_solid = contact::ToSolid(cube, kNoMotion, 2);
+  cube_solid.reports_reaction = true;
+  // A uniform cube: the mass is density x volume, and the inertia m side^2 / 6 is the same about every axis.
+  const double cube_mass = settings.densities.cube * settings.cube.side * settings.cube.side * settings.cube.side;
+  const double cube_inertia = cube_mass * settings.cube.side * settings.cube.side / 6.0;
+  const pressure::FreeSolidInertia cube_inertia_record = {
+      .mass = cube_mass,
+      .inertia_at_start = {
+          .xx = cube_inertia,
+          .xy = 0.0,
+          .xz = 0.0,
+          .yx = 0.0,
+          .yy = cube_inertia,
+          .yz = 0.0,
+          .zx = 0.0,
+          .zy = 0.0,
+          .zz = cube_inertia,
+      },
+  };
+  const double viscosity = settings.viscosity;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(high_corner, kAllSidesClosed), cube_solid},
+      .solid_slip_length = {0.0, 0.0},
+      .free_solids = {cube_inertia_record},
+      .distance_to_surface = ComputeDistanceInsideLiquid,
+      .surface_context = nullptr,
+      .given_velocity = nullptr,
+      .given_velocity_context = nullptr,
+      .density = settings.densities.liquid,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = settings.dt,
+      .gravity = settings.gravity,
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+// One pass per kind of problem, in the order the header gives.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): one branch per problem the function reports.
+std::expected<void, SolidFacesFailure> CheckSolidFacesClosed(const ViscousScene& scene, std::uint32_t solid_id) {
+  const auto found = std::ranges::find_if(scene.solids, [solid_id](const contact::Solid& solid) {
+    return solid.solid_id == solid_id;
+  });
+  if (found == scene.solids.end()) {
+    return std::unexpected(SolidFacesFailure{.problem = SolidFacesProblem::kUnknownSolid});
+  }
+  const contact::Solid& solid = *found;
+  const grid::GridTables tables = scene.pressure_scene->test_grid.grid.tables(RunOn::kCpu);
+  const pressure::GeometrySnapshot& geometry = scene.pressure_scene->geometry;
+  // The distance to this solid alone at a position, snapped by the plane rule.
+  const auto compute_snapped_distance = [&solid, &scene](Vec3 position) {
+    const double distance = contact::ComputeDistanceToSolid(solid, solid.pose_at_step_start, position).distance;
+    return SnapSolidDistance(distance, scene.smallest_cell_width);
+  };
+  const std::size_t cell_place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+
+  // Cells: none crossed by the solid, and each one inside it solid.
+  std::vector<bool> is_inside_solid(cell_place_count, false);
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
+      continue;
+    }
+    bool has_corner_inside = false;
+    bool has_corner_outside = false;
+    for (const grid::CornerPlaceIndex corner : grid::FindCornerPlaces(tables, cell).corners) {
+      const double distance = compute_snapped_distance(grid::ComputeCornerPosition(tables, corner));
+      has_corner_inside = has_corner_inside || distance < 0.0;
+      has_corner_outside = has_corner_outside || distance > 0.0;
+    }
+    if (has_corner_inside && has_corner_outside) {
+      return std::unexpected(
+          SolidFacesFailure{
+              .problem = SolidFacesProblem::kCellCrossed,
+              .place = static_cast<std::uint32_t>(place),
+          }
+      );
+    }
+    is_inside_solid[place] = compute_snapped_distance(grid::ComputeCellCenter(tables, cell)) < 0.0;
+    if (is_inside_solid[place] && geometry.cells->data()[place].content != pressure::CellContent::kSolid) {
+      return std::unexpected(
+          SolidFacesFailure{
+              .problem = SolidFacesProblem::kCellNotSolid,
+              .place = static_cast<std::uint32_t>(place),
+          }
+      );
+    }
+  }
+
+  // Face pieces: every one with its four corners on the solid is closed.
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece) {
+      continue;
+    }
+    bool is_on_solid = true;
+    for (const grid::CornerPlaceIndex corner : grid::FindCornerPlaces(tables, face).corners) {
+      is_on_solid = is_on_solid && compute_snapped_distance(grid::ComputeCornerPosition(tables, corner)) == 0.0;
+    }
+    if (is_on_solid && geometry.face_pieces->data()[place].open_area > 0.0) {
+      return std::unexpected(
+          SolidFacesFailure{
+              .problem = SolidFacesProblem::kFaceOpen,
+              .place = static_cast<std::uint32_t>(place),
+          }
+      );
+    }
+  }
+
+  // Blocking-material faces: none beside a cell of the solid.
+  for (const pressure::BlockingMaterialFace& blocking_face : scene.blocking_faces) {
+    const grid::FacePlaceIndex face = blocking_face.face_piece_index;
+    const std::array<grid::CellPlaceIndex, 2> ends = {
+        grid::FindCellLow(tables, face),
+        grid::FindCellHigh(tables, face),
+    };
+    for (const grid::CellPlaceIndex end : ends) {
+      if (end.value != grid::kNoIndex && is_inside_solid[end.value]) {
+        return std::unexpected(
+            SolidFacesFailure{
+                .problem = SolidFacesProblem::kBlockingFaceBesideSolid,
+                .place = face.value,
+            }
+        );
+      }
+    }
+  }
+  return {};
+}
+
+}  // namespace fluidity::viscosity::testing
