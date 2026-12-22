@@ -208,15 +208,26 @@ std::uint64_t ComputeTableBytes(const std::vector<MemoryEstimateEntry>& estimate
   return table_bytes;
 }
 
-TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsNearOnePointOneGigabytes) {
-  // Design 06 section 6, the syrup scene: 0.5 million cells (7,813 blocks of 64), about 3 million rate points and 13
-  // million coefficients. The face count follows the block rule, 240 faces a block, which is 3.75 a cell where the
-  // design's sizing text takes 3 (1.5 million faces) and eight face vectors; this list has nine, face inertia among
-  // them. The arrays of the table sum to 1.13 GB, 4 percent above the design's 1.09 GB. The sum buffers and the order
-  // buffers, which the sizing text does not count, add the rest: the order buffers hold one 6-byte item for each of
-  // the 13 million coefficients, 78 MB.
+TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
+  // Design 06 section 6, the syrup scene: 0.5 million cells, about 3 million rate points and 13 million coefficients,
+  // on the GPU, with one solid. The block rule gives 7,813 blocks, so 500,032 cell places and 1,875,120 face places
+  // (240 a block, 3.75 a cell). The design's sizing sentence takes 3 faces a cell and eight face vectors and counts
+  // neither the sum buffers nor the order buffers, which is why it says 1.09 GB; the arrays below are the 1.13 GB the
+  // table sums to, and the full figure is 1.21 GB.
+  //
+  // The table (bytes):
+  //   cell arrays, 68 doubles a cell (1 viscosity + 3 vectors + 64 kept)  500,032 x 8 x 68       272,017,408
+  //   rate points 40 + rates 8 + solid index 4 + solid coefficients 48    3,000,000 x 100        300,000,000
+  //   coefficients and point uses, 16 each                                13,000,000 x 32        416,000,000
+  //   nine face vectors, 8 each                                           1,875,120 x 72         135,008,640
+  //   first use of face, 4 each                                           1,875,121 x 4            7,500,484
+  //   push partials (7,813 x 1 x 6), push on solids and its CPU copy      (46,878 + 6 + 6) x 8       375,120
+  //   sum                                                                                        1,130,901,652
+  // Beyond the table: the status record (40), the sum buffers (14 x 7,813 + 128 = 109,510) and the order buffers
+  // (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,646 bytes, 1,209,015,298 unrounded. Each piece rounds up to 256
+  // bytes, which gives 1,209,017,344. On the CPU the order buffers take 4 bytes an item: 1,182,911,488.
   constexpr std::int64_t kBlockCount = 7813;
-  const ViscosityBufferSettings settings = {
+  ViscosityBufferSettings settings = {
       .run_on = RunOn::kGpu,
       .max_face_count = kBlockCount * 240,
       .max_cell_count = kBlockCount * 64,
@@ -229,17 +240,30 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsNearOnePointOneGigabytes) 
       .max_solids = 1,
   };
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
-  const std::uint64_t table_bytes = ComputeTableBytes(estimate);
-  EXPECT_GT(static_cast<double>(table_bytes), 1.09e9 * 0.95);
-  EXPECT_LT(static_cast<double>(table_bytes), 1.09e9 * 1.05);
-  const auto bytes = static_cast<double>(ComputeViscosityBufferBytes(settings));
-  EXPECT_GT(bytes, static_cast<double>(table_bytes));
-  EXPECT_LT(bytes, 1.25e9);
+  EXPECT_EQ(ComputeTableBytes(estimate), 1130901652U);
+  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1209017344U);
+  settings.run_on = RunOn::kCpu;
+  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1182911488U);
 
   // The kept directions and responses are 512 bytes a cell of it: 32 + 32 vectors of 8 bytes.
   const MemoryEstimateEntry* const kept = FindEntry(estimate, "viscosity: kept directions");
   ASSERT_NE(kept, nullptr);
   EXPECT_EQ(kept->given_count * kept->bytes_each * kept->copies * 2U, std::uint64_t{500032} * 512U);
+}
+
+TEST(BuildViscosityMemoryEstimate, MoreCoefficientsThanFaces_SizesTheOrderBuffersByCoefficients) {
+  // 1,500 rate points and 12,000 coefficients against 2,400 faces.
+  for (const RunOn run_on : {RunOn::kCpu, RunOn::kGpu}) {
+    ViscosityBufferSettings settings = BuildTenBlockSettings(run_on);
+    settings.max_rate_point_count = 1500;
+    settings.max_coefficient_count = 12000;
+    const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
+    const MemoryEstimateEntry* const order = FindEntry(estimate, "viscosity: order buffers");
+    ASSERT_NE(order, nullptr);
+    // 4 bytes an item and 8,192 fixed bytes on the CPU; 6 and 4,096 on the GPU.
+    const std::uint64_t expected_bytes = run_on == RunOn::kCpu ? 4U * 12000U + 8192U : 6U * 12000U + 4096U;
+    EXPECT_EQ(order->given_count * order->bytes_each * order->copies, expected_bytes);
+  }
 }
 
 TEST(BuildViscosityMemoryEstimate, BadCounts_GiveNoEntries) {

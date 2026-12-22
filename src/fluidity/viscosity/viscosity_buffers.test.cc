@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <type_traits>
 #include <vector>
 
@@ -13,6 +14,7 @@
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_memory_estimate.h"
@@ -223,11 +225,119 @@ TEST(BuildViscosityBuffers, RunMemoryOneByteShort_IsOutOfMemory) {
   EXPECT_EQ(copy_failed.error().magnitude, 192.0);
 }
 
+// The ten-block settings with 1,500 rate points and 12,000 coefficients (8 for each point): more coefficients than the
+// 2,400 faces, so the order buffers are sized by the coefficients.
+ViscosityBufferSettings BuildManyCoefficientSettings() {
+  ViscosityBufferSettings settings = BuildTenBlockSettings();
+  settings.max_rate_point_count = 1500;
+  settings.max_coefficient_count = std::int64_t{8} * 1500;
+  return settings;
+}
+
+TEST(BuildViscosityBuffers, MoreCoefficientsThanFaces_SizesTheOrderBuffersByCoefficients) {
+  const ViscosityBufferSettings settings = BuildManyCoefficientSettings();
+  const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
+  const std::uint64_t bytes = ComputeViscosityBufferBytes(settings);
+  std::expected<RunMemory, BufferError> block = BuildCpuBlock(bytes);
+  ASSERT_TRUE(block.has_value());
+  std::expected<ViscosityBuffers, ViscosityFailure> built = BuildViscosityBuffers(settings, *block, *block);
+  ASSERT_TRUE(built.has_value());
+  EXPECT_EQ(block->unused_bytes(), 0U);
+  EXPECT_EQ(BuildArrayBytes(built->arrays()), BuildEntryBytes(estimate));
+  // The order buffers are the last array.
+  EXPECT_EQ(BuildArrayBytes(built->arrays()).back(), 4U * 12000U + 8192U);
+
+  // One byte short: the order buffers, the last piece, are asked for 4 x 12,000 + 8,192 bytes, not 4 x 2,400 + 8,192.
+  std::expected<RunMemory, BufferError> short_block = BuildCpuBlock(bytes - 1);
+  ASSERT_TRUE(short_block.has_value());
+  const std::expected<ViscosityBuffers, ViscosityFailure> short_built =
+      BuildViscosityBuffers(settings, *short_block, *short_block);
+  ASSERT_FALSE(short_built.has_value());
+  EXPECT_EQ(short_built.error().error, ViscosityError::kOutOfMemory);
+  EXPECT_EQ(short_built.error().magnitude, 56192.0);
+}
+
+// Builds the ten-block settings in a block that holds exactly the first `missing_index` entries of the estimate and
+// nothing more. The build must fail kOutOfMemory asking for the piece of entry `missing_index`, after taking every byte
+// of the block. An entry of 0 bytes takes no piece, so it cannot be the one that fails and is not checked.
+void CheckBuildFailsAtEntry(std::size_t missing_index) {
+  const ViscosityBufferSettings settings = BuildTenBlockSettings();
+  const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
+  const MemoryEstimateEntry& missing = estimate[missing_index];
+  const std::uint64_t piece_bytes = missing.given_count * missing.bytes_each;
+  if (piece_bytes == 0) {
+    return;
+  }
+  const MemoryCounts no_counts = {};
+  const std::span<const MemoryEstimateEntry> before =
+      std::span<const MemoryEstimateEntry>(estimate).first(missing_index);
+  const std::uint64_t block_bytes = ComputeRunMemoryBytes(before, no_counts, MemoryWhere::kRunOn)
+      + ComputeRunMemoryBytes(before, no_counts, MemoryWhere::kCpu);
+  std::expected<RunMemory, BufferError> block = BuildCpuBlock(block_bytes);
+  ASSERT_TRUE(block.has_value());
+  const std::expected<ViscosityBuffers, ViscosityFailure> built = BuildViscosityBuffers(settings, *block, *block);
+  ASSERT_FALSE(built.has_value()) << missing.name;
+  EXPECT_EQ(built.error().error, ViscosityError::kOutOfMemory) << missing.name;
+  EXPECT_EQ(built.error().magnitude, static_cast<double>(piece_bytes)) << missing.name;
+  EXPECT_EQ(block->handed_out_bytes(), block_bytes) << missing.name;
+}
+
+// The pieces come in the estimate's order: for every entry, a block that holds the entries before it and nothing more
+// fails at that entry.
+TEST(BuildViscosityBuffers, PiecesComeInTheOrderOfTheEstimate) {
+  const std::size_t entry_count = BuildViscosityMemoryEstimate(BuildTenBlockSettings()).size();
+  for (std::size_t missing_index = 0; missing_index < entry_count; ++missing_index) {
+    CheckBuildFailsAtEntry(missing_index);
+  }
+}
+
+// A change to the estimate that the build must see as a disagreement.
+using EstimateChange = void (*)(std::vector<MemoryEstimateEntry>& estimate);
+
+void ApplyNoChange(std::vector<MemoryEstimateEntry>& /*estimate*/) {
+}
+
+// One more item in the first entry: 5,128 bytes, which round to 5,376 where the array took 5,120.
+void ApplyOneItemMore(std::vector<MemoryEstimateEntry>& estimate) {
+  estimate.front().given_count += 1;
+}
+
+void ApplyDroppedEntry(std::vector<MemoryEstimateEntry>& estimate) {
+  estimate.erase(estimate.begin() + 4);
+}
+
+// The error of building the ten-block settings against their estimate changed by `change`, in a block that holds the
+// unchanged estimate; kNone when it builds.
+ViscosityError BuildFromChangedEstimate(EstimateChange change) {
+  const ViscosityBufferSettings settings = BuildTenBlockSettings();
+  std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
+  change(estimate);
+  std::expected<RunMemory, BufferError> block = BuildCpuBlock(ComputeViscosityBufferBytes(settings));
+  EXPECT_TRUE(block.has_value());
+  if (!block.has_value()) {
+    return ViscosityError::kNone;
+  }
+  const std::expected<ViscosityBuffers, ViscosityFailure> built =
+      BuildViscosityBuffersFromEstimate(settings, *block, *block, estimate);
+  return built.has_value() ? ViscosityError::kNone : built.error().error;
+}
+
+TEST(BuildViscosityBuffers, PrivateForm_EstimateMismatch_IsInternalFault) {
+  // The unchanged estimate builds.
+  EXPECT_EQ(BuildFromChangedEstimate(ApplyNoChange), ViscosityError::kNone);
+
+  // An entry that states more than the array holds, and an entry left out, are not what the builder took.
+  const std::vector<EstimateChange> changes = {ApplyOneItemMore, ApplyDroppedEntry};
+  for (const EstimateChange change : changes) {
+    EXPECT_EQ(BuildFromChangedEstimate(change), ViscosityError::kInternalFault);
+  }
+}
+
 // The ten-block settings with one count changed to a value the buffers are not built for.
 std::vector<ViscosityBufferSettings> BuildBadSettings() {
   constexpr std::int64_t kRatePointsPerCell = kMaxRatePointsPerCell;
   constexpr std::int64_t kFacesPerPoint = kMaxFacesPerRatePoint;
-  std::vector<ViscosityBufferSettings> bad_settings(8, BuildTenBlockSettings());
+  std::vector<ViscosityBufferSettings> bad_settings(11, BuildTenBlockSettings());
   bad_settings[0].max_cell_count = 0;
   bad_settings[1].max_cell_count = 65;
   bad_settings[2].max_face_count = 2399;
@@ -236,6 +346,21 @@ std::vector<ViscosityBufferSettings> BuildBadSettings() {
   bad_settings[5].max_rate_point_count = -1;
   bad_settings[6].max_coefficient_count = -1;
   bad_settings[7].max_cell_count = -64;
+  // One cell block above what a grid holds.
+  constexpr std::int64_t kTooManyBlocks = std::int64_t{grid::kMaxCellBlocksLimit} + 1;
+  bad_settings[8].max_cell_count = 64 * kTooManyBlocks;
+  bad_settings[8].max_face_count = 240 * kTooManyBlocks;
+  // 160 million cells (2.5 million blocks) allow 15 rate points a cell, so only the 32-bit index limit stops 2^31 rate
+  // points, and 2^31 coefficients at the largest rate point count that an index holds.
+  constexpr std::int64_t kBlocksOfLargeGrid = 2500000;
+  constexpr std::int64_t kIndexLimit = 2147483648;
+  for (std::size_t index = 9; index <= 10; ++index) {
+    bad_settings[index].max_cell_count = 64 * kBlocksOfLargeGrid;
+    bad_settings[index].max_face_count = 240 * kBlocksOfLargeGrid;
+  }
+  bad_settings[9].max_rate_point_count = kIndexLimit;
+  bad_settings[10].max_rate_point_count = kIndexLimit - 1;
+  bad_settings[10].max_coefficient_count = kIndexLimit;
   return bad_settings;
 }
 

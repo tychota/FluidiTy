@@ -37,9 +37,11 @@
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "fluidity/base/buffer.h"
+#include "fluidity/base/memory_count.h"
 #include "fluidity/base/ordered_sums.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
@@ -53,7 +55,7 @@ namespace fluidity::viscosity {
 // The kept search directions of the outer loop, and as many kept responses: 32 cell vectors each.
 inline constexpr int kKeptDirectionCount = 32;
 
-// Doubles of one sealed gas blob: the same vectors as a cell has, per blob (design 06 section 6, A24).
+// Doubles of one sealed gas blob: 70 (design 06 section 6, A24).
 inline constexpr int kSealedGasBlobVectors = 70;
 
 // Doubles of one material face: 12 vectors (A26).
@@ -94,7 +96,8 @@ struct ViscosityBufferSettings {
 //
 // Method: the sum of ComputeRunMemoryBytes of BuildViscosityMemoryEstimate(settings) for MemoryWhere::kRunOn and for
 //   MemoryWhere::kCpu. The same table as the build.
-// Units: bytes. Any overflow gives the largest 64-bit number.
+// Units: bytes. Any overflow gives the largest 64-bit number. The return type is unsigned, as pressure's
+//   ComputeBufferBytes and the base's ComputeRunMemoryBytes are, so a byte count never reads as negative.
 // Requires: nothing. Settings that BuildViscosityBuffers rejects as kBadInput have no estimate, so the bytes are 0.
 // Fails: never.
 std::uint64_t ComputeViscosityBufferBytes(const ViscosityBufferSettings& settings);
@@ -200,8 +203,12 @@ class ViscosityBuffers {
   }
 
  private:
-  friend std::expected<ViscosityBuffers, ViscosityFailure>
-  BuildViscosityBuffers(const ViscosityBufferSettings& settings, RunMemory& run_memory, RunMemory& cpu_run_memory);
+  friend std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstimate(
+      const ViscosityBufferSettings& settings,
+      RunMemory& run_memory,
+      RunMemory& cpu_run_memory,
+      std::span<const MemoryEstimateEntry> estimate
+  );
 
   explicit ViscosityBuffers(const ViscosityBufferSettings& settings) : settings_(settings) {
   }
@@ -228,7 +235,8 @@ class ViscosityBuffers {
 //                           negative or above kMaxRatePointsPerCell per cell, max_coefficient_count is negative or
 //                           above kMaxFacesPerRatePoint per rate point, or a count above what a 32-bit index holds;
 //                           nothing is taken
-//        kRunOnCallFailed   CheckCanRunOn(settings.run_on) failed; nothing is taken
+//        kRunOnCallFailed   CheckCanRunOn(settings.run_on) failed (nothing is taken), or the write of the status
+//                           record on the GPU failed (the pieces were taken; the caller discards the blocks)
 //        kOutOfMemory       a piece does not fit its block; magnitude = the bytes asked for that piece, before
 //                           rounding. Earlier pieces stay counted in handed_out_bytes(); the caller discards the
 //                           blocks
@@ -237,5 +245,20 @@ class ViscosityBuffers {
 // Read: docs/method-paper/fluidity-method.typ <sec-viscosity>
 std::expected<ViscosityBuffers, ViscosityFailure>
 BuildViscosityBuffers(const ViscosityBufferSettings& settings, RunMemory& run_memory, RunMemory& cpu_run_memory);
+
+// The private form of BuildViscosityBuffers: builds the arrays of `settings` and then checks the bytes taken against
+// `estimate` instead of BuildViscosityMemoryEstimate(settings), so a test can hand it an estimate that disagrees with
+// the builder. It does not check the layout, the counts or CheckCanRunOn: the public form does all three first, and
+// `settings` must pass them.
+//
+// Method: as BuildViscosityBuffers, ending with the check that each block handed out ComputeRunMemoryBytes(estimate,
+//   no counts, where) bytes. When `run_memory` and `cpu_run_memory` are one object, its bytes equal the two sums added.
+// Fails: kOutOfMemory, kRunOnCallFailed as BuildViscosityBuffers; kInternalFault when the bytes differ.
+std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstimate(
+    const ViscosityBufferSettings& settings,
+    RunMemory& run_memory,
+    RunMemory& cpu_run_memory,
+    std::span<const MemoryEstimateEntry> estimate
+);
 
 }  // namespace fluidity::viscosity

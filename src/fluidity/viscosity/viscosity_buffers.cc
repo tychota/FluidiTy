@@ -169,12 +169,22 @@ BuildViscosityBuffers(const ViscosityBufferSettings& settings, RunMemory& run_me
   assert(settings.run_on == run_memory.run_on());
   assert(cpu_run_memory.run_on() == RunOn::kCpu);
 
+  // Step 2: the estimate of these limits, then the build that checks itself against it.
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
+  return BuildViscosityBuffersFromEstimate(settings, run_memory, cpu_run_memory, estimate);
+}
+
+std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstimate(
+    const ViscosityBufferSettings& settings,
+    RunMemory& run_memory,
+    RunMemory& cpu_run_memory,
+    std::span<const MemoryEstimateEntry> estimate
+) {
   const bool one_block_for_both = &run_memory == &cpu_run_memory;
   const std::size_t run_on_bytes_before = run_memory.handed_out_bytes();
   const std::size_t cpu_bytes_before = cpu_run_memory.handed_out_bytes();
 
-  // Step 2: one piece for each array, in the order of the estimate. Counts are as the estimate states them.
+  // Step 3: one piece for each array, in the order of the estimate. Counts are as the estimate states them.
   const auto cells = static_cast<std::uint64_t>(settings.max_cell_count);
   const auto faces = static_cast<std::uint64_t>(settings.max_face_count);
   const auto points = static_cast<std::uint64_t>(settings.max_rate_point_count);
@@ -235,7 +245,8 @@ BuildViscosityBuffers(const ViscosityBufferSettings& settings, RunMemory& run_me
     return std::unexpected(*taker.failure());
   }
 
-  // Step 3: the status record starts with no failure offered. The pieces come zeroed, and no failure key is 0.
+  // Step 4: the status record starts with no failure offered. The pieces come zeroed, and a key of 0 would read as a
+  // failure, so the record is written with kNoFailureKey.
   if (is_gpu_run) {
     const ViscosityStatusRecord no_failure = {};
     const std::expected<void, BufferError> written = WriteBuffer<ViscosityStatusRecord>(
@@ -247,7 +258,7 @@ BuildViscosityBuffers(const ViscosityBufferSettings& settings, RunMemory& run_me
     }
   }
 
-  // Step 4: every array of the estimate was built, and each block handed out what the estimate says for its `where`.
+  // Step 5: every array of the estimate was built, and each block handed out what the estimate says for its `where`.
   // The two sums are added when one block serves both, as in a CPU run.
   const MemoryCounts no_counts = {};
   const std::uint64_t run_on_estimate_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kRunOn);
