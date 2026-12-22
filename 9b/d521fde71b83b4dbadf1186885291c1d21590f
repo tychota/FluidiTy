@@ -1,0 +1,23 @@
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_2b97e8079acb36 5,50-54
+src/fluidity/viscosity/pressure_failure_mapping.h
+  s_3c9d154010e85d::t_161f9098d80eec 1-89
+src/fluidity/viscosity/pressure_failure_mapping.test.cc
+  s_3c9d154010e85d::t_9dc76f4712611c 1-147
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9bd521fde71b83b4dbadf1186885291c1d21590f",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
