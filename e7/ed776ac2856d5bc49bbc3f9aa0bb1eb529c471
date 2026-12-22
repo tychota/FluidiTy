@@ -1,0 +1,30 @@
+src/fluidity/viscosity/rate_points.stretch.test.cc
+  s_3c9d154010e85d::t_4dce1912d9ccb8 693,695
+  s_3c9d154010e85d::t_13119649b4510d 275-276,289,559-563,676-678,686-688,690-692,696-705,712-713,728,746-751,754-756,771-773,775,791,803-818,844-845,852-853,856-857,896-934
+src/fluidity/viscosity/rate_point_steps.h
+  s_3c9d154010e85d::t_e5725ba6e2a98a 190-195,219-221,248,260,262,264,275-276
+src/fluidity/viscosity/rate_point_steps.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_9e52ed849745f3 4
+src/fluidity/viscosity/rate_points.h
+  s_3c9d154010e85d::t_a1de4f15d67f8e 15-16,18,79-84,99-102,105-106,111-115,117-118,132-134
+src/fluidity/viscosity/rate_points_cpu.cc
+  s_3c9d154010e85d::t_bd0ba561d57e49 56,59,106,120-125,161-162,266-267,269-273,287,292,299,320
+src/fluidity/viscosity/viscosity_buffers.h
+  s_3c9d154010e85d::t_8d9325595a0697 206-207,215-216
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e7ed776ac2856d5bc49bbc3f9aa0bb1eb529c471",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
