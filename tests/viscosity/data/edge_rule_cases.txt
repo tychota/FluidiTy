@@ -1,0 +1,79 @@
+# The hand cases of the edge rules (design 06 D5 step 3 "Rule M" and "Rule (a)", "Stick", "Slip length"; decision 46).
+# Each value below was worked by hand from the rules, not read from the reference. Read by ReadEdgeRuleCases.
+#
+# Line: name scene size_level x y z edge_axis corner derivative class_low class_high solid d coefficient vx vy vz
+#   cell        the edge's lowest cell (size level, x, y, z); edge_axis the axis the edge runs along
+#   corner      0 to 3: bit 0 the high side of the first axis of the edge's plane, bit 1 the high side of the second
+#   derivative  the axis of the differentiated velocity component; the faces are the two faces of that axis on the
+#               plane across the edge, a cell width h apart along the third axis (class_low is the face with the
+#               smaller coordinate there)
+#   classes     solved, solid_flow, no_place (class 1), near_material (class 2), in_free_solid (class 3), not_read (class 4)
+#   solid       the index in the scene's solids of the solid of rule (a), or -1 (rule (b), both faces read, or the
+#               material stick of a near material face); d = h / 2; coefficient on the read face P, minus when P is
+#               the low face: -/+ 0.5 / sqrt(d (d + lambda)), or -/+ 1 / h for the material stick; velocity at Q
+#
+# Channel n 4 (2 x 2 x 4 cells of 1/4 m, h 1/4, d 1/8; solids 0 domain box, 1 base, 2 plate): the base slip length is 0,
+# so the coefficient on P is 0.5 / d = 4 1/m; the domain box has slip length +infinity, so 0.
+# Interior bottom XZ edge, along Y at x 1/4, z 0: the face below the grid has no place, the base box is the wall.
+interior_bottom_u_x   channel_n4  0 0 0 0  Y 1  X  no_place   solved      1  0.125  4  0 0 0
+# The same edge, u_z: both bottom faces lie on the base's surface (closed, solid-flow faces): no stick.
+interior_bottom_u_z   channel_n4  0 0 0 0  Y 1  Z  solid_flow solid_flow -1  0      0  0 0 0
+# x-end bottom edge, along Y at x 0, z 0, u_x: the partner is the given end face (a solid-flow face), the wall is the
+# base box (it runs past the domain), not the domain box.
+xend_bottom_u_x       channel_n4  0 0 0 0  Y 0  X  no_place   solid_flow   1  0.125  4  0 0 0
+# u_z there: the partner is the base face, the wall is the domain box's x side (slip length +infinity, coefficient 0).
+xend_bottom_u_z       channel_n4  0 0 0 0  Y 0  Z  no_place   solid_flow   0  0.125  0  0 0 0
+# x-end mid-height edge, along Y at x 0, z 1/2: du_x/dz reads two solid-flow faces.
+xend_mid_u_x          channel_n4  0 0 0 1  Y 2  X  solid_flow solid_flow  -1  0      0  0 0 0
+# du_z/dx: the domain box's x side, coefficient 0.
+xend_mid_u_z          channel_n4  0 0 0 1  Y 2  Z  no_place   solved       0  0.125  0  0 0 0
+# y-side XY edge, along Z at y 0, x 1/4: the domain box's y side.
+yside_u_x             channel_n4  0 0 0 1  Z 1  X  no_place   solved       0  0.125  0  0 0 0
+yside_u_y             channel_n4  0 0 0 1  Z 1  Y  solid_flow solid_flow  -1  0      0  0 0 0
+# Base slip length w = 1/4: d (d + lambda) = 1/8 x 3/8 = 3/64, 0.5 / sqrt(3/64) = 4 / sqrt(3) = 2.309401 1/m.
+base_slip_u_x         channel_n4_base_slip  0 0 0 0  Y 1  X  no_place  solved  1  0.125  2.3094010767585030  0 0 0
+#
+# Closed box n 2, w 0.1 m (d 0.05): the corner edge along Z at x 0, y 0, domain box slip length 0: 0.5 / 0.05 = 10 1/m,
+# so a read face at 0.1 m/s gives the rate 1 1/s.
+closed_corner_u_x     closed_box_n2  0 0 0 0  Z 0  X  no_place solid_flow  0  0.05  10  0 0 0
+closed_corner_u_y     closed_box_n2  0 0 0 0  Z 0  Y  no_place solid_flow  0  0.05  10  0 0 0
+#
+# Two fixed boxes (8 x 4 x 8 cells of 1/8 m, d 1/16): A is solid 1, B is solid 2, both with the top on z 1/2. The edge
+# is along Y at x 1/2, z 1/2, cell {3,1,4}: the face below it is inside the boxes (not read), the face above is solved.
+# Touching along the edge line (A x 1/4 to 1/2, B x 1/2 to 3/4): Q is on the border of both top faces, the lower index.
+seam_u_x              boxes_seam     0 3 1 4  Y 1  X  not_read solved  1  0.0625  8  0 0 0
+# u_z there: both faces lie on a box's top (solid-flow faces).
+seam_u_z              boxes_seam     0 3 1 4  Y 1  Z  solid_flow solid_flow  -1  0  0  0 0 0
+# Overlapping (x 1/4 to 5/8 and 3/8 to 3/4), faces on one plane: the lower index, solid 1 (B has another slip length).
+overlap_u_x           boxes_overlap  0 3 1 4  Y 1  X  not_read solved  1  0.0625  8  0 0 0
+# A box whose edge is 1e-12 m short of the edge line: Q is outside its extent by less than the tolerance, so it counts.
+border_u_x            box_border     0 3 1 4  Y 1  X  not_read solid_flow  1  0.0625  8  0 0 0
+#
+# Free cube [1/2, 1]^3 in a closed box of 6 x 6 x 6 cells of 1/4 m (d 1/8; solids 0 domain, 1 cube): a corner edge along
+# Y at x 1/2, z 1/2: the face on the cube is (class 3), the cube's face through Q is the wall, the read face is the low one.
+cube_corner_u_x       floating_cube  0 1 2 1  Y 3  X  solved in_free_solid  1  0.125  -4  0 0 0
+cube_corner_u_z       floating_cube  0 1 2 1  Y 3  Z  solved in_free_solid  1  0.125  -4  0 0 0
+# A pair on the cube's side plane x 1/2 (edge at z 3/4): both faces are (class 3), rule (b).
+cube_side_u_x         floating_cube  0 1 2 2  Y 3  X  in_free_solid in_free_solid  -1  0  0  0 0 0
+cube_side_u_z         floating_cube  0 1 2 2  Y 3  Z  solved in_free_solid  1  0.125  -4  0 0 0
+#
+# Near material faces (liquid block n 8, w 1/8, h 1/8, d 1/16): the material stick, -/+ 1 / h = -/+ 8 1/m, no solid.
+near_u_x_plus         near_layer_low 0 3 3 2  Y 3  X  near_material solved  -1  0.0625  8  0 0 0
+near_u_x_minus        near_layer_mid 0 3 3 3  Y 3  X  solved near_material  -1  0.0625  -8  0 0 0
+#
+# Cylinder along Z (radius 3/8 at x 1/2, y 1/2, from z 1/4 to 1/2; 8 x 8 x 6 cells of 1/8 m, d 1/16; solids 0 domain, 1
+# cylinder): the edge is along Y at x 1/2, z 1/2, cell {3,3,4}, on the cap plane: rule (a) takes the cap. Fixed: velocity 0.
+cylinder_fixed_u_x    cylinder_cap_fixed  0 3 3 4  Y 1  X  not_read solved  1  0.0625  8  0 0 0
+# Free, spinning at (0.3, -0.2, 0.5) rad/s: (class 3) on the face in the cylinder, velocity omega x (Q - centre) with Q =
+# (1/2, 7/16, 1/2) and the centre (1/2, 1/2, 3/8): (0.00625, -0.0375, -0.01875).
+cylinder_free_u_x     cylinder_cap_free   0 3 3 4  Y 1  X  in_free_solid solved  1  0.0625  8  0.00625 -0.0375 -0.01875
+#
+# Air faces. Liquid below z 1/2 in a closed box (4 x 4 x 10 cells of 0.1 m, h 0.1): the face above the surface has no
+# liquid at either end (class 4), no wall on the plane: rule (b) (the pair of rule (b) has the nominal coefficient 0.5 / h =
+# 5 1/m, -/+ 5 on its faces).
+air_surface_u_x       air_face       0 1 1 4  Y 3  X  solved not_read  -1  0  0  0 0 0
+# An air face on a closed side (16 x 2 x 16 cells of 1/16 m, liquid below z 1/2): the x end above the surface is closed
+# with no liquid end (class 4, not a solid-flow face); no wall on the plane z 1/2: rule (b).
+closed_side_u_x       closed_side_layer  0 0 0 7  Y 2  X  solid_flow not_read  -1  0  0  0 0 0
+# u_z there: the face beyond the x end has no place, the domain box's x side is the wall (slip length 0: 0.5 / (1/32) = 16).
+closed_side_u_z       closed_side_layer  0 0 0 7  Y 2  Z  no_place solved  0  0.03125  16  0 0 0

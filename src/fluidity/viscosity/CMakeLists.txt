@@ -48,6 +48,7 @@ fluidity_add_test(viscosity_memory_estimate_test SOURCES viscosity_memory_estima
 fluidity_add_test_library(
   fluidity_viscosity_test_support
   SOURCES
+  testing/edge_rules_reference.cc
   testing/nearby_face_positions_reference.cc
   testing/rate_point_sets_reference.cc
   testing/viscosity_scenes.cc
@@ -74,4 +75,16 @@ fluidity_add_test(
   SOURCES testing/viscosity_scenes.test.cc
   LABEL cpu
   LINKS fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  viscosity_edge_rules_reference_test
+  SOURCES testing/edge_rules_reference.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
+)
+target_compile_definitions(
+  viscosity_edge_rules_reference_test
+  PRIVATE
+    FLUIDITY_EDGE_RULE_CASES_PATH="${CMAKE_SOURCE_DIR}/tests/viscosity/data/edge_rule_cases.txt"
 )

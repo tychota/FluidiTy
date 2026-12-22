@@ -51,3 +51,15 @@ fluidity_add_test(
   LINKS
   fluidity_viscosity_test_support
 )
+
+fluidity_add_test(
+  edge_rules_functional_test
+  SOURCES
+  edge_rules.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
