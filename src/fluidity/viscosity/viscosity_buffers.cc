@@ -17,6 +17,7 @@
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
@@ -246,6 +247,9 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
   if (is_gpu_run) {
     arrays.first_point_of_cell = taker.TakeBuffer<std::uint32_t>(cells + 1);
     arrays.first_coefficient_of_cell = taker.TakeBuffer<std::uint32_t>(cells + 1);
+    arrays.input_solids = taker.TakeBuffer<contact::Solid>(settings.max_solids);
+    arrays.input_solid_slip_length = taker.TakeBuffer<double>(settings.max_solids);
+    arrays.input_ingredient_viscosity = taker.TakeBuffer<double>(settings.max_ingredients);
     arrays.status_record = taker.TakeBuffer<ViscosityStatusRecord>(1);
   }
   arrays.sum_buffers = taker.TakeSumBuffers(block_count);

@@ -486,7 +486,7 @@ TEST(BuildRatePoints, TooManyRatePoints_IsBuffersTooSmall) {
   fewer_points->held_buffers.buffers.reset();
   std::optional<testing::HeldBuffers> room_for_fewer_points = testing::BuildHeldBuffers(
       fewer_points->staggered_grid(),
-      {.max_rate_point_count = point_count - 1, .max_coefficient_count = 0}
+      {.max_rate_point_count = point_count - 1, .max_coefficient_count = 0, .max_solids = 4, .max_ingredients = 1}
   );
   ASSERT_TRUE(room_for_fewer_points.has_value());
   fewer_points->held_buffers = std::move(*room_for_fewer_points);
@@ -503,7 +503,7 @@ TEST(BuildRatePoints, TooManyRatePoints_IsBuffersTooSmall) {
   fewer_coefficients->held_buffers.buffers.reset();
   std::optional<testing::HeldBuffers> room_for_fewer_coefficients = testing::BuildHeldBuffers(
       fewer_coefficients->staggered_grid(),
-      {.max_rate_point_count = 0, .max_coefficient_count = coefficient_count - 1}
+      {.max_rate_point_count = 0, .max_coefficient_count = coefficient_count - 1, .max_solids = 4, .max_ingredients = 1}
   );
   ASSERT_TRUE(room_for_fewer_coefficients.has_value());
   fewer_coefficients->held_buffers = std::move(*room_for_fewer_coefficients);

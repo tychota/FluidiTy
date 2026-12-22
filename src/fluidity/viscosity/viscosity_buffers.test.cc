@@ -38,6 +38,7 @@ ViscosityBufferSettings BuildTenBlockSettings() {
       .max_material_faces = 3,
       .max_free_solids = 2,
       .max_solids = 4,
+      .max_ingredients = 2,
   };
 }
 
@@ -340,7 +341,7 @@ TEST(BuildViscosityBuffers, PrivateForm_EstimateMismatch_IsInternalFault) {
 std::vector<ViscosityBufferSettings> BuildBadSettings() {
   constexpr std::int64_t kRatePointsPerCell = kMaxRatePointsPerCell;
   constexpr std::int64_t kFacesPerPoint = kMaxFacesPerRatePoint;
-  std::vector<ViscosityBufferSettings> bad_settings(11, BuildTenBlockSettings());
+  std::vector<ViscosityBufferSettings> bad_settings(13, BuildTenBlockSettings());
   bad_settings[0].max_cell_count = 0;
   bad_settings[1].max_cell_count = 65;
   bad_settings[2].max_face_count = 2399;
@@ -364,6 +365,9 @@ std::vector<ViscosityBufferSettings> BuildBadSettings() {
   bad_settings[9].max_rate_point_count = kIndexLimit;
   bad_settings[10].max_rate_point_count = kIndexLimit - 1;
   bad_settings[10].max_coefficient_count = kIndexLimit;
+  // More solids or ingredients than an int holds: the build reads both counts as ints.
+  bad_settings[11].max_solids = 2147483648U;
+  bad_settings[12].max_ingredients = 2147483648U;
   return bad_settings;
 }
 

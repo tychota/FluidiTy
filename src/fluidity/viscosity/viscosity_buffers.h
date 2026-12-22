@@ -46,6 +46,7 @@
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/viscosity_error.h"
@@ -90,6 +91,10 @@ struct ViscosityBufferSettings {
   std::uint32_t max_material_faces = 0;  // At least the material face count.
   std::uint32_t max_free_solids = 0;  // At least the free solid count.
   std::uint32_t max_solids = 0;  // At least RatePointInputs::solids.size(), domain box included.
+  // At least RatePointInputs::ingredient_viscosity.size(): the scene's ingredients. On the GPU the buffers hold a copy
+  // of the solids, their slip lengths and the ingredient viscosities (max_solids and max_ingredients entries), so a
+  // build asks for no memory.
+  std::uint32_t max_ingredients = 0;
 };
 
 // Computes the bytes the viscosity buffers take: every piece of the memory estimate, each rounded up to a multiple of
@@ -173,6 +178,12 @@ struct ViscosityArrays {
   // and the last entry the total.
   Buffer<std::uint32_t> first_point_of_cell;
   Buffer<std::uint32_t> first_coefficient_of_cell;
+  // The GPU copies of the spans of RatePointInputs that the build reads, empty on the CPU, which reads the spans
+  // themselves. Each build writes the first entries of each: the solids (max_solids entries), their slip lengths
+  // (max_solids) and the ingredient viscosities (max_ingredients). Entries past the caller's counts are not read.
+  Buffer<contact::Solid> input_solids;
+  Buffer<double> input_solid_slip_length;
+  Buffer<double> input_ingredient_viscosity;
   Buffer<ViscosityStatusRecord> status_record;  // One record on the GPU; empty on the CPU.
   std::optional<SumBuffers> sum_buffers;
   std::optional<OrderBuffers> order_buffers;
@@ -281,8 +292,8 @@ class ViscosityBuffers {
 //        kBadInput          max_cell_count is not a positive multiple of 64 (or has more cell blocks than a grid
 //                           holds), max_face_count is not max_cell_count / 64 * 240, max_rate_point_count is
 //                           negative or above kMaxRatePointsPerCell per cell, max_coefficient_count is negative or
-//                           above kMaxFacesPerRatePoint per rate point, or a count above what a 32-bit index holds;
-//                           nothing is taken
+//                           above kMaxFacesPerRatePoint per rate point, a count above what a 32-bit index holds, or
+//                           max_solids or max_ingredients above what an int holds; nothing is taken
 //        kRunOnCallFailed   CheckCanRunOn(settings.run_on) failed (nothing is taken), or the write of the status
 //                           record on the GPU failed (the pieces were taken; the caller discards the blocks)
 //        kOutOfMemory       a piece does not fit its block; magnitude = the bytes asked for that piece, before

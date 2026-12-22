@@ -10,6 +10,7 @@
 #include "fluidity/base/ordered_sums.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/viscosity/deformation_rate.h"
@@ -25,6 +26,9 @@ constexpr std::int64_t kFacePlacesInBlock = grid::kFacePlacesPerBlock;
 
 // The largest rate point or coefficient count: the indexes into them are 32 bits wide (DeformationRatePoint).
 constexpr std::int64_t kLargestIndexCount = std::numeric_limits<std::int32_t>::max();
+
+// The largest solid or ingredient count: the build reads both counts as ints.
+constexpr std::uint32_t kLargestIntCount = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
 
 template <typename Element>
 constexpr std::uint32_t kElementBytes = static_cast<std::uint32_t>(sizeof(Element));
@@ -67,6 +71,11 @@ std::expected<void, ViscosityFailure> CheckViscosityBufferCounts(const Viscosity
       && settings.max_rate_point_count <= settings.max_cell_count * kMaxRatePointsPerCell
       && settings.max_rate_point_count <= kLargestIndexCount;
   if (!are_rate_points_few_enough) {
+    return bad_input;
+  }
+  const bool are_solids_and_ingredients_few_enough =
+      settings.max_solids <= kLargestIntCount && settings.max_ingredients <= kLargestIntCount;
+  if (!are_solids_and_ingredients_few_enough) {
     return bad_input;
   }
   const bool are_coefficients_few_enough = settings.max_coefficient_count >= 0
@@ -149,11 +158,14 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
       ),
   };
 
-  // Step 6: the work arrays of the GPU build and the status record, on the GPU only.
+  // Step 6: the work arrays of the GPU build, the copies of the caller's spans and the status record, on the GPU only.
   if (settings.run_on == RunOn::kGpu) {
     const std::vector<MemoryEstimateEntry> gpu_entries = {
         BuildEntry("viscosity: first point of cell", cells + 1, kElementBytes<std::uint32_t>),
         BuildEntry("viscosity: first coefficient of cell", cells + 1, kElementBytes<std::uint32_t>),
+        BuildEntry("viscosity: input solids", settings.max_solids, kElementBytes<contact::Solid>),
+        BuildEntry("viscosity: input solid slip lengths", settings.max_solids, kDoubleBytes),
+        BuildEntry("viscosity: input ingredient viscosities", settings.max_ingredients, kDoubleBytes),
         BuildEntry("viscosity: status record", 1, kElementBytes<ViscosityStatusRecord>),
     };
     for (const MemoryEstimateEntry& entry : gpu_entries) {

@@ -26,8 +26,6 @@
 #include "fluidity/viscosity/viscosity_error.h"
 
 #if defined(FLUIDITY_HAS_GPU)
-#include <utility>
-
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/viscosity/rate_points_gpu.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
@@ -174,6 +172,21 @@ ViscosityFailure CheckRoom(const RatePointInputs& inputs, const ViscosityBuffers
   const std::uint64_t held_list_entries = buffers.arrays().first_use_of_face.size();
   if (held_list_entries < face_place_count + 1) {
     return BuildBuffersTooSmall(face_place_count + 1, held_list_entries, {.value = grid::kNoIndex});
+  }
+  if (buffers.run_on() == RunOn::kGpu) {
+    // The GPU copies of the spans hold max_solids solids (and as many slip lengths, which are none or one for each
+    // solid) and max_ingredients viscosities.
+    const ViscosityArrays& arrays = buffers.arrays();
+    if (inputs.solids.size() > arrays.input_solids.size()) {
+      return BuildBuffersTooSmall(inputs.solids.size(), arrays.input_solids.size(), {.value = grid::kNoIndex});
+    }
+    if (inputs.ingredient_viscosity.size() > arrays.input_ingredient_viscosity.size()) {
+      return BuildBuffersTooSmall(
+          inputs.ingredient_viscosity.size(),
+          arrays.input_ingredient_viscosity.size(),
+          {.value = grid::kNoIndex}
+      );
+    }
   }
   return {};
 }
@@ -562,26 +575,33 @@ ViscosityFailure ToGpuFailure(RunOnCallStatus status) {
   return ToViscosityFailure(ToBufferError(status), 0);
 }
 
-// For this file only: a GPU copy of the values of `values`, whose bytes the failure names when the copy fails.
+// For this file only: writes `values` to the first entries of the buffers' GPU array `array`, whose room the caller
+// has checked (CheckRoom). The copy asks for no memory; the failure names the bytes copied when it fails.
 template <BufferValue Value>
-std::expected<Buffer<Value>, ViscosityFailure> CopySpanToGpu(std::span<const Value> values) {
-  std::expected<Buffer<Value>, BufferError> built = BuildBuffer<Value>(RunOn::kGpu, values.size());
-  if (!built.has_value()) {
-    return std::unexpected(ToViscosityFailure(built.error(), values.size_bytes()));
+ViscosityFailure WriteInputToGpu(std::span<const Value> values, Buffer<Value>& array) {
+  if (values.empty()) {
+    return {};
   }
-  const std::expected<void, BufferError> written = WriteBuffer<Value>(values, *built);
+  const std::expected<void, BufferError> written = WriteBuffer<Value>(values, array, 0);
   if (!written.has_value()) {
-    return std::unexpected(ToViscosityFailure(written.error(), values.size_bytes()));
+    return ToViscosityFailure(written.error(), values.size_bytes());
   }
-  return std::move(*built);
+  return {};
 }
 
-// For this file only: the three spans of the inputs as GPU arrays, which the steps read.
-struct GpuSpanCopies {
-  Buffer<contact::Solid> solids;
-  Buffer<double> solid_slip_length;
-  Buffer<double> ingredient_viscosity;
-};
+// For this file only: writes the solids, their slip lengths and the ingredient viscosities of `inputs` to the buffers'
+// GPU arrays, which the steps read.
+ViscosityFailure WriteInputsToGpu(const RatePointInputs& inputs, ViscosityArrays& arrays) {
+  ViscosityFailure problem = WriteInputToGpu<contact::Solid>(inputs.solids, arrays.input_solids);
+  if (problem.error != ViscosityError::kNone) {
+    return problem;
+  }
+  problem = WriteInputToGpu<double>(inputs.solid_slip_length, arrays.input_solid_slip_length);
+  if (problem.error != ViscosityError::kNone) {
+    return problem;
+  }
+  return WriteInputToGpu<double>(inputs.ingredient_viscosity, arrays.input_ingredient_viscosity);
+}
 
 // For this file only: reads the status record of the buffers. The copy waits for the GPU, so it also reports an error
 // of the launches before it.
@@ -646,18 +666,14 @@ std::expected<std::uint32_t, ViscosityFailure> ReadGpuValue(const Buffer<std::ui
   return on_cpu;
 }
 
-// For this file only: the call of the launches, over the arrays of the buffers, the inputs and the GPU copies.
-RatePointBuildCall ToGpuCall(
-    const RatePointInputs& inputs,
-    const transfer::CellsFromParticles& amounts,
-    ViscosityBuffers& buffers,
-    const GpuSpanCopies& copies
-) {
+// For this file only: the call of the launches, over the arrays of the buffers, including their copies of the spans.
+RatePointBuildCall
+ToGpuCall(const RatePointInputs& inputs, const transfer::CellsFromParticles& amounts, ViscosityBuffers& buffers) {
   ViscosityArrays& arrays = buffers.arrays();
   const SpanArrays span_arrays = {
-      .solids = copies.solids.data(),
-      .solid_slip_length = inputs.solid_slip_length.empty() ? nullptr : copies.solid_slip_length.data(),
-      .ingredient_viscosity = copies.ingredient_viscosity.data(),
+      .solids = arrays.input_solids.data(),
+      .solid_slip_length = inputs.solid_slip_length.empty() ? nullptr : arrays.input_solid_slip_length.data(),
+      .ingredient_viscosity = arrays.input_ingredient_viscosity.data(),
   };
   RatePointBuildCall call;
   call.inputs = ToEdgeShearInputs(RunOn::kGpu, inputs, amounts, buffers, span_arrays);
@@ -676,11 +692,12 @@ RatePointBuildCall ToGpuCall(
   return call;
 }
 
-// For this file only: steps 3 to 5 on the GPU. One thread for each cell place builds the viscosity, counts its points
-// (the count pass), a scan gives every cell its first point and first coefficient, and a second launch writes them (the
-// write pass); one thread for each rate point scales its coefficients; base's grouping builds the list by face. The
-// failure of the first launch that found one is the smallest key of the status record, read after each stage, so it is
-// the failure of the CPU form (the passes of viscosity/rate_point_build_steps.h are in the CPU's order).
+// For this file only: steps 3 to 5 of BuildRatePoints on the GPU. One thread for each cell place builds the viscosity,
+// counts its points (the count pass), a scan gives every cell its first point and first coefficient, and a second
+// launch writes them (the write pass); one thread for each rate point scales its coefficients; base's grouping builds
+// the list by face. The failure of the first launch that found one is the smallest key of the status record, read
+// after each stage, so it is the failure of the CPU form (the passes of viscosity/rate_point_build_steps.h are in the
+// CPU's order).
 std::expected<WrittenCounts, ViscosityFailure> BuildPointsOnGpu(
     const RatePointInputs& inputs,
     const transfer::CellsFromParticles& amounts,
@@ -690,30 +707,18 @@ std::expected<WrittenCounts, ViscosityFailure> BuildPointsOnGpu(
   if (!arrays.order_buffers.has_value()) {
     return std::unexpected(BuildFailure(ViscosityError::kInternalFault));
   }
-  // Step 3: the copies of the spans, the call and the status record.
-  GpuSpanCopies copies;
-  std::expected<Buffer<contact::Solid>, ViscosityFailure> solids = CopySpanToGpu<contact::Solid>(inputs.solids);
-  if (!solids.has_value()) {
-    return std::unexpected(solids.error());
+  // Step 1: the spans go into the buffers' GPU arrays (no allocation), then the call and the status record.
+  ViscosityFailure problem = WriteInputsToGpu(inputs, arrays);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
   }
-  copies.solids = std::move(*solids);
-  std::expected<Buffer<double>, ViscosityFailure> slip_lengths = CopySpanToGpu<double>(inputs.solid_slip_length);
-  if (!slip_lengths.has_value()) {
-    return std::unexpected(slip_lengths.error());
-  }
-  copies.solid_slip_length = std::move(*slip_lengths);
-  std::expected<Buffer<double>, ViscosityFailure> viscosities = CopySpanToGpu<double>(inputs.ingredient_viscosity);
-  if (!viscosities.has_value()) {
-    return std::unexpected(viscosities.error());
-  }
-  copies.ingredient_viscosity = std::move(*viscosities);
-  const RatePointBuildCall call = ToGpuCall(inputs, amounts, buffers, copies);
+  const RatePointBuildCall call = ToGpuCall(inputs, amounts, buffers);
   ViscosityStatusRecord* record = arrays.status_record.data();
   if (const RunOnCallStatus reset = ResetRatePointStatusOnGpu(record); reset != RunOnCallStatus::kDone) {
     return std::unexpected(ToGpuFailure(reset));
   }
 
-  // Step 4: the viscosity of every cell of the range, then the count pass.
+  // Step 2: the viscosity of every cell of the range (step 3 of BuildRatePoints), then the count pass.
   if (const RunOnCallStatus launched = ApplyCellViscosityOnGpu(call, record); launched != RunOnCallStatus::kDone) {
     return std::unexpected(ToGpuFailure(launched));
   }
@@ -721,11 +726,11 @@ std::expected<WrittenCounts, ViscosityFailure> BuildPointsOnGpu(
     return std::unexpected(ToGpuFailure(launched));
   }
 
-  // Step 5: the scan, the totals, the write pass and the first point of each block. The totals are read at the end of
+  // Step 3: the scan, the totals, the write pass and the first point of each block. The totals are read at the end of
   // the scan; the failures of the passes so far are the smallest key, read once the write pass has run, because a cell
   // that fails the room check writes nothing and a stretch failure is found there.
   const std::size_t range_cell_count = ComputeRangeCellCount(call);
-  ViscosityFailure problem = ApplyPrefixSum(arrays.first_point_of_cell, range_cell_count, *arrays.order_buffers);
+  problem = ApplyPrefixSum(arrays.first_point_of_cell, range_cell_count, *arrays.order_buffers);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
@@ -756,7 +761,8 @@ std::expected<WrittenCounts, ViscosityFailure> BuildPointsOnGpu(
     return std::unexpected(problem);
   }
 
-  // Step 6: the scale of every coefficient, then the list by face. A failure of the scale is read before the grouping.
+  // Step 4: the scale of every coefficient, then the list by face (step 5 of BuildRatePoints). A failure of the scale
+  // is read before the grouping.
   if (const RunOnCallStatus launched = ScaleCoefficientsOnGpu(call, *point_total, record);
       launched != RunOnCallStatus::kDone) {
     return std::unexpected(ToGpuFailure(launched));

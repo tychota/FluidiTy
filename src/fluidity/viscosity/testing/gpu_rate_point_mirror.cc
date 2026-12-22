@@ -208,7 +208,8 @@ std::unique_ptr<GpuRatePointMirror> BuildGpuRatePointMirror(const RatePointFixtu
       .max_cell_count = cell_count,
       .max_rate_point_count = point_count,
       .max_coefficient_count = coefficient_count,
-      .max_solids = 4,
+      .max_solids = limits.max_solids,
+      .max_ingredients = limits.max_ingredients,
   };
   // Both memories are reserved for the whole estimate, so each holds its part with room to spare.
   const auto buffer_bytes = static_cast<std::size_t>(ComputeViscosityBufferBytes(buffer_settings));

@@ -129,6 +129,12 @@ struct RatePointInputs {
 //   Step 5 scales every stored coefficient by sqrt(step_duration x point weight), then builds the list by face from the
 //   scaled values: BuildGroupsByDestination over the coefficients (point_uses, first_use_of_face). It sets the
 //   counts, the step duration and the mark last.
+//   On the GPU steps 3 to 5 give the same points, weights, coefficients, counts and lists as on the CPU, each double
+//   within 1e-15 + 1e-13 |value| of the CPU's and every integer and order the same: one thread for each cell builds
+//   its viscosity and counts its points, a prefix sum gives each cell its first point and first coefficient, a second
+//   launch writes them, one thread for each rate point scales its coefficients, and the list by face is grouped as on
+//   the CPU. The call writes the solids, their slip lengths and the ingredient viscosities to the buffers' GPU arrays
+//   first, so it asks for no memory.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, weights in kg m2/s, viscosity in Pa s.
 // Order: points by block of the range, then ascending cell place (the order of CellId inside a block), then kind
 //   (the three stretch points, then the edge shear points, then the fitted shear points), then axis pair, then corner
@@ -138,8 +144,11 @@ struct RatePointInputs {
 //   three stretch rates of the cell, each rate = sum of coefficient x velocity + rate_from_solids, for a velocity
 //   that is the velocity before pressure at the pieces that are no connection. Inflow minus outflow on one side,
 //   outflow minus inflow on the other.
-// Requires: the grid, the geometry, the cell amounts and the buffers are on the CPU; the buffers are built for at
-//   least the grid's cells.
+// Requires: the processor is the buffers' (CPU or GPU): the grid, the geometry's arrays, the cell amounts, the face
+//   inertia and the velocity before pressure are on it too. The three spans (ingredient viscosities, solids and slip
+//   lengths) are always CPU memory. The buffers are built for at least the grid's cells, and on the GPU for at least
+//   as many solids as `solids` holds and as many ingredients as `ingredient_viscosity` holds (settings.max_solids and
+//   max_ingredients).
 // Fails, in the order of the checks of step 2:
 //        kBadInput           a pointer that must not be null is (the grid, the geometry, its cells, face pieces, cell
 //                            eighths, face piece centres or arrays_step_try, the one entry of cells_from_particles);
@@ -148,15 +157,19 @@ struct RatePointInputs {
 //                            step_duration is not positive and finite; the range reaches past the grid's blocks;
 //                            ingredient_volume is shorter than the grid's cells need;
 //                            velocity_before_pressure is null
-//        kRunOnCallFailed    the buffers or an input array (the face inertia and the velocity before pressure
-//                            included) is not on the CPU
+//        kRunOnCallFailed    an input array (the face inertia and the velocity before pressure included) is not on the
+//                            buffers' processor, or the buffers' processor is the GPU and none is available (the
+//                            build has no GPU code); also from steps 3 to 5 on the GPU, when a copy of a span, a
+//                            launch or the read of the status record fails
 //        kWrongGridVersion   the geometry, a geometry array, the cell amounts, the face inertia or the velocity before
 //                            pressure is bound to another grid version or block count
 //        kWrongStageOrder    the geometry's step_try is 0 or its arrays carry another try, or the cell amounts carry
 //                            another try than the geometry's (including 0)
 //        kBuffersTooSmall    cell_viscosity holds fewer cells than the grid, first_use_of_face fewer entries than the
-//                            grid's face places + 1, or the points or the coefficients are more than the arrays hold
-//                            (magnitude the number needed, limit the number held)
+//                            grid's face places + 1, on the GPU the solids or the ingredient viscosities are more than
+//                            the buffers' GPU arrays hold (settings.max_solids, max_ingredients), or the points or the
+//                            coefficients are more than the arrays hold (magnitude the number needed, limit the
+//                            number held)
 //        Steps 3 and 4 report the first item in this order: the viscosity of all cells before the stretch points.
 //        kBadInput           an ingredient volume is negative or not finite (cell_index the cell that read it, a
 //                            border cell included when an edge point read its viscosity); an open volume is not
@@ -166,11 +179,19 @@ struct RatePointInputs {
 //        kTooFewNearbyFaces  the fit of a fitted shear point found no four independent positions (cell_index the
 //                            cell); reported after any stretch or edge shear failure
 //        kInternalFault      the search for the faces of a fit failed (cell_index the cell); reported with the fitted
-//                            failures, or the grouping of the list by face failed
+//                            failures, or the grouping of the list by face failed; on the GPU also the buffers hold no
+//                            order buffers, a prefix sum of the build failed, or the status record holds a key that no
+//                            item gives (every build of the buffers makes the order buffers, so these are faults of
+//                            FluidiTy)
 //        kNotFinite          a viscosity, a coefficient, a solid rate, a weight or a scaled coefficient is not finite
 //        kBuffersTooSmall    also from step 4, when the points or the coefficients of a cell do not fit; it ends
 //                            step 4 at once, so it comes before a failure of a shear point of an earlier cell
-//        A failure from step 3 or 4 leaves the points and cell_viscosity unspecified.
+//        kOutOfMemory is never returned: the call allocates nothing (only BuildViscosityBuffers does).
+//        A failure from step 2 leaves every array as it was. A failure from step 3, 4 or 5 leaves unspecified: the
+//        points, the coefficients (a failed scale may have scaled the coefficients of other points, on the GPU of any
+//        subset of them; those of the failing point are not scaled), cell_viscosity, first_point_of_block, the list by
+//        face (point_uses and first_use_of_face), the work arrays of the grouping and, on the GPU, the work arrays of
+//        the build and the buffers' copies of the spans. The mark, the counts and the step duration stay 0.
 // Read: docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
 std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inputs, ViscosityBuffers& buffers);
 

@@ -69,7 +69,8 @@ std::optional<HeldBuffers> BuildHeldBuffers(const grid::StaggeredGrid& staggered
       .max_cell_count = cell_count,
       .max_rate_point_count = point_count,
       .max_coefficient_count = coefficient_count,
-      .max_solids = 4,
+      .max_solids = limits.max_solids,
+      .max_ingredients = limits.max_ingredients,
   };
   std::expected<RunMemory, BufferError> block =
       BuildRunMemory(RunOn::kCpu, static_cast<std::size_t>(ComputeViscosityBufferBytes(settings)));

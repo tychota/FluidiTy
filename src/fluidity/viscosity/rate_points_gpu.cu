@@ -10,8 +10,9 @@
 // each sees the writes of the one before it. Launches and statuses go through base/gpu_launch.cuh.
 //
 // Rounding: the steps are the CPU's code compiled for the GPU with --fmad=false (no fused multiply-add), as the CPU
-// builds forbid contraction, so the points are the CPU's bytes. The GPU test compares them within the tolerance of
-// design 06 section 6 in case a build contracts.
+// builds forbid contraction, so the points are the CPU's bytes. The GPU test compares each coefficient and weight
+// with the CPU's at 1e-15 + 1e-13 |value| (design 06 section 6) in case a build contracts, and the integers and the
+// orders exactly.
 //
 // Stack: the frame of each GPU function is stated in viscosity/rate_points_gpu.h, as ptxas measures it.
 // Read: docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>

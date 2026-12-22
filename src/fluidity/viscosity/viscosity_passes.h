@@ -86,7 +86,8 @@ std::expected<void, ViscosityFailure> ComputeScaledPointRates(
 // Order: one sum per face, in the order of the list by face. No sum across faces.
 // Requires: as ComputeScaledPointRates; `momentum` is on the CPU, bound to the same grid, and is not `velocity`;
 //   the buffers' face_inertia is bound to that grid too and holds the inertia the rate points were built with (a face
-//   that BuildRatePoints solved must not read 0 there: its row would be zeroed and its column not); the material face
+//   that BuildRatePoints solved must not read 0 there: its momentum would be 0 while its coefficients still enter the
+//   other faces' momentum); the material face
 //   and free solid arrays, in and out, are null.
 // Fails: kBadInput          a material face or free solid array is not null; `momentum` is `velocity` or the buffers'
 //                           face_inertia

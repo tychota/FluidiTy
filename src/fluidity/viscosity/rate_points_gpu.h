@@ -62,9 +62,12 @@ RunOnCallStatus ReadRatePointStackOnGpu(std::uint64_t* largest_bytes);
 RunOnCallStatus ResetRatePointStatusOnGpu(ViscosityStatusRecord* record);
 
 // Writes cell_viscosity for every cell place of the call's range, and offers the key of a failing cell to `record`.
-// Every launch below needs the arrays of `call` on the GPU and its range of whole cell blocks; a range of no cell
-// launches nothing. Fails (all of them): kCallFailed  a launch did not start; the launch's own error is read by the
-// next call that waits for the GPU.
+// Every launch below needs the arrays of `call` on the GPU and its range of whole cell blocks. A launch over the cells
+// of the range (this one, CountPointsOnGpu and WritePointsOnGpu) launches nothing for a range of no cell; a launch
+// over rate points or coefficients (the scale, the grouping destination and the uses by face) launches nothing for a
+// count of 0; WriteFirstPointOfBlockOnGpu always launches, because it writes the entries of every block of the grid.
+// Fails (all of them): kCallFailed  a launch did not start; the launch's own error is read by the next call that waits
+// for the GPU.
 RunOnCallStatus ApplyCellViscosityOnGpu(const RatePointBuildCall& call, ViscosityStatusRecord* record);
 
 // The count pass: stores the number of rate points and coefficients of every cell of the range in
@@ -89,7 +92,7 @@ ScaleCoefficientsOnGpu(const RatePointBuildCall& call, std::uint32_t point_count
 RunOnCallStatus WriteGroupingDestinationOnGpu(const RatePointBuildCall& call, std::uint32_t coefficient_count);
 
 // Writes the list by face, point_uses, for uses 0 to coefficient_count - 1, from grouping_item_order. Needs the
-// grouping and the scale; point_count above 0.
+// grouping and the scale; point_count is the number of rate points the scan counted.
 RunOnCallStatus
 WritePointUsesOnGpu(const RatePointBuildCall& call, std::uint32_t point_count, std::uint32_t coefficient_count);
 

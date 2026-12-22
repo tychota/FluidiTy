@@ -417,9 +417,13 @@ ApplyPointUseAt(const RatePointBuildCall& call, std::uint32_t point_count, std::
 }
 
 // Finds again the failure of the item whose failure key is `failure_key`, for the thread that writes it. `point_count`
-// is the number of rate points the scan counted. Reads the arrays the passes left and writes nothing; a failing item
-// fails the same way again, because no pass changes an array on a failure. Returns kInternalFault for a key that no
-// item holds (a state no input produces).
+// is the number of rate points the scan counted. Reads the arrays the passes left and writes none of them. A pass does
+// change an array before it fails: the write pass has written a cell's stretch points when the step that folds in the
+// given stretch faces fails. So the stretch failure is found again from scratch copies of the points, never from the
+// cell's own places, which hold the half-written points. The scale failure is found again in place, because
+// ApplyCoefficientScale checks every scaled value of a point before it writes any, so a failing point is still
+// unscaled. The other passes read only arrays they did not write. Returns kInternalFault for a key that no item holds
+// (a state no input produces).
 // NOLINTBEGIN(bugprone-easily-swappable-parameters,readability-function-cognitive-complexity)
 // clang-tidy: the point count and the key are different quantities that the call sites name; the function decodes the
 // pass once and then checks each kind in turn.

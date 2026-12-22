@@ -359,6 +359,8 @@ TEST(RatePointPassesInEveryThreadOrder, RoomForOneFewerPoint_GivesTheCpuFailureW
     const testing::HeldBufferLimits limits = {
         .max_rate_point_count = is_point_room_short ? point_count - 1 : 0,
         .max_coefficient_count = is_point_room_short ? 0 : coefficient_count - 1,
+        .max_solids = 4,
+        .max_ingredients = 1,
     };
     std::optional<testing::HeldBuffers> short_buffers = testing::BuildHeldBuffers(fixture->staggered_grid(), limits);
     ASSERT_TRUE(short_buffers.has_value());
