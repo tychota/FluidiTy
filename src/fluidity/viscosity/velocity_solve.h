@@ -63,18 +63,21 @@ struct VelocitySolveReport {
 // Solves K x = momentum for the face velocity x, from x = 0, by the conjugate gradient method scaled by the diagonal.
 //
 // Method: steps 1 to 5.
-//   Step 1 checks the inputs, in the order of Fails.
+//   Step 1 checks the settings, the arrays and the processor, the rate point mark and the grid, in that order of
+//   Fails; the face inertia and the momentum are checked in step 2.
 //   Step 2 writes the diagonal of every face place into the buffers' velocity_diagonal, sets the velocity of every
 //   solved face to 0, sets the buffers' error to the momentum at the solved faces (0 elsewhere), and finds the largest
-//   momentum entry. A momentum of 0 at every solved face ends the call there with 0 iterations and error 0.
-//   Step 3 sets the buffers' scaled_error to the error over the diagonal and the direction to the scaled error.
+//   momentum entry. It checks the face inertia, the diagonal and the momentum entry of each face place in turn, in face
+//   place order. A momentum of 0 at every solved face ends the call there with 0 iterations and error 0.
+//   Step 3 sets the buffers' scaled_error to the error over the diagonal and the direction to the scaled error (a copy:
+//   the old direction is not read).
 //   Step 4, for each iteration: one use of K on the direction (into operator_output), the curvature (direction dot
 //   K direction), the step (error dot scaled error over the curvature), the velocity plus step x direction and the
 //   error minus step x K direction at the solved faces. When the largest running error is at most the tolerance
 //   times the largest momentum entry, or this is the last iteration, one use of K on the velocity gives the true
 //   error, which replaces the running error, and the solve ends if the true error is at most that limit. Else the
 //   scaled error is computed again, and the next direction is the scaled error plus (error dot scaled error now over
-//   error dot scaled error before) x the direction, or the scaled error alone after a true error was computed.
+//   error dot scaled error before) x the direction, or a copy of the scaled error after a true error was computed.
 //   Step 5 reports the iteration count and the true error of the accepted velocity.
 // Units: the momentum in kg m/s, the velocity in m/s along +axis, one value per face place of the bound grid.
 // Order: every dot product is one partial for each cell block (the places of the block in place order, one running
@@ -85,19 +88,24 @@ struct VelocitySolveReport {
 //   ComputeMomentumFromVelocity), and face_inertia, velocity_diagonal, error, scaled_error, direction and
 //   operator_output are bound to that grid too. `velocity` and `momentum` are two arrays of the same grid and neither
 //   is one of those six arrays (the buffers' momentum, base_momentum and candidate_velocity are allowed). The three
-//   material face and free solid arrays are null. A face inertia is not negative and not NaN.
-// Fails: kBadInput          settings.max_iterations is below 1, or settings.tolerance is not above 0 and below 1; a
+//   material face and free solid arrays are null. A face inertia is not negative and not NaN. The velocity at a given
+//   face that a rate point names is finite: the true error reads it through K.
+// Fails, in the order of the checks:
+//        kBadInput          settings.max_iterations is below 1, or settings.tolerance is not above 0 and below 1; a
 //                           material face or free solid array is not null; `velocity` is `momentum` or one of the six
-//                           arrays above, or `momentum` is one of them; a face inertia is negative or NaN
-//                           (face_piece_index the face)
-//        kRunOnCallFailed   `buffers`, `momentum` or `velocity` is not on the CPU
+//                           arrays above, or `momentum` is one of them
+//        kRunOnCallFailed   `buffers`, `momentum`, `velocity` or one of the six arrays is not on the CPU
 //        kWrongStageOrder   the rate point mark of `buffers` is 0
 //        kWrongGridVersion  `momentum`, `velocity` or one of the six arrays is not bound to the grid version and block
 //                           count of the rate points
-//        kNotFinite         a momentum entry at a solved face, a diagonal, an iterate, an error or a step is not finite
-//                           (face_piece_index the face when one face is the cause, magnitude the value); the product of
-//                           the error and the scaled error is not above 0, or the curvature is not above 0 (magnitude
-//                           that number); or a use of K fails, with its own failure
+//        kBadInput          a face inertia is negative or NaN (face_piece_index the face; magnitude the inertia);
+//                           checked in step 2, in face place order, together with the next line
+//        kNotFinite         a diagonal or a momentum entry at a solved face is not finite (face_piece_index the face,
+//                           magnitude the value); an iterate or an error is not finite (face_piece_index the face,
+//                           magnitude the value); a step is not finite or not normal, or the product of the error and
+//                           the scaled error is not above 0, or the curvature is not above 0 (magnitude that number);
+//                           or a use of K fails, with its own failure (kNotFinite for a velocity that a rate point
+//                           reads and that is not finite)
 //        kVelocitySolveDidNotConverge  the last iteration's true error is above the limit (magnitude the true error,
 //                           limit the tolerance times the largest momentum entry)
 //        On failure `velocity` and the six arrays hold unspecified values; nothing else changes. The velocity of a

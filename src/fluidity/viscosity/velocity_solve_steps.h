@@ -122,9 +122,11 @@ FLUIDITY_CPU_AND_GPU inline double ComputeDot(const double* first, const double*
 }
 
 // Computes the next direction of one face: the scaled error plus the conjugacy coefficient times the direction.
-// A coefficient of 0 gives a fresh direction, the scaled error itself.
+// The solve gives a fresh direction, the scaled error itself, by copying the scaled error and not by a coefficient of
+// 0: 0 x a direction that is infinity or NaN is NaN, and the old direction may hold what an earlier call left.
 //
-// Example: scaled error 2, coefficient 0.5, direction 4 gives 4; coefficient 0 gives 2.
+// Example: scaled error 2, coefficient 0.5, direction 4 gives 4; coefficient 0 and a finite direction give 2.
+// Requires: the direction is finite when the coefficient is 0.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: the scaled error, the coefficient and the direction are different quantities that the call sites name.
 FLUIDITY_CPU_AND_GPU inline double

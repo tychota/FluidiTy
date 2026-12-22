@@ -193,7 +193,16 @@ void ApplyScaledError(const SolveArrays& solve) {
   }
 }
 
+// Writes the fresh direction of every face place: the scaled error itself. The old direction is not read, so a
+// non-finite value left in it by an earlier call cannot reach the new one (0 x infinity is NaN).
+void ApplyFreshDirection(const SolveArrays& solve) {
+  for (std::uint32_t place = 0; place < solve.face_place_count; ++place) {
+    solve.direction[place] = solve.scaled_error[place];
+  }
+}
+
 // Writes the next direction of every face place: the scaled error plus `conjugacy_coefficient` times the direction.
+// The coefficient is not 0 here: a fresh direction is ApplyFreshDirection.
 void ApplyNextDirection(const SolveArrays& solve, double conjugacy_coefficient) {
   for (std::uint32_t place = 0; place < solve.face_place_count; ++place) {
     solve.direction[place] =
@@ -317,7 +326,7 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveVelocityWithOperator(
 
   // Step 3: the scaled error and the first direction, the scaled error itself.
   ApplyScaledError(solve);
-  ApplyNextDirection(solve, 0.0);
+  ApplyFreshDirection(solve);
   double error_product = ComputeDot(solve.error, solve.scaled_error, solve.block_count);
 
   // Step 4: the iterations. The recurrence carries the error (error minus step x K direction); once it is at the limit,
@@ -337,6 +346,7 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveVelocityWithOperator(
         return std::unexpected(largest_true_error.error());
       }
       if (*largest_true_error <= error_limit) {
+        // Step 5: the report of the accepted velocity.
         return VelocitySolveReport{.iteration_count = iteration_count, .largest_momentum_error = *largest_true_error};
       }
       if (iteration_count == settings.max_iterations) {
@@ -351,8 +361,11 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveVelocityWithOperator(
     }
     ApplyScaledError(solve);
     const double next_error_product = ComputeDot(solve.error, solve.scaled_error, solve.block_count);
-    const double conjugacy_coefficient = is_true_error_wanted ? 0.0 : next_error_product / error_product;
-    ApplyNextDirection(solve, conjugacy_coefficient);
+    if (is_true_error_wanted) {
+      ApplyFreshDirection(solve);
+    } else {
+      ApplyNextDirection(solve, next_error_product / error_product);
+    }
     error_product = next_error_product;
   }
   // The loop ends by a return at its last iteration; nothing else reaches here.

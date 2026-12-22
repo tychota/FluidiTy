@@ -194,7 +194,8 @@ struct RatePointInputs {
 //                            order buffers, a prefix sum of the build fails with a buffer error that is neither a
 //                            size mismatch (that is kBuffersTooSmall, as an overflow of the totals) nor a failed
 //                            launch (kRunOnCallFailed), or the status record holds a key that no item gives
-//                            (every build of the buffers makes the order buffers, so these are faults of FluidiTy)
+//                            (every build of the buffers makes the order buffers, so these are faults of FluidiTy; no
+//                            error of the prefix sum is neither of the two today, so that case is empty)
 //        kNotFinite          a viscosity, a coefficient, a solid rate, a weight or a scaled coefficient is not finite
 //        kBuffersTooSmall    also from step 4, when the points or the coefficients of a cell do not fit; it ends
 //                            step 4 at once, so it comes before a failure of a shear point of an earlier cell

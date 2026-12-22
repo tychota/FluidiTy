@@ -555,6 +555,122 @@ TEST(SolveVelocity, TwoCallsOnEqualInputs_GiveEqualBits) {
   }
 }
 
+TEST(SolveVelocity, WorkArraysThatHoldNaNAndInfinity_GiveTheBitsOfASolveFromZeroFilledArrays) {
+  // The six arrays keep what an earlier call left (unspecified after a failure), so a solve must not read them before
+  // it writes them: the first direction is the scaled error itself, not the scaled error plus 0 x the old direction,
+  // which is NaN for an old value of NaN or infinity.
+  const std::unique_ptr<ShearWave> wave = BuildShearWave();
+  ASSERT_NE(wave, nullptr);
+  const std::expected<VelocitySolveReport, ViscosityFailure> clean = SolveWave(*wave, kDefaultSettings);
+  ASSERT_TRUE(clean.has_value());
+  std::vector<std::uint64_t> clean_words;
+  clean_words.reserve(wave->is_solved.size());
+  for (std::size_t place = 0; place < wave->is_solved.size(); ++place) {
+    clean_words.push_back(std::bit_cast<std::uint64_t>(wave->velocity->values.data()[place]));
+  }
+
+  ViscosityArrays& arrays = wave->fixture->buffers().arrays();
+  const std::array<grid::FaceValues<double>*, 5> work_arrays = {
+      &arrays.velocity_diagonal,
+      &arrays.error,
+      &arrays.scaled_error,
+      &arrays.direction,
+      &arrays.operator_output,
+  };
+  for (grid::FaceValues<double>* work_array : work_arrays) {
+    for (std::size_t place = 0; place < wave->is_solved.size(); ++place) {
+      work_array->data()[place] =
+          wave->is_solved[place] ? std::numeric_limits<double>::quiet_NaN() : std::numeric_limits<double>::infinity();
+    }
+  }
+  for (std::size_t place = 0; place < wave->is_solved.size(); ++place) {
+    if (wave->is_solved[place]) {
+      wave->velocity->values.data()[place] = std::numeric_limits<double>::quiet_NaN();
+    }
+  }
+  const std::expected<VelocitySolveReport, ViscosityFailure> stale = SolveWave(*wave, kDefaultSettings);
+  ASSERT_TRUE(stale.has_value());
+  EXPECT_EQ(stale->iteration_count, clean->iteration_count);
+  for (std::size_t place = 0; place < wave->is_solved.size(); ++place) {
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(wave->velocity->values.data()[place]), clean_words[place])
+        << "face place " << place;
+  }
+}
+
+// The first solved face place of cell block `block` of the grid of `wave`, or the face place count when it has none.
+std::size_t FindFirstSolvedPlaceOfBlock(const ShearWave& wave, std::size_t block) {
+  const std::size_t first_place = block * grid::kFacePlacesPerBlock;
+  for (std::size_t place = first_place; place < first_place + grid::kFacePlacesPerBlock; ++place) {
+    if (wave.is_solved[place]) {
+      return place;
+    }
+  }
+  return wave.is_solved.size();
+}
+
+TEST(SolveVelocity, CurvatureOfProductsInThreeBlocks_IsPartialsPerBlockThenTheTree) {
+  // The momentum is the diagonal at three solved faces a, b and c, in blocks 0, 2 and 3 of the four blocks, and 0
+  // elsewhere, so the scaled error and the first direction are exactly 1 at those faces and 0 elsewhere. A hand
+  // operator gives the products 1e16, 1 and 1 there, so the curvature is the tree's (1e16 + 0) + (1 + 1) = 1e16 + 2,
+  // while a running sum over the places in place order, as std::inner_product adds, gives 1e16. With one iteration the
+  // true error is asked at once, and the operator reads the velocity there: the velocity at face a is the step, the
+  // error product over the curvature, so its bits say which order the solve summed in.
+  const std::unique_ptr<ShearWave> wave = BuildShearWave();
+  ASSERT_NE(wave, nullptr);
+  ASSERT_EQ(wave->fixture->staggered_grid().counts().cell_blocks, 4U);
+  const std::array<std::size_t, 3> places = {
+      FindFirstSolvedPlaceOfBlock(*wave, 0),
+      FindFirstSolvedPlaceOfBlock(*wave, 2),
+      FindFirstSolvedPlaceOfBlock(*wave, 3),
+  };
+  for (const std::size_t place : places) {
+    ASSERT_LT(place, wave->is_solved.size());
+  }
+  ViscosityArrays& arrays = wave->fixture->buffers().arrays();
+  std::array<double, 3> diagonals = {};
+  for (std::size_t place = 0; place < wave->is_solved.size(); ++place) {
+    wave->momentum->values.data()[place] = 0.0;
+  }
+  for (std::size_t index = 0; index < places.size(); ++index) {
+    const std::size_t place = places[index];
+    const std::uint32_t first_use = arrays.first_use_of_face.data()[place];
+    const std::uint32_t use_count = arrays.first_use_of_face.data()[place + 1] - first_use;
+    diagonals[index] =
+        ComputeDiagonalOfFace(arrays.face_inertia.data()[place], arrays.point_uses.data() + first_use, use_count);
+    wave->momentum->values.data()[place] = diagonals[index];
+  }
+  const double error_product = (diagonals[0] + 0.0) + (diagonals[1] + diagonals[2]);
+  const double expected_step = error_product / 10000000000000002.0;
+  const double step_of_a_running_sum = ((diagonals[0] + diagonals[1]) + diagonals[2]) / 1.0e16;
+  ASSERT_NE(expected_step, step_of_a_running_sum);
+
+  int use_count = 0;
+  double velocity_at_a = std::numeric_limits<double>::quiet_NaN();
+  const std::size_t face_place_count = wave->is_solved.size();
+  const VelocityOperator hand_operator =
+      [&](const grid::FaceValues<double>& input,
+          grid::FaceValues<double>& output) -> std::expected<void, ViscosityFailure> {
+    ++use_count;
+    for (std::size_t place = 0; place < face_place_count; ++place) {
+      output.data()[place] = 0.0;
+    }
+    if (use_count == 1) {
+      output.data()[places[0]] = 1.0e16;
+      output.data()[places[1]] = 1.0;
+      output.data()[places[2]] = 1.0;
+    } else {
+      velocity_at_a = input.data()[places[0]];
+    }
+    return {};
+  };
+  const std::expected<VelocitySolveReport, ViscosityFailure> report =
+      SolveWaveWithOperator(*wave, VelocitySolveSettings{.max_iterations = 1, .tolerance = 1e-10}, hand_operator);
+  ASSERT_FALSE(report.has_value());
+  EXPECT_EQ(report.error().error, ViscosityError::kVelocitySolveDidNotConverge);
+  ASSERT_EQ(use_count, 2);
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(velocity_at_a), std::bit_cast<std::uint64_t>(expected_step));
+}
+
 // A momentum in [-1, 1) kg m/s at every solved face, from a generator whose draws are the same on every platform.
 void ApplyRandomMomentum(ShearWave& wave, std::uint64_t seed) {
   std::mt19937_64 generator(seed);
@@ -842,6 +958,25 @@ TEST(SolveVelocity, RandomMomentumOnTwoSizeLevels_SolvesTheSystem) {
   EXPECT_EQ(report->largest_momentum_error, ComputeTrueError(*wave));
 }
 
+TEST(SolveVelocity, RandomMomentumAtAStepOfAboutOneDiffusionNumber_StaysWithinTheBoundOfTheDesign) {
+  // Design section 6 bounds the iterations by 12 sqrt(1 + 24 N), N = nu dt / w^2 for the finest cells (w = 1/8 m),
+  // N = 1.02 at dt = 16 s: 60.7. The viscous part of the diagonal is of the size of the inertia there. Measured 36 with
+  // the diagonal, 43 with the face inertia alone as the diagonal, so 39 separates them.
+  constexpr double kLongStepDuration = 16.0;  // s
+  constexpr double kFinestCellWidth = 0.125;  // m
+  constexpr double kDiffusionNumber =
+      (kViscosity / kDensity) * kLongStepDuration / (kFinestCellWidth * kFinestCellWidth);
+  const double bound = 12.0 * std::sqrt(1.0 + (24.0 * kDiffusionNumber));
+  const std::unique_ptr<ShearWave> wave = BuildTwoSizeLevelChannel(kLongStepDuration);
+  ASSERT_NE(wave, nullptr);
+  const int iteration_count = ComputeIterationCountOfRandomMomentum(*wave);
+  std::cout << "two size levels, random momentum, dt " << kLongStepDuration << " s: " << iteration_count
+            << " iterations, bound " << bound << "\n";
+  EXPECT_GE(iteration_count, 1);
+  EXPECT_LE(iteration_count, bound);
+  EXPECT_LE(iteration_count, 39);
+}
+
 TEST(ComputeDiagonalOfFace, InertiaWithTwoUses_IsInertiaPlusSquaresInOrder) {
   const std::array<RatePointUse, 2> uses = {
       RatePointUse{.point_index = 0, .coefficient = 3.0},
@@ -877,9 +1012,8 @@ TEST(ComputeDotOfBlock, RunningSumInPlaceOrderOverTheBlocksPlaces_NotTheTree) {
 
 TEST(ComputeDot, PartialsPerBlockThenTree_NotOneSumInPlaceOrder) {
   // The four blocks of the 16 cell channel hold the products 1e16, 0, 1 and 1 at their first places. The tree adds
-  // (1e16
-  // + 0) + (1 + 1) = 1e16 + 2, a double; a running sum over the products in place order gives 1e16 (a tie goes to the
-  // even double, twice).
+  // (1e16 + 0) + (1 + 1) = 1e16 + 2, a double; a running sum over the products in place order gives 1e16 (a tie goes
+  // to the even double, twice).
   constexpr std::size_t kPlacesPerBlock = grid::kFacePlacesPerBlock;
   std::vector<double> first(4 * kPlacesPerBlock, 0.0);
   const std::vector<double> second(4 * kPlacesPerBlock, 1.0);
@@ -890,7 +1024,7 @@ TEST(ComputeDot, PartialsPerBlockThenTree_NotOneSumInPlaceOrder) {
   EXPECT_EQ(ComputeDot(first.data(), second.data(), 0), 0.0);
 }
 
-TEST(ComputeNextDirectionOfFace, ZeroCoefficient_IsAFreshDirection) {
+TEST(ComputeNextDirectionOfFace, ZeroCoefficientWithAFiniteDirection_IsTheScaledError) {
   EXPECT_EQ(ComputeNextDirectionOfFace(2.0, 0.5, 4.0), 4.0);
   EXPECT_EQ(ComputeNextDirectionOfFace(2.0, 0.0, 4.0), 2.0);
 }

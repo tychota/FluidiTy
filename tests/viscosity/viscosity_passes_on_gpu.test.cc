@@ -435,9 +435,11 @@ TEST(ViscosityPasses, OnGpuWithNotFiniteFaceInertia_IsTheCpuMomentumFailure) {
 }
 
 // Checks that `result` is a failure and that its error is kRunOnCallFailed. The failure is checked to exist before it
-// is read, so a call that succeeds fails the test and names its line instead of reading a value that is not there.
+// is read, so a call that succeeds fails the test instead of reading a value that is not there. GoogleTest reports the
+// line of the checks below, the same for every call, so `call_name` is traced to tell the calls apart.
 template <typename Value>
-void CheckIsRunOnCallFailed(const std::expected<Value, ViscosityFailure>& result) {
+void CheckIsRunOnCallFailed(const char* call_name, const std::expected<Value, ViscosityFailure>& result) {
+  SCOPED_TRACE(call_name);
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().error, ViscosityError::kRunOnCallFailed);
 }
@@ -456,39 +458,60 @@ TEST(ViscosityPasses, FaceArrayOnTheOtherProcessorThanTheBuffers_IsRunOnCallFail
   ViscosityBuffers& cpu_buffers = both->fixture->buffers();
 
   // Buffers on the GPU, a velocity on the CPU.
-  CheckIsRunOnCallFailed(ComputeScaledPointRates(gpu_buffers, cpu_velocity->values, nullptr, nullptr));
-  CheckIsRunOnCallFailed(ComputePowerLostToViscosity(gpu_buffers, cpu_velocity->values));
-  CheckIsRunOnCallFailed(ComputeMomentumFromVelocity(
-      gpu_buffers,
-      cpu_velocity->values,
-      nullptr,
-      nullptr,
-      gpu_arrays.momentum,
-      nullptr,
-      nullptr
-  ));
+  CheckIsRunOnCallFailed(
+      "point pass, buffers on the GPU, velocity on the CPU",
+      ComputeScaledPointRates(gpu_buffers, cpu_velocity->values, nullptr, nullptr)
+  );
+  CheckIsRunOnCallFailed(
+      "power lost, buffers on the GPU, velocity on the CPU",
+      ComputePowerLostToViscosity(gpu_buffers, cpu_velocity->values)
+  );
+  CheckIsRunOnCallFailed(
+      "momentum, buffers on the GPU, velocity on the CPU",
+      ComputeMomentumFromVelocity(
+          gpu_buffers,
+          cpu_velocity->values,
+          nullptr,
+          nullptr,
+          gpu_arrays.momentum,
+          nullptr,
+          nullptr
+      )
+  );
   // Buffers and velocity on the GPU, a momentum on the CPU.
-  CheckIsRunOnCallFailed(ComputeMomentumFromVelocity(
-      gpu_buffers,
-      gpu_arrays.velocity,
-      nullptr,
-      nullptr,
-      cpu_momentum->values,
-      nullptr,
-      nullptr
-  ));
+  CheckIsRunOnCallFailed(
+      "momentum, buffers and velocity on the GPU, momentum on the CPU",
+      ComputeMomentumFromVelocity(
+          gpu_buffers,
+          gpu_arrays.velocity,
+          nullptr,
+          nullptr,
+          cpu_momentum->values,
+          nullptr,
+          nullptr
+      )
+  );
   // Buffers on the CPU, a velocity on the GPU.
-  CheckIsRunOnCallFailed(ComputeScaledPointRates(cpu_buffers, gpu_arrays.velocity, nullptr, nullptr));
-  CheckIsRunOnCallFailed(ComputePowerLostToViscosity(cpu_buffers, gpu_arrays.velocity));
-  CheckIsRunOnCallFailed(ComputeMomentumFromVelocity(
-      cpu_buffers,
-      cpu_velocity->values,
-      nullptr,
-      nullptr,
-      gpu_arrays.momentum,
-      nullptr,
-      nullptr
-  ));
+  CheckIsRunOnCallFailed(
+      "point pass, buffers on the CPU, velocity on the GPU",
+      ComputeScaledPointRates(cpu_buffers, gpu_arrays.velocity, nullptr, nullptr)
+  );
+  CheckIsRunOnCallFailed(
+      "power lost, buffers on the CPU, velocity on the GPU",
+      ComputePowerLostToViscosity(cpu_buffers, gpu_arrays.velocity)
+  );
+  CheckIsRunOnCallFailed(
+      "momentum, buffers on the CPU, momentum on the GPU",
+      ComputeMomentumFromVelocity(
+          cpu_buffers,
+          cpu_velocity->values,
+          nullptr,
+          nullptr,
+          gpu_arrays.momentum,
+          nullptr,
+          nullptr
+      )
+  );
 }
 
 // kViscosityPassStackBytes is the measured frame of the pass functions (0 bytes on sm_86, sm_89 and sm_120); this
