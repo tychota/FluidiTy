@@ -237,10 +237,6 @@ FLUIDITY_CPU_AND_GPU ViscosityError ComputeFittedChangeFrom(
   const double inverse_determinant_per_metre = (1.0 / math::Dot(plane_normal, third.offset_from_base)) / cell_width;
   const Vec3 second_cross_third = math::Cross(second.offset_from_base, third.offset_from_base);
   const Vec3 third_cross_first = math::Cross(third.offset_from_base, first.offset_from_base);
-  const grid::FacePlaceIndex base_face = base.face_piece_index;
-  const grid::FacePlaceIndex first_face = first.position.face_piece_index;
-  const grid::FacePlaceIndex second_face = second.position.face_piece_index;
-  const grid::FacePlaceIndex third_face = third.position.face_piece_index;
   FittedChange result{};
   for (int axis = 0; axis < 3; ++axis) {
     const double first_coefficient =
@@ -253,10 +249,13 @@ FLUIDITY_CPU_AND_GPU ViscosityError ComputeFittedChangeFrom(
     base_coefficient -= first_coefficient;
     base_coefficient -= second_coefficient;
     base_coefficient -= third_coefficient;
-    result.per_axis[axis][0] = {.face_piece_index = base_face, .coefficient = base_coefficient};
-    result.per_axis[axis][1] = {.face_piece_index = first_face, .coefficient = first_coefficient};
-    result.per_axis[axis][2] = {.face_piece_index = second_face, .coefficient = second_coefficient};
-    result.per_axis[axis][3] = {.face_piece_index = third_face, .coefficient = third_coefficient};
+    result.per_axis[axis][0] = {.face_piece_index = base.face_piece_index, .coefficient = base_coefficient};
+    result.per_axis[axis][1] = {.face_piece_index = first.position.face_piece_index, .coefficient = first_coefficient};
+    result.per_axis[axis][2] = {
+        .face_piece_index = second.position.face_piece_index,
+        .coefficient = second_coefficient,
+    };
+    result.per_axis[axis][3] = {.face_piece_index = third.position.face_piece_index, .coefficient = third_coefficient};
   }
   // Step 7: write the output.
   *fitted_change = result;
