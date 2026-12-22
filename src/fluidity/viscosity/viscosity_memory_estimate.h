@@ -1,0 +1,71 @@
+// The memory estimate of the viscosity module: every array its builder takes from the run's memory.
+//
+// Purpose: let the step add up the memory of viscosity and reserve it before any buffer exists.
+//
+// Idea: each array is one entry, listed in the order the builder takes its pieces, so ComputeRunMemoryBytes of the
+//   estimate equals the bytes the builder hands out. An entry with several copies stands for that many arrays of
+//   one element size and count, each its own piece. Every count comes from the settings, so every entry states its
+//   own item count.
+//
+// Words:
+//   memory estimate  the list of entries of a module or a run: every array it will allocate
+//   entry            one line of a memory estimate: one array, or a group of identical arrays, and its size
+// Owns:    BuildViscosityMemoryEstimate, CheckViscosityBufferCounts
+// Uses:    CPU-only guard (base/cpu_only.h), MemoryEstimateEntry (base/memory_count.h), ViscosityBufferSettings
+//          (viscosity/viscosity_buffers.h)
+// Used by: ComputeViscosityBufferBytes and the builder of the viscosity buffers, whose tests compare the two
+// Read:    docs/method-paper/fluidity-method.typ <sec-memory-estimate>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <expected>
+#include <vector>
+
+#include "fluidity/base/memory_count.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
+#include "fluidity/viscosity/viscosity_error.h"
+
+namespace fluidity::viscosity {
+
+// Builds the entries of the viscosity buffers, one per array, named "viscosity: <what>", all KeptFor::kOneStepTry,
+// all counted by given_count. Entries, in this order (copies 1 unless stated; sizes are sizeof of the stored element;
+// cells, faces, points, coefficients, blobs, material faces, free solids and solids are the settings' limits, and
+// blocks is cells / 64):
+//   1 cell viscosity (cells, 8 bytes); the cell vectors: pressure candidate, imbalance and pressure diagonal (cells, 8,
+//     copies 3); kept directions (cells, 8, copies 32); kept responses (cells, 8, copies 32).
+//   2 rate points (points, 40 bytes); coefficients by rate point and point uses by face (coefficients each, 16
+//     bytes); first use of face (faces + 1, 4 bytes); rate point rates (points, 8).
+//   3 face inertia (faces, 8 bytes, its own entry: one value per face place, never per cell); the eight other face
+//     vectors: velocity diagonal, base momentum, momentum, candidate velocity, error, scaled error, direction and
+//     operator output (faces, 8, copies 8).
+//   4 sealed gas blob vectors (blobs x 70 doubles); material face vectors (material faces x 12 doubles) and material
+//     face records (material faces, 16 bytes); free solid vectors (free solids x 72 doubles) and free solid blocks
+//     and factors (free solids x 36 doubles, copies 2).
+//   5 solid index of each rate point (points, 4 bytes) and solid point coefficients (points x 6 doubles): the 52
+//     bytes beside every rate point; solid push partials (blocks x solids x 6 doubles); push on solids (solids x 6
+//     doubles) and, MemoryWhere::kCpu, its CPU copy (solids x 6 doubles).
+//   6 only when settings.run_on is RunOn::kGpu: the status record (1, sizeof(ViscosityStatusRecord) = 40 bytes).
+//   7 the sum buffers and the order buffers of settings.run_on, one entry each: kGivenCount, bytes_each 1, given_count
+//     the bytes of ComputeSumBuffersSize at one value for each cell block and of ComputeOrderBuffersSize at one item
+//     for each coefficient or face place, whichever is more.
+// The estimate has no stack entry: the one for the GPU stack of the viscosity functions comes with the header that
+// states that stack (viscosity/viscosity_stack_gpu.h).
+// Units: bytes, through ComputeMemoryBytes and ComputeRunMemoryBytes.
+// Example: 10 cell blocks (640 cells, 2,400 faces) on the CPU: face inertia is 2,400 doubles, 19,200 bytes, in a
+//   piece of 19,200; the eight other face vectors are eight such pieces.
+// Fails: never raises; settings that BuildViscosityBuffers rejects as kBadInput give the empty list, so no buffer is
+//   built from it. max_loaded_blocks is not read: the batched layout is not built.
+// Read: docs/method-paper/fluidity-method.typ <sec-memory-estimate>
+std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBufferSettings& settings);
+
+// Checks that the counts of `settings` are the ones the buffers can be built for: max_cell_count is a positive
+// multiple of 64 with no more cell blocks than a grid holds; max_face_count is max_cell_count / 64 * 240;
+// max_rate_point_count is from 0 to kMaxRatePointsPerCell per cell and max_coefficient_count from 0 to
+// kMaxFacesPerRatePoint per rate point, both within what an index of 32 bits holds. The other limits are any value.
+// Fails: kBadInput  a count is outside the limits above, with no place and magnitude 0.
+std::expected<void, ViscosityFailure> CheckViscosityBufferCounts(const ViscosityBufferSettings& settings);
+
+}  // namespace fluidity::viscosity

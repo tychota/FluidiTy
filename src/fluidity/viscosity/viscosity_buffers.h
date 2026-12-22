@@ -1,0 +1,241 @@
+// The limits of the viscosity module's working buffers, and the buffers themselves.
+//
+// Purpose: give the step one place that says how big the viscosity buffers are, so it can reserve their memory
+//   before any buffer exists, and give the viscous solve every array it works in, built once and reused every step.
+//
+// Idea: every array is built for the limits of the run, once, so no stage allocates. The limits are one record,
+//   ViscosityBufferSettings. The list of entries of viscosity/viscosity_memory_estimate.h gives both the bytes here
+//   and the pieces the builder hands out: BuildViscosityBuffers takes one piece for each array, in the order of the
+//   estimate, from the RunMemory that the entry's `where` names. The buffers also keep the validity mark of the rate
+//   points they hold and, on the GPU, the status record in which a failing item offers its failure key.
+//   The batched layout (max_loaded_blocks above 0) is not built: it fails before any piece is taken.
+//
+// Words:
+//   rate point       one place where the deformation rate is measured (viscosity/deformation_rate.h)
+//   piece            the bytes of one array inside a RunMemory (base/run_memory.h)
+//   memory estimate  the list of entries of a module: every array it will allocate
+//   failure key      the number whose smallest value names the first failure of a GPU call
+// Owns:    ViscosityBufferSettings, kNoFailureKey, ComputeViscosityBufferBytes, ViscosityBuffers, ViscosityArrays,
+//          ViscosityStatusRecord, MaterialFaceWords, BuildViscosityBuffers, kKeptDirectionCount,
+//          kSealedGasBlobVectors, kMaterialFaceVectors, kFreeSolidVectors, kFreeSolidBlockLength, kSolidPointValues,
+//          kPushValues
+// Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), RunOn (base/run_on.h), Buffer
+//          (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers (base/stable_order.h), CellValues and
+//          FaceValues (grid/grid_values.h), DeformationRatePoint and FaceCoefficient (viscosity/deformation_rate.h),
+//          ViscosityFailure (viscosity/viscosity_error.h)
+// Implementation uses: BuildViscosityMemoryEstimate (viscosity/viscosity_memory_estimate.h), CheckCanRunOn
+//          (base/check_can_run_on.h), ToViscosityFailure (viscosity/failure_mapping.h)
+// Used by: the memory estimate of the viscosity module, the rate point builder and the viscous solve
+// Read:    docs/method-paper/fluidity-method.typ <sec-viscosity>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <vector>
+
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/ordered_sums.h"
+#include "fluidity/base/run_memory.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/stable_order.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/viscosity_error.h"
+
+namespace fluidity::viscosity {
+
+// The kept search directions of the outer loop, and as many kept responses: 32 cell vectors each.
+inline constexpr int kKeptDirectionCount = 32;
+
+// Doubles of one sealed gas blob: the same vectors as a cell has, per blob (design 06 section 6, A24).
+inline constexpr int kSealedGasBlobVectors = 70;
+
+// Doubles of one material face: 12 vectors (A26).
+inline constexpr int kMaterialFaceVectors = 12;
+
+// Doubles of one free solid's vectors: 12 vectors of 6 (A27).
+inline constexpr int kFreeSolidVectors = 12 * 6;
+
+// Doubles of one free solid's 6 x 6 block, and of its factor (A27).
+inline constexpr int kFreeSolidBlockLength = 36;
+
+// Doubles beside every rate point for the solid it reads: the six coefficients R (A60). With the 4-byte solid index
+// they are the 52 bytes beside a rate point.
+inline constexpr int kSolidPointValues = 6;
+
+// Doubles of the push on one solid: force and torque, 6 numbers (A60). 48 bytes.
+inline constexpr int kPushValues = 6;
+
+// The limits every viscosity buffer is built for.
+//
+// Requires (checked where the buffers are built, not here): see BuildViscosityBuffers.
+struct ViscosityBufferSettings {
+  RunOn run_on = RunOn::kCpu;
+  std::int64_t max_face_count = 0;  // Face places: max_cell_count / 64 * 240, else kBadInput.
+  std::int64_t max_cell_count = 0;  // Cell places: a positive multiple of 64, else kBadInput.
+  std::int64_t max_rate_point_count = 0;  // At most kMaxRatePointsPerCell per cell.
+  std::int64_t max_coefficient_count = 0;  // At most kMaxFacesPerRatePoint per rate point.
+  // 0 only: one piece. Above 0 BuildViscosityBuffers fails kSolveInBatchesNotSupported (decision 40).
+  std::uint32_t max_loaded_blocks = 0;
+  std::uint32_t max_sealed_gas_blobs = 0;  // At least the equations' sealed_gas_blob_count; 0 without gas.
+  std::uint32_t max_material_faces = 0;  // At least the material face count.
+  std::uint32_t max_free_solids = 0;  // At least the free solid count.
+  std::uint32_t max_solids = 0;  // At least RatePointInputs::solids.size(), domain box included.
+};
+
+// Computes the bytes the viscosity buffers take: every piece of the memory estimate, each rounded up to a multiple of
+// 256 bytes, in the memory of the run and in CPU memory together.
+//
+// Method: the sum of ComputeRunMemoryBytes of BuildViscosityMemoryEstimate(settings) for MemoryWhere::kRunOn and for
+//   MemoryWhere::kCpu. The same table as the build.
+// Units: bytes. Any overflow gives the largest 64-bit number.
+// Requires: nothing. Settings that BuildViscosityBuffers rejects as kBadInput have no estimate, so the bytes are 0.
+// Fails: never.
+std::uint64_t ComputeViscosityBufferBytes(const ViscosityBufferSettings& settings);
+
+// The failure key of a call that has not failed: the largest 64-bit number, so every real key is smaller.
+inline constexpr std::uint64_t kNoFailureKey = ~std::uint64_t{0};
+
+// A record the GPU writes during a viscosity call and the CPU reads back: the smallest failure key offered, which
+// orders the failures of a call so that the one reported does not depend on the thread order, and the failure that a
+// second launch writes from that key. 40 bytes: failure_key at 0, failure at 8.
+struct ViscosityStatusRecord {
+  std::uint64_t failure_key = kNoFailureKey;  // The smallest key offered, or kNoFailureKey when none.
+  ViscosityFailure failure;  // Written once from the smallest key; error kNone before.
+};
+static_assert(sizeof(ViscosityStatusRecord) == 40, "the CPU and the GPU read one layout of ViscosityStatusRecord");
+static_assert(offsetof(ViscosityStatusRecord, failure_key) == 0, "one layout of ViscosityStatusRecord");
+static_assert(offsetof(ViscosityStatusRecord, failure) == 8, "one layout of ViscosityStatusRecord");
+
+// 16 bytes of the material face entry (A26): the record of one material face that the later stages fill. Plain
+// words, so that the array has its 16 bytes before the stage that gives them names.
+struct MaterialFaceWords {
+  std::uint64_t first_word = 0;
+  std::uint64_t second_word = 0;
+};
+static_assert(sizeof(MaterialFaceWords) == 16, "the estimate counts 16 bytes for a material face record");
+
+// The arrays of the viscosity buffers, one per entry of the memory estimate and in its order. Sizes are fixed when
+// the buffers are built. Every array lives on the buffers' processor except push_on_solids_cpu.
+struct ViscosityArrays {
+  grid::CellValues<double> cell_viscosity;  // Pa s.
+  grid::CellValues<double> pressure_candidate;
+  grid::CellValues<double> imbalance;
+  grid::CellValues<double> pressure_diagonal;
+  std::vector<grid::CellValues<double>> kept_directions;  // kKeptDirectionCount.
+  std::vector<grid::CellValues<double>> kept_responses;  // kKeptDirectionCount.
+  Buffer<DeformationRatePoint> points;  // max_rate_point_count.
+  Buffer<FaceCoefficient> coefficients;  // By rate point: max_coefficient_count.
+  Buffer<FaceCoefficient> point_uses;  // By face: max_coefficient_count.
+  Buffer<std::int32_t> first_use_of_face;  // max_face_count + 1.
+  Buffer<double> point_rate;  // max_rate_point_count.
+  grid::FaceValues<double> face_inertia;  // kg.
+  grid::FaceValues<double> velocity_diagonal;
+  grid::FaceValues<double> base_momentum;
+  grid::FaceValues<double> momentum;
+  grid::FaceValues<double> candidate_velocity;
+  grid::FaceValues<double> error;
+  grid::FaceValues<double> scaled_error;
+  grid::FaceValues<double> direction;
+  grid::FaceValues<double> operator_output;
+  Buffer<double> sealed_gas_blob_vectors;  // kSealedGasBlobVectors per blob.
+  Buffer<double> material_face_vectors;  // kMaterialFaceVectors per material face.
+  Buffer<MaterialFaceWords> material_face_words;  // One per material face.
+  Buffer<double> free_solid_vectors;  // kFreeSolidVectors per free solid.
+  Buffer<double> free_solid_blocks;  // kFreeSolidBlockLength per free solid.
+  Buffer<double> free_solid_factors;  // kFreeSolidBlockLength per free solid.
+  Buffer<std::int32_t> solid_index_of_point;  // One per rate point.
+  Buffer<double> solid_point_coefficients;  // kSolidPointValues per rate point.
+  Buffer<double> solid_push_partials;  // kPushValues per solid, per cell block.
+  Buffer<double> push_on_solids;  // kPushValues per solid, on the processor.
+  // The CPU copy of the push on solids: kPushValues doubles per solid, always in CPU memory.
+  Buffer<double> push_on_solids_cpu;
+  Buffer<ViscosityStatusRecord> status_record;  // One record on the GPU; empty on the CPU.
+  std::optional<SumBuffers> sum_buffers;
+  std::optional<OrderBuffers> order_buffers;
+};
+
+// The working buffers of the viscosity module on one processor. Owns every array of the memory estimate and the
+// validity mark of the rate points it holds: the step_try of the BuildRatePoints call that wrote them, 0 before the
+// first call and after a failure. Move-only. No allocation after it is built.
+class ViscosityBuffers {
+ public:
+  ViscosityBuffers(const ViscosityBuffers&) = delete;
+  ViscosityBuffers& operator=(const ViscosityBuffers&) = delete;
+  ViscosityBuffers(ViscosityBuffers&&) noexcept = default;
+  ViscosityBuffers& operator=(ViscosityBuffers&&) noexcept = default;
+  ~ViscosityBuffers() = default;
+
+  // The processor the buffers live on.
+  [[nodiscard]] RunOn run_on() const {
+    return settings_.run_on;
+  }
+
+  // The limits the buffers were built for.
+  [[nodiscard]] const ViscosityBufferSettings& settings() const {
+    return settings_;
+  }
+
+  [[nodiscard]] ViscosityArrays& arrays() {
+    return arrays_;
+  }
+  [[nodiscard]] const ViscosityArrays& arrays() const {
+    return arrays_;
+  }
+
+  // The step_try of the call that wrote the rate points and their coefficients; 0 when they are not valid.
+  [[nodiscard]] std::uint64_t rate_point_step_try() const {
+    return rate_point_step_try_;
+  }
+
+  // Sets the validity mark of the rate points: 0 before a writer starts and after it fails, its step_try on success.
+  void set_rate_point_step_try(std::uint64_t step_try) {
+    rate_point_step_try_ = step_try;
+  }
+
+ private:
+  friend std::expected<ViscosityBuffers, ViscosityFailure>
+  BuildViscosityBuffers(const ViscosityBufferSettings& settings, RunMemory& run_memory, RunMemory& cpu_run_memory);
+
+  explicit ViscosityBuffers(const ViscosityBufferSettings& settings) : settings_(settings) {
+  }
+
+  ViscosityBufferSettings settings_;
+  ViscosityArrays arrays_;
+  std::uint64_t rate_point_step_try_ = 0;
+};
+
+// Builds the working buffers for the limits `settings`: one buffer for each array of
+// BuildViscosityMemoryEstimate(settings), in the estimate's order. An entry with MemoryWhere::kRunOn is a piece of
+// `run_memory` (BuildBuffer, BuildCellValues, BuildFaceValues, and BuildSumBuffers and BuildOrderBuffers by their
+// RunMemory& forms); the entry with MemoryWhere::kCpu, the CPU copy of the push on solids, is a piece of
+// `cpu_run_memory`. In a CPU run the step passes the same object twice. Each piece comes zeroed; the status record
+// on the GPU holds kNoFailureKey; the rate point mark is 0.
+//
+// Units: bytes. The bytes taken from each block equal ComputeRunMemoryBytes of the estimate for that block's `where`:
+//   the build checks it and fails with kInternalFault when they differ.
+// Requires: settings.run_on == run_memory.run_on() and cpu_run_memory.run_on() == RunOn::kCpu (assert in debug
+//   builds).
+// Fails: kSolveInBatchesNotSupported  max_loaded_blocks is above 0; checked first, nothing is taken
+//        kBadInput          max_cell_count is not a positive multiple of 64 (or has more cell blocks than a grid
+//                           holds), max_face_count is not max_cell_count / 64 * 240, max_rate_point_count is
+//                           negative or above kMaxRatePointsPerCell per cell, max_coefficient_count is negative or
+//                           above kMaxFacesPerRatePoint per rate point, or a count above what a 32-bit index holds;
+//                           nothing is taken
+//        kRunOnCallFailed   CheckCanRunOn(settings.run_on) failed; nothing is taken
+//        kOutOfMemory       a piece does not fit its block; magnitude = the bytes asked for that piece, before
+//                           rounding. Earlier pieces stay counted in handed_out_bytes(); the caller discards the
+//                           blocks
+//        kInternalFault     a buffer error no input causes, or the pieces taken differ from the estimate
+//        On failure nothing is returned.
+// Read: docs/method-paper/fluidity-method.typ <sec-viscosity>
+std::expected<ViscosityBuffers, ViscosityFailure>
+BuildViscosityBuffers(const ViscosityBufferSettings& settings, RunMemory& run_memory, RunMemory& cpu_run_memory);
+
+}  // namespace fluidity::viscosity

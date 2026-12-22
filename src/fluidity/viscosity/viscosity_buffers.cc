@@ -1,0 +1,269 @@
+#include "fluidity/viscosity/viscosity_buffers.h"
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/check_can_run_on.h"
+#include "fluidity/base/memory_count.h"
+#include "fluidity/base/ordered_sums.h"
+#include "fluidity/base/run_memory.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/stable_order.h"
+#include "fluidity/grid/grid_error.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/failure_mapping.h"
+#include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscosity_memory_estimate.h"
+
+namespace fluidity::viscosity {
+namespace {
+
+// The processor of the buffers and the two blocks their pieces come from.
+struct RunBlocks {
+  RunOn run_on;
+  RunMemory& run_memory;
+  RunMemory& cpu_run_memory;
+};
+
+// Hands out the pieces of the two blocks in the order of the estimate. The first failure is kept and every later
+// request returns an empty array without taking a piece, so the builder checks once, at the end of its steps.
+//
+// Requires: every request names an array of the estimate, in its order.
+class PieceTaker {
+ public:
+  explicit PieceTaker(const RunBlocks& blocks)
+      : run_on_(blocks.run_on), run_memory_(blocks.run_memory), cpu_run_memory_(blocks.cpu_run_memory) {
+  }
+
+  [[nodiscard]] const std::optional<ViscosityFailure>& failure() const {
+    return failure_;
+  }
+
+  // An array of `count` values on the run's processor.
+  template <BufferValue Value>
+  Buffer<Value> TakeBuffer(std::uint64_t count) {
+    return TakeBufferFrom<Value>(run_on_, count, run_memory_);
+  }
+
+  // An array of `count` values in CPU memory.
+  template <BufferValue Value>
+  Buffer<Value> TakeCpuBuffer(std::uint64_t count) {
+    return TakeBufferFrom<Value>(RunOn::kCpu, count, cpu_run_memory_);
+  }
+
+  // Cell, face or other grid values for `block_count` cell blocks, on the run's processor.
+  template <typename Values, typename Build>
+  Values TakeValues(std::uint32_t block_count, Build build) {
+    if (failure_.has_value()) {
+      return Values{};
+    }
+    std::expected<Values, grid::GridFailure> built = build(run_on_, block_count, run_memory_);
+    if (!built.has_value()) {
+      failure_ = ToViscosityFailure(built.error());
+      return Values{};
+    }
+    return std::move(*built);
+  }
+
+  // `kCount` arrays of grid values, each its own piece.
+  template <typename Values, int kCount, typename Build>
+  std::vector<Values> TakeManyValues(std::uint32_t block_count, Build build) {
+    std::vector<Values> taken;
+    taken.reserve(static_cast<std::size_t>(kCount));
+    for (int index = 0; index < kCount; ++index) {
+      taken.push_back(TakeValues<Values>(block_count, build));
+    }
+    return taken;
+  }
+
+  std::optional<SumBuffers> TakeSumBuffers(std::size_t max_count) {
+    if (failure_.has_value()) {
+      return std::nullopt;
+    }
+    const SumBuffersSize size = ComputeSumBuffersSize(run_on_);
+    std::expected<SumBuffers, BufferError> built = BuildSumBuffers(run_on_, max_count, run_memory_);
+    if (!built.has_value()) {
+      failure_ = ToViscosityFailure(built.error(), (std::uint64_t{size.bytes_per_item} * max_count) + size.fixed_bytes);
+      return std::nullopt;
+    }
+    return std::move(*built);
+  }
+
+  std::optional<OrderBuffers> TakeOrderBuffers(std::size_t max_count) {
+    if (failure_.has_value()) {
+      return std::nullopt;
+    }
+    const OrderBuffersSize size = ComputeOrderBuffersSize(run_on_);
+    std::expected<OrderBuffers, BufferError> built = BuildOrderBuffers(run_on_, max_count, run_memory_);
+    if (!built.has_value()) {
+      failure_ = ToViscosityFailure(built.error(), (std::uint64_t{size.bytes_per_item} * max_count) + size.fixed_bytes);
+      return std::nullopt;
+    }
+    return std::move(*built);
+  }
+
+ private:
+  template <BufferValue Value>
+  Buffer<Value> TakeBufferFrom(RunOn run_on, std::uint64_t count, RunMemory& memory) {
+    if (failure_.has_value()) {
+      return Buffer<Value>{};
+    }
+    std::expected<Buffer<Value>, BufferError> built =
+        BuildBuffer<Value>(run_on, static_cast<std::size_t>(count), memory);
+    if (!built.has_value()) {
+      failure_ = ToViscosityFailure(built.error(), count * sizeof(Value));
+      return Buffer<Value>{};
+    }
+    return std::move(*built);
+  }
+
+  RunOn run_on_;
+  RunMemory& run_memory_;
+  RunMemory& cpu_run_memory_;
+  std::optional<ViscosityFailure> failure_;
+};
+
+// The bytes a block handed out since `before`.
+std::uint64_t ComputeBytesHandedOut(const RunMemory& memory, std::size_t before) {
+  return memory.handed_out_bytes() - before;
+}
+
+}  // namespace
+
+std::uint64_t ComputeViscosityBufferBytes(const ViscosityBufferSettings& settings) {
+  const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
+  const MemoryCounts no_counts = {};
+  const std::uint64_t run_on_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kRunOn);
+  const std::uint64_t cpu_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kCpu);
+  if (run_on_bytes > std::numeric_limits<std::uint64_t>::max() - cpu_bytes) {
+    return std::numeric_limits<std::uint64_t>::max();
+  }
+  return run_on_bytes + cpu_bytes;
+}
+
+std::expected<ViscosityBuffers, ViscosityFailure>
+BuildViscosityBuffers(const ViscosityBufferSettings& settings, RunMemory& run_memory, RunMemory& cpu_run_memory) {
+  // Step 1: the checks that take nothing: the layout, the counts, the processor.
+  if (settings.max_loaded_blocks > 0) {
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kSolveInBatchesNotSupported});
+  }
+  const std::expected<void, ViscosityFailure> counts_are_right = CheckViscosityBufferCounts(settings);
+  if (!counts_are_right.has_value()) {
+    return std::unexpected(counts_are_right.error());
+  }
+  const std::expected<void, RunOnError> can_run = CheckCanRunOn(settings.run_on);
+  if (!can_run.has_value()) {
+    return std::unexpected(ToViscosityFailure(can_run.error()));
+  }
+  // Requires: one processor for the buffers and the first block, and CPU memory for the second block.
+  assert(settings.run_on == run_memory.run_on());
+  assert(cpu_run_memory.run_on() == RunOn::kCpu);
+
+  const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
+  const bool one_block_for_both = &run_memory == &cpu_run_memory;
+  const std::size_t run_on_bytes_before = run_memory.handed_out_bytes();
+  const std::size_t cpu_bytes_before = cpu_run_memory.handed_out_bytes();
+
+  // Step 2: one piece for each array, in the order of the estimate. Counts are as the estimate states them.
+  const auto cells = static_cast<std::uint64_t>(settings.max_cell_count);
+  const auto faces = static_cast<std::uint64_t>(settings.max_face_count);
+  const auto points = static_cast<std::uint64_t>(settings.max_rate_point_count);
+  const auto coefficients = static_cast<std::uint64_t>(settings.max_coefficient_count);
+  const auto block_count = static_cast<std::uint32_t>(cells / grid::kCellPlacesPerBlock);
+  const bool is_gpu_run = settings.run_on == RunOn::kGpu;
+  const auto build_cell_values = [](RunOn run_on, std::uint32_t blocks, RunMemory& memory) {
+    return grid::BuildCellValues<double>(run_on, blocks, memory);
+  };
+  const auto build_face_values = [](RunOn run_on, std::uint32_t blocks, RunMemory& memory) {
+    return grid::BuildFaceValues<double>(run_on, blocks, memory);
+  };
+
+  ViscosityBuffers buffers(settings);
+  ViscosityArrays& arrays = buffers.arrays_;
+  PieceTaker taker(RunBlocks{.run_on = settings.run_on, .run_memory = run_memory, .cpu_run_memory = cpu_run_memory});
+  using CellDoubles = grid::CellValues<double>;
+  using FaceDoubles = grid::FaceValues<double>;
+  arrays.cell_viscosity = taker.TakeValues<CellDoubles>(block_count, build_cell_values);
+  arrays.pressure_candidate = taker.TakeValues<CellDoubles>(block_count, build_cell_values);
+  arrays.imbalance = taker.TakeValues<CellDoubles>(block_count, build_cell_values);
+  arrays.pressure_diagonal = taker.TakeValues<CellDoubles>(block_count, build_cell_values);
+  arrays.kept_directions = taker.TakeManyValues<CellDoubles, kKeptDirectionCount>(block_count, build_cell_values);
+  arrays.kept_responses = taker.TakeManyValues<CellDoubles, kKeptDirectionCount>(block_count, build_cell_values);
+  arrays.points = taker.TakeBuffer<DeformationRatePoint>(points);
+  arrays.coefficients = taker.TakeBuffer<FaceCoefficient>(coefficients);
+  arrays.point_uses = taker.TakeBuffer<FaceCoefficient>(coefficients);
+  arrays.first_use_of_face = taker.TakeBuffer<std::int32_t>(faces + 1);
+  arrays.point_rate = taker.TakeBuffer<double>(points);
+  arrays.face_inertia = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
+  arrays.velocity_diagonal = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
+  arrays.base_momentum = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
+  arrays.momentum = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
+  arrays.candidate_velocity = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
+  arrays.error = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
+  arrays.scaled_error = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
+  arrays.direction = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
+  arrays.operator_output = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
+  arrays.sealed_gas_blob_vectors =
+      taker.TakeBuffer<double>(std::uint64_t{settings.max_sealed_gas_blobs} * kSealedGasBlobVectors);
+  arrays.material_face_vectors =
+      taker.TakeBuffer<double>(std::uint64_t{settings.max_material_faces} * kMaterialFaceVectors);
+  arrays.material_face_words = taker.TakeBuffer<MaterialFaceWords>(settings.max_material_faces);
+  arrays.free_solid_vectors = taker.TakeBuffer<double>(std::uint64_t{settings.max_free_solids} * kFreeSolidVectors);
+  arrays.free_solid_blocks = taker.TakeBuffer<double>(std::uint64_t{settings.max_free_solids} * kFreeSolidBlockLength);
+  arrays.free_solid_factors = taker.TakeBuffer<double>(std::uint64_t{settings.max_free_solids} * kFreeSolidBlockLength);
+  arrays.solid_index_of_point = taker.TakeBuffer<std::int32_t>(points);
+  arrays.solid_point_coefficients = taker.TakeBuffer<double>(points * kSolidPointValues);
+  arrays.solid_push_partials = taker.TakeBuffer<double>(std::uint64_t{block_count} * settings.max_solids * kPushValues);
+  arrays.push_on_solids = taker.TakeBuffer<double>(std::uint64_t{settings.max_solids} * kPushValues);
+  arrays.push_on_solids_cpu = taker.TakeCpuBuffer<double>(std::uint64_t{settings.max_solids} * kPushValues);
+  if (is_gpu_run) {
+    arrays.status_record = taker.TakeBuffer<ViscosityStatusRecord>(1);
+  }
+  arrays.sum_buffers = taker.TakeSumBuffers(block_count);
+  arrays.order_buffers = taker.TakeOrderBuffers(coefficients > faces ? coefficients : faces);
+  if (taker.failure().has_value()) {
+    return std::unexpected(*taker.failure());
+  }
+
+  // Step 3: the status record starts with no failure offered. The pieces come zeroed, and no failure key is 0.
+  if (is_gpu_run) {
+    const ViscosityStatusRecord no_failure = {};
+    const std::expected<void, BufferError> written = WriteBuffer<ViscosityStatusRecord>(
+        std::span<const ViscosityStatusRecord>(&no_failure, 1),
+        arrays.status_record
+    );
+    if (!written.has_value()) {
+      return std::unexpected(ToViscosityFailure(written.error(), sizeof(ViscosityStatusRecord)));
+    }
+  }
+
+  // Step 4: every array of the estimate was built, and each block handed out what the estimate says for its `where`.
+  // The two sums are added when one block serves both, as in a CPU run.
+  const MemoryCounts no_counts = {};
+  const std::uint64_t run_on_estimate_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kRunOn);
+  const std::uint64_t cpu_estimate_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kCpu);
+  bool bytes_match = false;
+  if (one_block_for_both) {
+    bytes_match = run_on_estimate_bytes <= std::numeric_limits<std::uint64_t>::max() - cpu_estimate_bytes
+        && ComputeBytesHandedOut(run_memory, run_on_bytes_before) == run_on_estimate_bytes + cpu_estimate_bytes;
+  } else {
+    bytes_match = ComputeBytesHandedOut(run_memory, run_on_bytes_before) == run_on_estimate_bytes
+        && ComputeBytesHandedOut(cpu_run_memory, cpu_bytes_before) == cpu_estimate_bytes;
+  }
+  if (!bytes_match) {
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kInternalFault});
+  }
+  return buffers;
+}
+
+}  // namespace fluidity::viscosity
