@@ -25,9 +25,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "fluidity/base/run_memory.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/geometry_snapshot.h"

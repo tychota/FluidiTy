@@ -18,18 +18,22 @@
 #include <expected>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/staggered_grid.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/rate_points_gpu.h"
 #include "fluidity/viscosity/testing/gpu_rate_point_mirror.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 
 namespace fluidity::viscosity {
@@ -218,6 +222,7 @@ TEST(BuildRatePoints, OnGpuWithRoomForOneFewerPoint_GivesTheCpuFailure) {
 TEST(BuildRatePoints, OnGpuWithFitsThatHaveNoFaceToRead_GivesTheCpuFailure) {
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel();
   ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(fixture->face_inertia.has_value());
   const std::size_t face_places =
       std::size_t{fixture->staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
   for (std::size_t place = 0; place < face_places; ++place) {

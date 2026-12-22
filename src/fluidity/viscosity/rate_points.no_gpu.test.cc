@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <memory>
 
@@ -37,7 +38,7 @@ TEST(BuildRatePoints, GpuWithoutAGpu_IsRunOnCallFailed) {
       .max_face_count = 240,
       .max_cell_count = 64,
       .max_rate_point_count = 64,
-      .max_coefficient_count = 64 * 24,
+      .max_coefficient_count = std::int64_t{64} * 24,
       .max_solids = 4,
   };
   const auto bytes = static_cast<std::size_t>(ComputeViscosityBufferBytes(gpu_settings));
