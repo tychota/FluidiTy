@@ -1,6 +1,7 @@
 fluidity_add_headers(
   deformation_rate.h
   failure_mapping.h
+  fitted_change.h
   viscosity_advice.h
   viscosity_error.h
   viscosity_error_message.h
@@ -24,6 +25,12 @@ fluidity_add_test(viscosity_deformation_rate_test SOURCES deformation_rate.test.
 fluidity_add_test(
   viscosity_deformation_rate_shared_gpu_compile_test
   SOURCES deformation_rate.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(viscosity_fitted_change_test SOURCES fitted_change.test.cc LABEL cpu)
+fluidity_add_test(
+  viscosity_fitted_change_shared_gpu_compile_test
+  SOURCES fitted_change.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
 fluidity_add_test(viscosity_advice_test SOURCES viscosity_advice.test.cc LABEL cpu)

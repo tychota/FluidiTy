@@ -11,3 +11,19 @@ fluidity_add_test(
   LINKS
   fluidity_viscosity_test_support
 )
+
+fluidity_add_test(
+  fitted_change_reference_functional_test
+  SOURCES
+  fitted_change_reference.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+)
+# The cases the exact reference wrote (reference/viscosity/fitted_change.py).
+target_compile_definitions(
+  fitted_change_reference_functional_test
+  PRIVATE
+    FLUIDITY_FITTED_CHANGE_CASES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/data/fitted_change_cases.txt"
+)
