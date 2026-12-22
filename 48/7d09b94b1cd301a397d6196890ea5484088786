@@ -1,0 +1,25 @@
+tests/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_59ff08be776dba 179-195
+tests/viscosity/data/joint_solve_uncoupled_words.txt
+  s_3c9d154010e85d::t_ca6f1127ad022b 1-7
+tests/viscosity/joint_solve.test.cc
+  s_3c9d154010e85d::t_1664f4ec500e3d 1-492
+tools/check_rules_allowed_names.txt
+  s_3c9d154010e85d::t_d670fcb608f693 31-33
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "487d09b94b1cd301a397d6196890ea5484088786",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
