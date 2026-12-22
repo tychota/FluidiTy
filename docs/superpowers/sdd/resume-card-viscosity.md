@@ -109,3 +109,7 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   re-review. Briefs ready: task-8 (Ruling 60, "upper bound"), task-9 (reference of the fit's candidates; creates
   fluidity_viscosity_test_support). CUDA check after Task 10 (covers 6, 7, 10 shared headers). Carried: mean-by-mass
   pin into the BuildRatePoints task (ledger, Task 7 review M4).
+- 2026-12-22 (session 2, handover 2): Tasks 5, 6, 7 complete; Task 8 approved (eeefdf10) with a comment follow-up
+  running (Ruling 61, FIX_BASE 9a060a8b). Task 9 committed 9a060a8b; Opus review running -> task-9-review.md.
+  Task 10 brief ready (task-10-brief.md, BASE at dispatch). After Task 10: the coordinator's CUDA check
+  (`--speed gpu`, covers Tasks 6, 7, 10 shared headers), then Task 10's review.
