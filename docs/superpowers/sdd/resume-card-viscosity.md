@@ -54,6 +54,9 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
 - Rulings 86, 88: where edge points meet fitted points (a size change) the operator does not hold a linear shear
   steady (a constant stress gives a force there); main shares it. Also open given domain sides beside a fitted point.
   The size-change linear-shear test is a pin (2e-2, interior 2.5e-3) until the owner rules.
+- Ruling 90: a free solid's stretch part read at the motion before pressure (lag; spurious inertia 2 mu dt V/h^2
+  per stretch point, 2 kg at 1000 Pa s). Ruling 93: a blocking material face must join wet quarters (departs from
+  Ruling 69's open connection). Design D sign/name lines and the centre-of-mass condition go to as-built section 12.
 
 ## Rules that are easy to get wrong
 
@@ -160,3 +163,8 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   small dense system); its first commit fixes Task 23 re-review n2, n3, n4 (Ruling 88). OuterCountProbe: 19 outer on
   both scenes (decision 36 not hit). Agents keep piping the gate through grep: restate it in every dispatch.
   Rulings to 88.
+- 2026-12-22 (session 2, handover 11): Tasks 0-23 complete. Task 24 (coupled terms dense reference) c95e92db +
+  fix 1 d0b22901; fix rounds 2 and 3 BLOCKED (near face can be neither partial nor closed in a buildable 2x2x2
+  scene); fix round 4 (Opus, escalation) running per Ruling 93 (reference with face 13 fully blocked, builder check
+  on an open twin of the scene; full check disabled until near faces reach the rate points). After it: a scoped
+  Opus re-review; round 5 is the last before the breaker. Carry file holds Task 25/27/29/34/38 items. Rulings to 93.
