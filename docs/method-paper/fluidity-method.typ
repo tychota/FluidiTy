@@ -5867,19 +5867,21 @@ liquid blobs, which `pressure::ApplyZeroMeanToSealedBlobs` handles as before. Th
 that is linear in the direction, and the inner loop is not changed.
 
 *Where the terms come from.* Start from the continuous step. In the liquid, backward Euler gives
-$rho (bold(v) - bold(v)_"before") \/ Delta t = -nabla p + nabla dot (2 mu thin D(bold(v)))$ with $nabla dot bold(v) =
-0$ (or the squeezed form of @sec-pressure-law), where $D(bold(v))$ is the deformation rate of @eq:deformation-rate. Its
+$rho (bold(v) - bold(v)_"before") \/ Delta t = -nabla p + nabla dot (2 mu thin bold(epsilon)(bold(v)))$ with $nabla dot
+bold(v) = 0$ (or the squeezed form of @sec-pressure-law), where $bold(epsilon)(bold(v))$ is the deformation rate of
+@eq:deformation-rate (its entries are $D_(a b)$ there; here $D$ without an argument is the flow imbalance operator). Its
 weak form is the condition that the new velocity makes stationary
 $ F(bold(v)) = 1 / 2 integral rho |bold(v) - bold(v)_"before"|^2 dif V + \
-  (Delta t) / 2 integral 2 mu thin D(bold(v)) : D(bold(v)) dif V - \
+  (Delta t) / 2 integral 2 mu thin bold(epsilon)(bold(v)) : bold(epsilon)(bold(v)) dif V - \
   Delta t integral p thin nabla dot bold(v) dif V $
 over the velocities that the liquid, the material and the solids allow. The sum over the rate points is the middle
-integral: $integral 2 mu D : D dif V = sum_s W_s r_s^2$ (a shear counts twice in the tensor, hence $4 mu V$). The
-unknown velocities enter only through the face velocities of the liquid, the velocity of the material where the liquid
-touches it, and the motion of a solid where the liquid touches it. Setting the derivative of $F$ with respect to each
-unknown to 0 gives the first equation of @eq:viscosity-coupled once for each kind of unknown. This is why all three have
-a viscous term, and why that term is $Delta t thin E^T W (E bold(x) + bold(g))$ in each: it is the derivative of the
-same sum. The pressure is the multiplier of the volume balance, and its sign gives the push $-Delta t thin D^T bold(z)$.
+integral: $integral 2 mu bold(epsilon) : bold(epsilon) dif V = sum_s W_s r_s^2$ (a shear counts twice in the tensor,
+hence $4 mu V$). The unknown velocities enter only through the face velocities of the liquid, the velocity of the
+material where the liquid touches it, and the motion of a solid where the liquid touches it. Setting the derivative of
+$F$ with respect to each unknown to 0 gives the first equation of @eq:viscosity-coupled once for each kind of unknown.
+This is why all three have a viscous term, and why that term is $Delta t thin E^T W (E bold(x) + bold(g))$ in each: it
+is the derivative of the same sum. The pressure is the multiplier of the volume balance, and its sign gives the push
+$-Delta t thin D^T bold(z)$.
 
 *The sign of $D$.* $D$ is the `flow_imbalance` operator of @sec-pressure: inflow minus outflow, so a face from the low
 cell to the high cell has $-A$ in the equation of the low cell and $+A$ in that of the high cell. The force of the
@@ -5912,29 +5914,39 @@ surface, does not survive: the material sticks.
 *A free solid.* The solid has the mass $m$, the inertia tensor $I_"start"$ about its origin, which is its centre of
 mass, and the motion $bold(xi) = (V, Omega)$. Its momentum changes by the impulse of the pressures and of the viscous
 stress. A cell whose closed face piece of area $A$ lies on the solid, with the normal $n$ out of the liquid, pushes it
-with the force $A thin n thin p$ at the point $y$ of the piece and the torque $(y - "origin") times A thin n thin p$, so
-the push per unit of pressure is $(A thin n, A thin (y - "origin") times n)$, the `FreeSolidPush`. The liquid at the
-piece moves with the solid, with the normal velocity $n dot (V + Omega times (y - "origin")) = n dot V + ((y -
+with the force $A thin n thin p$ at the point $y$ of the piece and the torque $(y - "origin") times A thin n thin p$,
+so the push per unit of pressure is $(A thin n, A thin (y - "origin") times n)$, the `FreeSolidPush`. The liquid at
+the piece moves with the solid, with the normal velocity $n dot (V + Omega times (y - "origin")) = n dot V + ((y -
 "origin") times n) dot Omega$, so the `solid_volume_rate` of the piece is $A$ times that: the same six numbers as the
 push. $D_xi$ is minus the push, the sign of a solid that moves out along the normal and draws the liquid after it. The
 viscous part is the same derivative as for the material. A rate point that reads the solid at $Q$ reads the velocity
 $e_a dot V + ((Q - "origin") times e_a) dot Omega$ along axis $a$, which is $R bold(xi)$, so its entries on the six
 numbers are $c thin R$, and the block of the solid is $M_"solid" + Delta t thin R^T E_s^T W E_s R$ with $M_"solid" =
-op("diag")(m I_3, I_"start")$. (The block is diagonal only when the origin is the centre of mass; otherwise it holds
-the coupling $m [r]_times$ between the two parts.) The push of the pressures $-Delta t thin D_xi^T bold(z)$ plus the
-viscous push $-Delta t thin R^T E_s^T W (E bold(x) + bold(g))$ is $M_"solid" (bold(xi) - bold(xi)_"before")$: the
-identity of the paragraph on the force on every solid. As for the material, the stretch points read the blocked part of
-the solid at $bold(xi)_"before"$.
+op("diag")(m I_3, I_"start")$. (The block is block diagonal, with the mass and the tensor as its two blocks, only when
+the origin is the centre of mass; otherwise it holds the coupling $m [r]_times$ between the two parts. The builders
+require it: `origin_at_start` is the centre of mass, $I_"start"$ is in world axes about it, and the motion given to
+the contact code, the velocity of the centre of the solid's pose, is $V + Omega times ("centre" - "origin")$.) The
+push of the pressures $-Delta t thin D_xi^T bold(z)$ plus the viscous push $-Delta t thin R^T E_s^T W (E bold(x) +
+bold(g))$ is $M_"solid" (bold(xi) - bold(xi)_"before")$: the identity of the paragraph on the force on every solid. As
+for a material, the stretch points read the blocked part of the solid at the motion before pressure,
+$bold(xi)_"before"$: the viscous normal stress of the change of the motion in the step is left out of the liquid and
+is not given to the solid, so the system stays symmetric and the term is 0 at rest and as the viscosity goes to 0.
+What it leaves out is an extra inertia of the solid's normal motion: each stretch point that touches the solid with
+its whole face in plug motion has the weight $2 mu V$ and the coefficient $A \/ V = 1 \/ h$ on the normal velocity, so
+reading it at $bold(xi)$ would add $2 mu thin Delta t thin V \/ h^2$ to the inertia of that velocity. With $mu = 50$
+Pa s, $h = 0.1$ m and $Delta t = 0.01$ s it is $0.1$ kg for each such point, against the solid's mass of 0.5 kg in the
+reference scene.
 
-*A sealed gas blob.* Gas with $p V^gamma$ constant obeys $Delta q = -gamma p_"atmosphere" Delta V \/ V$ for a small
-change. The volume of the gas falls by the inflow of liquid and rises by the heat, so in one step $Delta q = gamma
-p_"atmosphere" ("inflow" + "heat_volume_rate" + "boundary_volume_rate") Delta t \/ V$. That is $S_j (q_j -
-q_(j,"carried")) = "inflow" + "heat_volume_rate" + "boundary_volume_rate"$ with $S_j = V \/ (gamma p_"atmosphere" Delta
-t)$: the equation of a cell, with $S_j$ for its squeeze allowance. The inflow is the open area times the velocity of the
-connection faces, the same $D bold(u)$ as for a cell. When the blob is the low end of a connection face, its push on
-the face is $A (q_j + o - p)$, with the offset $o$ of the connection (the `reference_pressure` less $q_j$) in the given
-push. The column of $q_j$ in the push is therefore the matrix row of $D$ of the blob, with the sign of
-@eq:viscosity-coupled.
+*A sealed gas blob.* Gas with $p V^gamma$ constant obeys $Delta q = -gamma p_0 Delta V \/ V$ for a small change about
+the background pressure $p_0$ of the blob (its absolute pressure, `background_pressure`, not the atmosphere's). Liquid
+that flows in squeezes the gas, and heat at a fixed volume raises the pressure in the same way as an inflow of the
+same volume rate would, so in one step $Delta q = gamma p_0 ("inflow" + "heat_volume_rate" + "boundary_volume_rate")
+Delta t \/ V$. That is $S_j (q_j - q_(j,"carried")) = "inflow" + "heat_volume_rate" + "boundary_volume_rate"$ with
+$S_j = V \/ (gamma p_0 Delta t)$: the equation of a cell, with $S_j$ for its squeeze allowance. The inflow is the open
+area times the velocity of the connection faces, the same $D bold(u)$ as for a cell. When the blob is the low end of a
+connection face, its push on the face is $A (q_j + o - p)$, with the offset $o$ of the connection (the
+`reference_pressure` less $q_j$) in the given push. The column of $q_j$ in the push is therefore the matrix row of $D$
+of the blob, with the sign of @eq:viscosity-coupled.
 
 *Why the dense reference is symmetric and positive.* $K = M + Delta t thin E^T W E$ is a Gram matrix of the rate
 points plus a positive diagonal (the masses and the inertia tensor), so it is symmetric and positive definite on all
@@ -5942,7 +5954,9 @@ of $bold(x)$, for any set of rate points. The operator on the pressures is $Delt
 part is symmetric and positive semidefinite, and $C$ is positive on the blobs and on the cells that can be squeezed.
 Its null space is the constants of a sealed liquid blob that no solid or material pushes. The reference builds the
 push from the forces and $D$ from the flow of volume, separately, and its test shows that they are minus each other
-entry by entry; a test with a wrong sign shows that a mistake would be found. The sparse code stores each coefficient
+entry by entry. Giving the near face's flow the wrong sign makes the operator of the pressures asymmetric, and the wrong
+sign of the angular part of $R$ turns the entry of a liquid face with the angular velocity from $-0.003$ to $+0.003$.
+The sparse code stores each coefficient
 scaled by $hat(c) = sqrt(Delta t W) c$. Then $Delta t thin E^T W E = hat(E)^T hat(E)$ and the stored rate is
 $sqrt(Delta t W)$ times the plain rate, so a sparse result maps onto the plain form by dividing each stored
 coefficient by $sqrt(Delta t W)$ of its point.

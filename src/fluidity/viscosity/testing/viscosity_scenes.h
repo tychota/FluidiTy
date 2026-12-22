@@ -27,8 +27,9 @@
 //   size change    the scene's grid has two size levels: cells of 1/n m and cells of 2/n m, the change at z 0.5
 //                  (at x 0.5 in the planar extension)
 // Owns:    SceneLayout, ShearChannelSettings, PlanarExtensionSettings, LiquidBlockInAirSettings, SyrupColumnSettings,
-//          ClosedBoxSettings, CubePlacement, CubeDensities, FloatingCubeSettings, ViscousScene, BuildViscousScene
-//          (six overloads), SnapSolidDistance, SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
+//          ClosedBoxSettings, CubePlacement, CubeDensities, FloatingCubeSettings, CoupledTermsSceneSettings,
+//          ViscousScene, BuildViscousScene (seven overloads), SnapSolidDistance, SolidFacesProblem,
+//          SolidFacesFailure, CheckSolidFacesClosed
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, Solid, Box, ClosedSides (contact/solid_shapes.h),
 //          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
 //          PressureEquations, PressureFailure (pressure/testing/pressure_scenes.h and the pressure headers it
@@ -45,19 +46,23 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
+#include "fluidity/base/mat3.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/viscosity/deformation_rate.h"
 
@@ -186,6 +191,79 @@ struct FloatingCubeSettings {
   double dt = pressure::kEquationStepDuration;  // s.
 };
 
+// The eight cells of the dense reference of the coupled terms (viscosity/testing/coupled_terms_reference.h), built as
+// the builders of the rebuild see them: a grid of 2 x 2 x 2 cells of 0.1 m, the cell at (x, y, z) numbered x + 2 y + 4
+// z.
+//
+// Grid and geometry: cell 0 holds gas (the sealed gas blob: kAir, a surface at its three inner sides) and the other
+//   seven hold liquid. Solids: 1 the domain box, closed on every side but the top, slip length +infinity; 2 the free
+//   solid, a contact::Box plate of 0.4 x 0.4 x 0.1 m centred over the four upper cells (its lower side on z = 0.2 m, it
+//   overhangs the grid in x and y), slip length 0, at the motion that `solid_velocity` and `solid_angular_velocity`
+//   give about `solid_origin` (the box's own origin is its centre, so the linear velocity of the box is V + Omega x
+//   (centre - origin)). The plate is thicker than its closed piece, and a free solid a cell thick would close the whole
+//   cell: a cell whose eight corners all lie on solids is solid, so a one-cell-thick plane, or a solid cell between
+//   liquid cells, cannot be built. Every face piece of the liquid cells is fully open except the four that the plate
+//   closes: pressure's geometry cannot cut a face between two liquid cells to a share, so the face between cells 1
+//   and 3 is open over its whole 0.01 m2 here, and only the equations carry its near material face.
+// Equations: the pressure equations of the scene with one sealed gas blob (cell 0, `blob_reference_offset` Pa above
+//   its background at its connections), one blocking-material face (the face between cells 1 and 3, with the area the
+//   material blocks), one free solid (mass, inertia, motion before pressure and the pushes of cells 4 to 7, which
+//   touch it), the liquid velocities before pressure `face_velocity_before` and an added volume rate in cell 5.
+//   `solid_origin` is the centre of mass of the solid, which is not the centre of its box: the mass is not uniform on
+//   purpose, so a mistake that takes the box centre for the origin shows. `solid_inertia` is in world axes about it.
+// Liquid: `density` and `viscosity` in every liquid cell.
+struct CoupledTermsSceneSettings {
+  double viscosity = 50;  // Pa s.
+  double dt = 0.01;  // s.
+  double density = 1000;  // kg/m3.
+  // m/s along +axis, by face: the faces between cells 0-1, 1-2, 2-3, 4-5, 5-6 (x) and 0-4, 1-5, 2-6 (y).
+  std::array<double, 12> face_velocity_before = {
+      0.05,
+      0.02,
+      -0.03,
+      0.04,
+      0.01,
+      -0.02,
+      0.03,
+      0.015,
+      -0.04,
+      0.025,
+      -0.015,
+      0.035,
+  };
+  double added_volume_rate_of_cell_5 = 1e-6;  // m3/s.
+  // The blocking-material face between cells 1 and 2.
+  double near_face_blocked_area = 0.004;  // m2.
+  double near_face_mass = 0.12;  // kg.
+  double near_face_velocity_before = 0.06;  // m/s along +x.
+  // The sealed gas blob in cell 0.
+  double gas_volume = 1e-3;  // m3.
+  double heat_ratio = 1.4;
+  double background_pressure = 101325;  // Pa absolute.
+  double blob_pressure_above_atmosphere = 30;  // Pa, the carried value.
+  double blob_reference_offset = 5;  // Pa above the background, at the blob's connections.
+  double heat_volume_rate = 2e-6;  // m3/s.
+  double boundary_volume_rate = 0.5e-6;  // m3/s.
+  // The free solid, the plate over cells 4 to 7. The origin is its centre of mass; V and Omega are about it, in world
+  // axes.
+  double solid_mass = 0.5;  // kg.
+  Vec3 solid_origin = {.x = 0.12, .y = 0.08, .z = 0.24};  // m.
+  Mat3 solid_inertia = {
+      // kg m2, about the origin, world axes.
+      .xx = 1.2e-3,
+      .xy = 1e-4,
+      .xz = -5e-5,
+      .yx = 1e-4,
+      .yy = 1.0e-3,
+      .yz = 8e-5,
+      .zx = -5e-5,
+      .zy = 8e-5,
+      .zz = 0.9e-3,
+  };
+  Vec3 solid_velocity = {.x = 0.02, .y = -0.01, .z = 0.005};  // m/s, of the origin.
+  Vec3 solid_angular_velocity = {.x = 0.1, .y = -0.2, .z = 0.3};  // rad/s.
+};
+
 // A built scene. Held by a unique_ptr: the equations and the geometry point into the members, so the object is not
 // moved or copied.
 struct ViscousScene {
@@ -194,8 +272,17 @@ struct ViscousScene {
   std::unique_ptr<pressure::EquationScene> pressure_scene;
   // The equations of the pressure solve built from the scene's inputs, blocking_faces included.
   pressure::PressureEquations equations;
-  // The blocking-material faces given to the equations, ascending by face place. Empty in every scene this file builds.
+  // The blocking-material faces given to the equations, ascending by face place. Empty except in the coupled terms
+  // scene.
   std::vector<pressure::BlockingMaterialFace> blocking_faces;
+  // The sealed gas blobs given to the equations, with their blob of each cell and their gas pressure above the
+  // background by cell (the equations read the arrays when they are built). Empty and unset except in the coupled
+  // terms scene.
+  std::vector<pressure::SealedGasBlob> sealed_gas_blobs;
+  std::optional<pressure::HeldCellValues<std::uint32_t>> sealed_gas_blob_of_cell;
+  std::optional<pressure::HeldCellValues<double>> gas_pressure_above_background;
+  // The motion before pressure of each free solid given to the equations, 6 numbers for a solid (V then Omega).
+  std::vector<double> free_solid_motion_before_pressure;
   std::vector<contact::Solid> solids;  // Ascending solid_id, from 1.
   std::vector<double> solid_slip_length;  // m, one for each entry of `solids`.
   // Pa s, by cell place: the liquid's in every cell with filled_volume > 0 (a kAir surface cell that holds liquid
@@ -228,6 +315,9 @@ std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildVis
 );
 std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
     const FloatingCubeSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const CoupledTermsSceneSettings& settings
 );
 
 // The plane rule: gives 0 for a distance within kSolidPlaneTolerance x `smallest_cell_width` of 0, else the distance.

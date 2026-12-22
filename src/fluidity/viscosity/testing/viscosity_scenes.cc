@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -33,6 +34,7 @@
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 
 namespace fluidity::viscosity::testing {
@@ -162,11 +164,20 @@ struct SceneParts {
   std::function<double(Vec3 cell_centre)> viscosity_at;
   double step_duration = 0;  // s.
   double gravity = 0;  // m/s2.
+  // The room of the buffers for blocking-material faces and sealed gas blobs: 0 for a scene with none.
+  std::uint32_t max_blocking_material_faces = 0;
+  std::uint32_t max_sealed_gas_blobs = 0;
+  // Called after the viscosity is read and before the equations are built, to fill what the scene gives the equations
+  // beyond the arrays every scene has: faces, blobs, pushes, velocities. Empty: nothing more.
+  std::function<std::expected<void, pressure::PressureFailure>(ViscousScene&)> prepare_equation_inputs = nullptr;
 };
 
 // The buffer limits of a scene: its blocks, its size levels, and the viscous arrays.
-pressure::BufferSizes
-BuildViscousBufferSizes(const grid::StaggeredGrid& staggered_grid, std::uint8_t size_level_count) {
+pressure::BufferSizes BuildViscousBufferSizes(
+    const grid::StaggeredGrid& staggered_grid,
+    std::uint8_t size_level_count,
+    const SceneParts& parts
+) {
   const std::uint32_t block_count = staggered_grid.counts().cell_blocks;
   return {
       .max_cells = block_count * 64,
@@ -177,6 +188,8 @@ BuildViscousBufferSizes(const grid::StaggeredGrid& staggered_grid, std::uint8_t 
       .max_free_solid_pushes = 64,
       .has_viscous_ingredient = true,
       .size_level_count = size_level_count,
+      .max_blocking_material_faces = parts.max_blocking_material_faces,
+      .max_sealed_gas_blobs = parts.max_sealed_gas_blobs,
   };
 }
 
@@ -239,7 +252,7 @@ SceneResult BuildAssembledScene(SceneParts parts) {
   // Step 3: the buffers carry the cell eighths and face piece centres that viscosity reads, which pressure's own
   // builder of this scene (BuildEquationSceneFromFunctions) does not ask for.
   std::expected<pressure::PressureBuffersHeld, pressure::PressureFailure> held =
-      pressure::BuildHeldPressureBuffers(BuildViscousBufferSizes(staggered_grid, size_level_count), RunOn::kCpu);
+      pressure::BuildHeldPressureBuffers(BuildViscousBufferSizes(staggered_grid, size_level_count, parts), RunOn::kCpu);
   if (!held.has_value()) {
     return std::unexpected(held.error());
   }
@@ -291,8 +304,20 @@ SceneResult BuildAssembledScene(SceneParts parts) {
   }
 
   // Step 6.
+  if (parts.prepare_equation_inputs) {
+    const std::expected<void, pressure::PressureFailure> prepared = parts.prepare_equation_inputs(*scene);
+    if (!prepared.has_value()) {
+      return std::unexpected(prepared.error());
+    }
+  }
   pressure::EquationInputs inputs = pressure_scene.inputs();
   inputs.blocking_material_faces = std::span<const pressure::BlockingMaterialFace>(scene->blocking_faces);
+  if (scene->sealed_gas_blob_of_cell.has_value() && scene->gas_pressure_above_background.has_value()) {
+    inputs.sealed_gas_blobs = std::span<const pressure::SealedGasBlob>(scene->sealed_gas_blobs);
+    inputs.sealed_gas_blob_of_cell = &scene->sealed_gas_blob_of_cell->values;
+    inputs.gas_pressure_above_background = &scene->gas_pressure_above_background->values;
+  }
+  inputs.free_solid_motion_before_pressure = std::span<const double>(scene->free_solid_motion_before_pressure);
   const std::expected<pressure::PressureEquations, pressure::PressureFailure> equations =
       pressure::BuildPressureEquations(inputs, *pressure_scene.held.buffers);
   if (!equations.has_value()) {
@@ -377,6 +402,250 @@ int ComputeWholeCellCount(double length, double cell_width) {
   const double count = std::round(length / cell_width);
   const bool is_whole = count >= 1.0 && std::abs((count * cell_width) - length) <= kWholeCellTolerance * cell_width;
   return is_whole ? static_cast<int>(count) : -1;
+}
+
+// ---- The scene of the coupled terms ----
+
+constexpr double kCoupledWidth = 0.1;  // m, every cell of the scene.
+constexpr double kCoupledFaceArea = kCoupledWidth * kCoupledWidth;  // m2.
+constexpr double kCoupledPlateHeight = 2.0 * kCoupledWidth;  // m, the plane of the free solid's surface.
+
+std::unexpected<pressure::PressureFailure> BuildFailureAt(pressure::PressureError error) {
+  return std::unexpected(pressure::PressureFailure{.error = error});
+}
+
+// The distance to the liquid surface of the coupled terms scene: the gas of cell 0, the box [0, 0.1]^3, is air (above
+// 0) and everything else is liquid (below 0). Each side is a difference with a lattice value, so a position on a side
+// gives exactly 0.
+double ComputeDistanceToGasCell(Vec3 position, const void* /*context*/) {
+  const double along_x = std::max(0.0 - position.x, position.x - kCoupledWidth);
+  const double along_y = std::max(0.0 - position.y, position.y - kCoupledWidth);
+  const double along_z = std::max(0.0 - position.z, position.z - kCoupledWidth);
+  return -std::max({along_x, along_y, along_z});
+}
+
+// The motion of the free solid, the plate on top of the scene: the velocity of a point is V + Omega x (point - origin),
+// which is what the faces it closes are given at.
+struct CoupledSolidMotion {
+  Vec3 origin{};  // m, the centre of mass.
+  Vec3 velocity{};  // m/s, of the origin.
+  Vec3 angular_velocity{};  // rad/s.
+  double tolerance = 0;  // m.
+};
+
+// The solid's velocity along +axis at a face place on the plate (the plane z = 0.2 m), 0 at every other place.
+double ComputeCoupledSolidVelocity(Vec3 face_position, Axis axis, const void* context) {
+  const CoupledSolidMotion& solid = *static_cast<const CoupledSolidMotion*>(context);
+  if (std::abs(face_position.z - kCoupledPlateHeight) > solid.tolerance) {
+    return 0.0;
+  }
+  const Vec3 velocity = solid.velocity + math::Cross(solid.angular_velocity, face_position - solid.origin);
+  if (axis == Axis::kX) {
+    return velocity.x;
+  }
+  return axis == Axis::kY ? velocity.y : velocity.z;
+}
+
+// The face place of the face on `axis` whose high cell is `high_cell`, at size level 0.
+grid::FacePlaceIndex FindCoupledFace(const grid::GridTables& tables, Axis axis, grid::CellCoord high_cell) {
+  return grid::FindFacePlace(tables, grid::ToFacePieceId(axis, grid::SizeLevel{0}, high_cell));
+}
+
+grid::CellCoord ToCoupledCoord(int cell_number) {
+  return {.x = cell_number % 2, .y = (cell_number / 2) % 2, .z = cell_number / 4};
+}
+
+// The place of the cell with number `cell_number` of the scene: x + 2 y + 4 z.
+grid::CellPlaceIndex FindCoupledCell(const grid::GridTables& tables, int cell_number) {
+  return grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, ToCoupledCoord(cell_number)));
+}
+
+// The axis and the high cell (by number) of one liquid face of the scene.
+struct CoupledLiquidFace {
+  Axis axis = Axis::kX;
+  int high_cell_number = 0;
+};
+
+// The liquid faces in the order of CoupledTermsSceneSettings::face_velocity_before: 0-1, 0-2, 0-4 (the blob's), 1-3
+// (the open part of the near face's), 2-3, 1-5, 2-6, 3-7, 4-5, 4-6, 5-7, 6-7.
+constexpr std::array<CoupledLiquidFace, 12> kCoupledLiquidFaces = {
+    CoupledLiquidFace{.axis = Axis::kX, .high_cell_number = 1},
+    CoupledLiquidFace{.axis = Axis::kY, .high_cell_number = 2},
+    CoupledLiquidFace{.axis = Axis::kZ, .high_cell_number = 4},
+    CoupledLiquidFace{.axis = Axis::kY, .high_cell_number = 3},
+    CoupledLiquidFace{.axis = Axis::kX, .high_cell_number = 3},
+    CoupledLiquidFace{.axis = Axis::kZ, .high_cell_number = 5},
+    CoupledLiquidFace{.axis = Axis::kZ, .high_cell_number = 6},
+    CoupledLiquidFace{.axis = Axis::kZ, .high_cell_number = 7},
+    CoupledLiquidFace{.axis = Axis::kX, .high_cell_number = 5},
+    CoupledLiquidFace{.axis = Axis::kY, .high_cell_number = 6},
+    CoupledLiquidFace{.axis = Axis::kY, .high_cell_number = 7},
+    CoupledLiquidFace{.axis = Axis::kX, .high_cell_number = 7},
+};
+
+// Gives the equations of the coupled terms scene what no other scene gives them: the liquid velocities, the added
+// volume rate of cell 5, the blocking-material face between cells 1 and 3, the sealed gas blob in cell 0 and the free
+// solid with the pushes of cells 4 to 7, the four cells under it.
+std::expected<void, pressure::PressureFailure>
+ApplyCoupledTermsInputs(ViscousScene& scene, const CoupledTermsSceneSettings& settings) {
+  pressure::EquationScene& pressure_scene = *scene.pressure_scene;
+  const grid::StaggeredGrid& staggered_grid = pressure_scene.test_grid.grid;
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+
+  // Step 1: the liquid velocities before pressure.
+  for (std::size_t index = 0; index < kCoupledLiquidFaces.size(); ++index) {
+    const grid::FacePlaceIndex face = FindCoupledFace(
+        tables,
+        kCoupledLiquidFaces[index].axis,
+        ToCoupledCoord(kCoupledLiquidFaces[index].high_cell_number)
+    );
+    if (face.value == grid::kNoIndex) {
+      return BuildFailureAt(pressure::PressureError::kInternalFault);
+    }
+    pressure_scene.arrays.velocity_before_pressure.data()[face.value] = settings.face_velocity_before[index];
+  }
+  const grid::CellPlaceIndex cell_5 = FindCoupledCell(tables, 5);
+  pressure_scene.arrays.added_volume_rate.data()[cell_5.value] = settings.added_volume_rate_of_cell_5;
+
+  // Step 2: the blocking-material face between cells 1 and 3 (the y face whose high cell is cell 3).
+  const grid::FacePlaceIndex near_face = FindCoupledFace(tables, Axis::kY, ToCoupledCoord(3));
+  if (near_face.value == grid::kNoIndex) {
+    return BuildFailureAt(pressure::PressureError::kInternalFault);
+  }
+  const pressure::BlockingMaterialFace blocking_face = {
+      .face_piece_index = near_face,
+      .material_set = 0,
+      .blocked_area = settings.near_face_blocked_area,
+      .face_mass = settings.near_face_mass,
+      .velocity_before_pressure = settings.near_face_velocity_before,
+      .coverage_volume_rate = 0.0,
+  };
+  scene.blocking_faces = {blocking_face};
+
+  // Step 3: the sealed gas blob in cell 0, whose connections carry the reference offset.
+  std::optional<pressure::HeldCellValues<std::uint32_t>> blob_of_cell =
+      pressure::BuildHeldCellValues<std::uint32_t>(staggered_grid, pressure::kNoBlob);
+  std::optional<pressure::HeldCellValues<double>> gas_pressure =
+      pressure::BuildHeldCellValues<double>(staggered_grid, 0.0);
+  if (!blob_of_cell.has_value() || !gas_pressure.has_value()) {
+    return BuildFailureAt(pressure::PressureError::kOutOfMemory);
+  }
+  const grid::CellPlaceIndex gas_cell = FindCoupledCell(tables, 0);
+  blob_of_cell->values.data()[gas_cell.value] = 0;
+  gas_pressure->values.data()[gas_cell.value] = settings.blob_reference_offset;
+  scene.sealed_gas_blob_of_cell = std::move(blob_of_cell);
+  scene.gas_pressure_above_background = std::move(gas_pressure);
+  const pressure::SealedGasBlob sealed_gas_blob = {
+      .first_cell_index = gas_cell,
+      .gas_volume = settings.gas_volume,
+      .background_pressure = settings.background_pressure,
+      .heat_ratio = settings.heat_ratio,
+      .pressure_above_atmosphere = settings.blob_pressure_above_atmosphere,
+      .heat_volume_rate = settings.heat_volume_rate,
+      .boundary_volume_rate = settings.boundary_volume_rate,
+  };
+  scene.sealed_gas_blobs = {sealed_gas_blob};
+
+  // Step 4: the free solid. An equation is numbered by the rank of its cell among the cells that hold liquid, in
+  // ascending cell place: cells 1 to 7 are equations 0 to 6. The four under the plate push it along +z, each at the
+  // centre of its top face.
+  pressure_scene.arrays.free_solids = {{.mass = settings.solid_mass, .inertia_at_start = settings.solid_inertia}};
+  scene.free_solid_motion_before_pressure = {
+      settings.solid_velocity.x,
+      settings.solid_velocity.y,
+      settings.solid_velocity.z,
+      settings.solid_angular_velocity.x,
+      settings.solid_angular_velocity.y,
+      settings.solid_angular_velocity.z,
+  };
+  pressure_scene.arrays.free_solid_pushes.clear();
+  for (int cell_number = 4; cell_number < 8; ++cell_number) {
+    const grid::CellCoord coord = ToCoupledCoord(cell_number);
+    const Vec3 face_centre = {
+        .x = (static_cast<double>(coord.x) + 0.5) * kCoupledWidth,
+        .y = (static_cast<double>(coord.y) + 0.5) * kCoupledWidth,
+        .z = kCoupledPlateHeight,
+    };
+    const Vec3 force = {.x = 0.0, .y = 0.0, .z = kCoupledFaceArea};
+    pressure_scene.arrays.free_solid_pushes.push_back({
+        .solid_index = 0,
+        .equation_index = static_cast<std::uint32_t>(cell_number - 1),
+        .force_per_pressure = force,
+        .torque_per_pressure = math::Cross(face_centre - settings.solid_origin, force),
+    });
+  }
+  return {};
+}
+
+SceneResult BuildCoupledTermsScene(const CoupledTermsSceneSettings& settings) {
+  const bool is_valid = settings.viscosity >= 0.0 && settings.dt > 0.0 && settings.density > 0.0
+      && settings.near_face_blocked_area > 0.0 && settings.near_face_mass > 0.0 && settings.solid_mass > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const GridCells cells = {.x = 2, .y = 2, .z = 2};
+  const Vec3 high_corner = ToBoxCorner(cells, kCoupledWidth);
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, kCoupledWidth, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  // The free solid is a plate: a box that fills z in [0.2, 0.3] and runs past the domain in x and y, so its lower side
+  // is the plane z = 0.2 over the whole top of the scene. The box's own origin is its centre; the contact solid's
+  // velocity is that of the box's origin, so it is V + Omega x (centre - origin).
+  const Vec3 plate_centre = {.x = 0.5 * high_corner.x, .y = 0.5 * high_corner.y, .z = high_corner.z + 0.05};
+  const contact::Box plate = {
+      .center = plate_centre,
+      .axes = kIdentity,
+      .half_size = {.x = high_corner.x, .y = high_corner.y, .z = 0.05},
+  };
+  const contact::SolidMotion motion = {
+      .linear_velocity =
+          settings.solid_velocity + math::Cross(settings.solid_angular_velocity, plate_centre - settings.solid_origin),
+      .angular_velocity = settings.solid_angular_velocity,
+  };
+  contact::Solid free_solid = contact::ToSolid(plate, motion, 2);
+  free_solid.reports_reaction = true;
+  const CoupledSolidMotion solid_motion = {
+      .origin = settings.solid_origin,
+      .velocity = settings.solid_velocity,
+      .angular_velocity = settings.solid_angular_velocity,
+      .tolerance = 0.25 * kCoupledWidth,
+  };
+  // The domain box closes every side but the top, which the plate closes.
+  const contact::ClosedSides sides_closed = {
+      .left = true,
+      .right = true,
+      .front = true,
+      .back = true,
+      .bottom = true,
+      .top = false,
+  };
+  const double viscosity = settings.viscosity;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(high_corner, sides_closed), free_solid},
+      .solid_slip_length = {kInfinity, 0.0},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceToGasCell,
+      .surface_context = nullptr,
+      .given_velocity = ComputeCoupledSolidVelocity,
+      .given_velocity_context = &solid_motion,
+      .density = settings.density,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = settings.dt,
+      .gravity = 0.0,
+      .max_blocking_material_faces = 4,
+      .max_sealed_gas_blobs = 4,
+      .prepare_equation_inputs =
+          [&settings](ViscousScene& scene) {
+            return ApplyCoupledTermsInputs(scene, settings);
+          },
+  };
+  return BuildAssembledScene(std::move(parts));
 }
 
 }  // namespace
@@ -724,6 +993,10 @@ SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
       .gravity = settings.gravity,
   };
   return BuildAssembledScene(std::move(parts));
+}
+
+SceneResult BuildViscousScene(const CoupledTermsSceneSettings& settings) {
+  return BuildCoupledTermsScene(settings);
 }
 
 // One pass per kind of problem, in the order the header gives.
