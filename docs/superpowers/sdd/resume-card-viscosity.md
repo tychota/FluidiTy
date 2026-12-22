@@ -113,3 +113,7 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   running (Ruling 61, FIX_BASE 9a060a8b). Task 9 committed 9a060a8b; Opus review running -> task-9-review.md.
   Task 10 brief ready (task-10-brief.md, BASE at dispatch). After Task 10: the coordinator's CUDA check
   (`--speed gpu`, covers Tasks 6, 7, 10 shared headers), then Task 10's review.
+- 2026-12-22 (session 2, handover 3): Tasks 0-9 complete. Task 10 f4e594cc + CUDA fix 640b626e; CUDA check 2 PASS at
+  640b626e (first CUDA check failed: nvcc #177-D on locals used only in designated initializers — warn device
+  implementers). Task 10 Opus review running -> task-10-review.md. Task 11 implementer running (BASE 640b626e).
+  Task 12 next (brief not yet written). implementer-rules.md now forbids piping the gate.
