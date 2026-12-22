@@ -1,0 +1,7 @@
+# FNV-1a 64 digests of the words (the bit patterns of the values, in place order) of the outputs of
+# the linear shear channel (JointSolve.LinearShear*): n 16, ratio 1, plate 1 m/s, dt 0.005 s, 10 steps.
+# Written by FLUIDITY_WRITE_VISCOSITY_DATA=1 and checked on every other run. Line: name digest
+linear_shear_same_size_pressure 6fad206111ed71c1
+linear_shear_same_size_velocity ff2b391f343fc1f9
+linear_shear_size_change_pressure 9ab999f62ac5d122
+linear_shear_size_change_velocity c5aa80e9d6bc496e

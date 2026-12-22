@@ -28,3 +28,6 @@ SnapSolidDistance  # decided name (design 06 D5): snaps a solid distance within 
 IsPiece  # test predicate of the viscosity scene tests: true when a face place holds a face piece
 RunViscousSceneSteps  # name given by the task brief: runs several steps of a held viscous scene, each one ApplyStepStart then the joint solve
 IsEveryOutputTheSentinel  # test predicate of the joint solve tests: true when every value of both output arrays is still the sentinel
+IsDataFileToBeWritten  # test predicate of the joint solve tests: true when FLUIDITY_WRITE_VISCOSITY_DATA is 1
+IsSameOutputBits  # test predicate of the joint solve tests: true when two runs hold the same output digests
+PrintProbe  # test output of the joint solve probe: prints the counts and the seconds of one probe to standard output

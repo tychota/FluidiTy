@@ -176,3 +176,20 @@ fluidity_add_test(
   LINKS
   fluidity_viscosity_test_support
 )
+
+fluidity_add_test(
+  joint_solve_functional_test
+  SOURCES
+  joint_solve.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+target_compile_definitions(
+  joint_solve_functional_test
+  PRIVATE
+    FLUIDITY_JOINT_SOLVE_WORDS_PATH="${CMAKE_SOURCE_DIR}/tests/viscosity/data/joint_solve_uncoupled_words.txt"
+)
