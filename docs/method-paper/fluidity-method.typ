@@ -5511,7 +5511,7 @@ the fitted points, the others keep their edge points, and the fit of the big cel
   placement: auto,
   caption: [Where the sizes meet, the liquid quarters join the fitted shear point of their cell (orange); where four
     cells have one size, they keep an edge shear point (blue). The fit of the big cell picks four faces in the order of
-    their distance from its centre: 1 to 3 are drawn, the fourth is in the next slice.],
+    their distance from its centre: 1 to 3 are drawn; the fourth lies off the plane.],
 ) <fig-viscosity-size-change>
 
 *Order.* The rate points are put in the order of the cell block of their cell, then the ascending `CellId`, then
@@ -5528,8 +5528,8 @@ no sum across threads and so no floating-point atomic.
 #figure(
   viscosity-two-passes-figure(),
   placement: auto,
-  caption: [The operator is two gathers over the same links: each rate point sums its faces, then each face sums its
-    rate points, both in a fixed order (the small numbers), so no sum is shared between threads.],
+  caption: [In an example, the operator is two gathers over the same links: each rate point sums its faces, then each
+    face sums its rate points, both in a fixed order (the small numbers), so no sum is shared between threads.],
 ) <fig-viscosity-two-passes>
 
 *The check.* Faces that are given are not solved. Their velocity times their coefficient moves into

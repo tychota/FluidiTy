@@ -144,12 +144,12 @@
     stroke: guide-stroke + palette.liquid,
   )
   legend-text((legend-x + 0.4, 2.2), [the four liquid quarters it weighs])
-  rect((legend-x - 0.2, 1.1 - 0.2), (legend-x + 0.2, 1.1 + 0.2), fill: quarter-fill, stroke: none)
-  legend-text((legend-x + 0.4, 1.1), [a liquid quarter of the cell])
+  rect((legend-x - 0.2, 1.4 - 0.2), (legend-x + 0.2, 1.4 + 0.2), fill: quarter-fill, stroke: none)
+  legend-text((legend-x + 0.4, 1.4), [a liquid quarter of the cell])
 
   // Axes.
   coloured-arrow((legend-x - 0.2, -0.2), (legend-x + 0.9, -0.2), small: false)
-  coloured-arrow((legend-x - 0.2, -0.2), (legend-x - 0.2, 0.9), small: false)
+  coloured-arrow((legend-x - 0.2, -0.2), (legend-x - 0.2, 0.5), small: false)
   content((legend-x + 1.1, -0.2), anchor: "west", padding: 0.04, text(weight: "bold")[X])
-  content((legend-x - 0.2, 1.1), anchor: "south", padding: 0.04, text(weight: "bold")[Z])
+  content((legend-x - 0.2, 0.7), anchor: "south", padding: 0.04, text(weight: "bold")[Z])
 })

@@ -3,9 +3,9 @@
 // small cells beside it each hold a fitted shear point. A liquid quarter at a corner whose four cells are one size
 // keeps an edge shear point (blue); a liquid quarter at a corner where the sizes meet joins the fitted shear point of
 // its cell (orange, with a line to the cell's centre). For the big cell, the four face positions the fit picks are
-// the faces of the X axis taken in order of squared offset from the centre: the left side (1), the two small sides
-// (2 and 3, in either order, since they tie), and a left side one cell off the slice (4, not drawn), the first
-// position that does not lie in the slice.
+// the faces of the X axis taken in order of squared offset from the centre: the left side (1) and the two small sides
+// (2 and 3, which tie in distance). The fourth is the first candidate off the plane of the first three; it lies in a
+// neighbouring slice along Y, which is not drawn, so it is only tagged "4" with an arrow out of the drawing.
 
 #import "../figure_style.typ": *
 
@@ -19,7 +19,7 @@
   let edge-fill = palette.liquid.lighten(55%)
   let fitted-fill = palette.particle.lighten(30%)
 
-  // The cells: three rows of two big cells, and six rows of two columns of small cells beside them.
+  // The cells: three lines of two big cells, and six lines of two small cells beside them.
   for column in range(2) {
     for line-index in range(3) {
       rect(
@@ -109,6 +109,18 @@
   pick((2, 3), 1, (-0.42, 0.0))
   pick((4, 3.5), 2, (0.0, 0.0))
   pick((4, 2.5), 3, (0.0, 0.0))
+  // The fourth position is off the plane: a tag with an arrow out of the drawing, at the left of the big cell.
+  line(
+    at(1.2, 5.0),
+    at(1.2, 5.6),
+    stroke: 1.4 * geometry-stroke + palette.highlight,
+    mark: (end: ">", fill: palette.highlight),
+  )
+  content(
+    (at(1.2, 5.6).at(0), at(1.2, 5.6).at(1) + 0.25),
+    padding: 0.0,
+    text(size: inset-label-size, weight: "bold", fill: palette.highlight)[4],
+  )
 
   // The legend.
   let legend-x = 8.1
@@ -122,14 +134,14 @@
     }),
   )
   rect((legend-x - 0.2, 6.6 - 0.2), (legend-x + 0.2, 6.6 + 0.2), fill: edge-fill, stroke: guide-stroke + black)
-  legend-text((legend-x + 0.5, 6.6), [quarter that keeps an edge shear point at its corner (square)])
+  legend-text((legend-x + 0.5, 6.6), [quarter that keeps an edge shear point (red square) at its corner])
   rect((legend-x - 0.2, 5.2 - 0.2), (legend-x + 0.2, 5.2 + 0.2), fill: fitted-fill, stroke: guide-stroke + black)
   legend-text((legend-x + 0.5, 5.2), [quarter that joins the fitted point of its cell])
   circle((legend-x, 4.0), radius: 0.1, fill: palette.solid, stroke: 0.5 * geometry-stroke + white)
   legend-text((legend-x + 0.5, 4.0), [fitted shear point, at the cell centre])
   circle((legend-x, 2.9), radius: 0.2, fill: white, stroke: 1.4 * geometry-stroke + palette.highlight)
-  legend-text((legend-x + 0.5, 2.9), [face positions the fit of the big cell picks, in order])
-  legend-text((legend-x + 0.5, 1.5), [The fourth is the left side of the next slice (not drawn).])
+  legend-text((legend-x + 0.5, 2.9), [face positions the fit of the big cell picks, in order of distance; 2 and 3 tie])
+  legend-text((legend-x + 0.5, 1.4), [The fourth lies off this plane, in a neighbouring slice along Y (not drawn).])
   coloured-arrow((legend-x - 0.2, -0.2), (legend-x + 0.9, -0.2), small: false)
   coloured-arrow((legend-x - 0.2, -0.2), (legend-x - 0.2, 0.9), small: false)
   content((legend-x + 1.1, -0.2), anchor: "west", padding: 0.04, text(weight: "bold")[X])

@@ -21,7 +21,7 @@
 
   let order-number(point, number, colour) = {
     circle(point, radius: 0.16, fill: white, stroke: guide-stroke + colour)
-    content(point, padding: 0.0, text(size: 5.5pt, str(number)))
+    content(point, padding: 0.0, text(size: inset-label-size, str(number)))
   }
 
   for (index, centre-x) in face-x.enumerate() {
