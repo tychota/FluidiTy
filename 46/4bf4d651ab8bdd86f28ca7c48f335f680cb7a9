@@ -1,0 +1,33 @@
+src/fluidity/viscosity/solve_viscosity_and_pressure.h
+  s_3c9d154010e85d::t_c53dfc739698dc 174,176-177
+src/fluidity/viscosity/solve_viscosity_and_pressure.test.cc
+  s_3c9d154010e85d::t_92b246e36dee2b 230-255
+src/fluidity/viscosity/solve_viscosity_and_pressure_cpu.cc
+  s_3c9d154010e85d::t_e5c136ee691268 161,163-164
+src/fluidity/viscosity/testing/viscosity_scenes.cc
+  s_3c9d154010e85d::t_578e5e22433b0b 387,392-396,409-412,415-416,425-434,440,442-454,465-466
+src/fluidity/viscosity/testing/viscosity_scenes.h
+  s_3c9d154010e85d::t_2ad2dcac1da3e1 77-78,95-101
+tests/viscosity/data/joint_solve_uncoupled_words.txt
+  s_3c9d154010e85d::t_d679bd20a73f75 2-3,5-8
+tests/viscosity/joint_solve.test.cc
+  s_3c9d154010e85d::t_a99eb72dfc90ea 37-40,63,98-106,110,115-116,180-181,194-197,205-209,216-223,259-301,303,306,310,312-313,333-339,342-343,360-399,401-419,422-423,428,431,440,453-455,459-472,474-475,478-485,487-489,491-518,521-544,546-598,643-644,672,688
+tools/check_rules_allowed_names.txt
+  s_3c9d154010e85d::t_509eb2893e8ee7 34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "464bf4d651ab8bdd86f28ca7c48f335f680cb7a9",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
