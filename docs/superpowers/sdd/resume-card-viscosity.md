@@ -145,3 +145,10 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   the shared steps of Tasks 15-18 and Task 17 m5), fixes as new commits of Task 19, then the Opus device review.
   Carried: Task 18 m7 (one source of "given face") to the joint-solve task; the power lost's stored partial array
   to Task 20; Ruling 79 build runs over a pour/splash step into Tasks 26 and 38. Rulings to 80 in the ledger.
+- 2026-12-22 (session 2, handover 9): Tasks 0-20 complete (19: d5261fdc after 3 CUDA fixes + 1 fix round; 20:
+  3269d355 after 2 CUDA fixes). Task 21 (velocity solve, CPU) implementer running, BASE 3269d355; first commit is
+  Task 20's follow-up (Ruling 84). Its first commit edits a GPU test file: the next CUDA check covers it. Items for
+  later briefs are in the workspace file carry-to-later-briefs.md (Tasks 23, 26, 34, 38): read it when writing those
+  briefs. CUDA checks: GPU-only branches fail container clang-tidy the local gate cannot see (include-cleaner,
+  swappable params, signed bitwise, unchecked optional, const, push_back in a loop); the GPU figure is 1,317,113,088
+  bytes, CPU 1,287,005,696; kViscosityStackBytes 7776 (sm_120). Owner items now also Ruling 79. Rulings to 84.
