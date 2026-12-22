@@ -43,28 +43,6 @@ using testing::RatePointFixture;
 
 constexpr double kShear = 2.0;  // 1/s, the shear of the channel's profile u_x = kShear z.
 
-// Builds the rate points of `fixture`, binds the buffers' face inertia to its grid and fills it with the inertia of the
-// scene's equations, as the joint solve will. Fails the test when a piece fails.
-bool ApplyRatePointsAndFaceInertia(RatePointFixture& fixture) {
-  const std::expected<void, ViscosityFailure> built = BuildRatePoints(fixture.inputs(), fixture.buffers());
-  if (!built.has_value()) {
-    ADD_FAILURE() << "BuildRatePoints failed, error " << static_cast<int>(built.error().error);
-    return false;
-  }
-  grid::FaceValues<double>& face_inertia = fixture.buffers().arrays().face_inertia;
-  if (!grid::ApplyGridVersion(face_inertia, fixture.staggered_grid()).has_value()
-      || !fixture.face_inertia.has_value()) {
-    ADD_FAILURE() << "the face inertia did not bind";
-    return false;
-  }
-  const std::size_t face_places =
-      std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
-  for (std::size_t place = 0; place < face_places; ++place) {
-    face_inertia.data()[place] = fixture.face_inertia->values.data()[place];
-  }
-  return true;
-}
-
 // A generator of a reproducible sequence, from `seed`.
 std::mt19937_64 BuildGenerator(std::uint64_t seed) {
   return std::mt19937_64(seed);
@@ -125,7 +103,7 @@ double ComputeChannelVolume(testing::SceneLayout layout) {
 void CheckLinearShearPower(testing::SceneLayout layout) {
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(layout);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
   ASSERT_TRUE(velocity.has_value());
   ApplyField(
@@ -156,7 +134,7 @@ void CheckRigidMotionLosesNoPower(testing::SceneLayout layout, bool is_rotation)
   const std::unique_ptr<RatePointFixture> fixture =
       BuildRatePointFixture(testing::LiquidBlockInAirSettings{.layout = layout, .n = 8, .solids = {}});
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
   ASSERT_TRUE(velocity.has_value());
   if (is_rotation) {
@@ -207,7 +185,7 @@ TEST(ComputePowerLostToViscosity, PartialsPerBlockThenTree_NotOneSumInPlaceOrder
   // double. A running sum over the points in place order gives 1e16 + 1 = 1e16 (ties to even), then 1e16 again.
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   ViscosityBuffers& buffers = fixture->buffers();
   ViscosityArrays& arrays = buffers.arrays();
   const DeformationRatePoint point = {
@@ -248,7 +226,7 @@ TEST(ComputePowerLostToViscosity, FourBlockPartialsAddedByTheTree_NotByARunningS
   // is a double. A running sum over the blocks gives ((1e16 + 0) + 1) + 1 = 1e16 (ties to even, twice).
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize, 16);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   ViscosityBuffers& buffers = fixture->buffers();
   ViscosityArrays& arrays = buffers.arrays();
   ASSERT_EQ(buffers.arrays().cell_viscosity.block_count(), 4U);
@@ -295,7 +273,7 @@ TEST(ComputePowerLostToViscosity, PartialOfABlockWithNoPoint_IsZero) {
   // The same three points in block 1 only: block 0 holds none, and the total is the one partial.
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   ViscosityBuffers& buffers = fixture->buffers();
   ViscosityArrays& arrays = buffers.arrays();
   for (std::int32_t index = 0; index < 2; ++index) {
@@ -331,7 +309,7 @@ TEST(ComputePowerLostToViscosity, PartOfTheRateFromSolids_IsAddedBeforeTheSquare
   // 1/s: scale 2, scaled rate 6, plain rate 3 + 1 = 4, power 8 x 16 = 128 W.
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   ViscosityBuffers& buffers = fixture->buffers();
   ViscosityArrays& arrays = buffers.arrays();
   arrays.points.data()[0] = {
@@ -393,7 +371,7 @@ std::vector<double> ComputeExpectedMomentum(
 TEST(ComputeMomentumFromVelocity, RandomVelocityOfAChannelWithASizeChange_IsMassPlusDtEtWE) {
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSizeChange);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
   std::optional<pressure::HeldFaceValues<double>> momentum = BuildFaceArray(*fixture, -1.0);
   ASSERT_TRUE(velocity.has_value() && momentum.has_value());
@@ -438,7 +416,7 @@ TEST(ComputeMomentumFromVelocity, FaceOfInertiaZeroThatHasUses_IsGivenAndHoldsZe
   // inertia 0 momentum 0 whatever its list holds. Set the inertia of the first face that has a nonzero use to 0.
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   ViscosityArrays& arrays = fixture->buffers().arrays();
   const RatePointsSnapshot snapshot = ReadRatePoints(fixture->buffers());
   std::size_t face_with_use = ComputeFacePlaceCount(*fixture);
@@ -482,7 +460,7 @@ TEST(ComputeMomentumFromVelocity, FaceOfInertiaZeroThatHasUses_IsGivenAndHoldsZe
 TEST(ComputeMomentumFromVelocity, TwiceOnTheSameVelocity_GivesTheSameBits) {
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
   std::optional<pressure::HeldFaceValues<double>> first = BuildFaceArray(*fixture, 0.0);
   std::optional<pressure::HeldFaceValues<double>> second = BuildFaceArray(*fixture, 0.0);
@@ -522,7 +500,7 @@ TEST(ComputeScaledPointRates, OneFaceVelocity_IsTheStoredCoefficientTimesIt) {
   // 0.
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   const ViscosityArrays& arrays = fixture->buffers().arrays();
   const FaceCoefficient& first_entry = arrays.coefficients.data()[arrays.points.data()[0].first_coefficient];
   const std::uint32_t face = first_entry.face_piece_index.value;
@@ -550,7 +528,7 @@ TEST(ComputeScaledPointRates, NotFiniteFaceVelocity_IsNotFiniteAtTheFirstPointTh
   // failure names that point's cell place, which lies in block 0 or 1 of the channel's two blocks.
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   const ViscosityArrays& arrays = fixture->buffers().arrays();
   const std::int32_t last_point = fixture->buffers().rate_point_count() - 1;
   const std::uint32_t face =
@@ -588,7 +566,7 @@ TEST(ComputeScaledPointRates, NotFiniteFaceVelocity_IsNotFiniteAtTheFirstPointTh
 TEST(ComputeMomentumFromVelocity, NotFiniteFaceInertia_IsNotFiniteAtTheFace) {
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   ViscosityArrays& arrays = fixture->buffers().arrays();
   std::uint32_t solved_face = 0;
   while (arrays.face_inertia.data()[solved_face] == 0.0) {
@@ -615,7 +593,7 @@ TEST(ComputeMomentumFromVelocity, NotFiniteFaceInertia_IsNotFiniteAtTheFace) {
 TEST(ViscosityPasses, MaterialFaceOrFreeSolidArrayWhileTheRatePointsHoldNone_IsBadInput) {
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   ViscosityBuffers& buffers = fixture->buffers();
   std::expected<Buffer<double>, BufferError> array = BuildBuffer<double>(RunOn::kCpu, 6);
   ASSERT_TRUE(array.has_value());
@@ -676,7 +654,7 @@ TEST(ViscosityPasses, MaterialFaceOrFreeSolidArrayWhileTheRatePointsHoldNone_IsB
 TEST(ViscosityPasses, MomentumThatIsTheVelocityOrTheFaceInertia_IsBadInput) {
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   ViscosityBuffers& buffers = fixture->buffers();
   std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
   ASSERT_TRUE(velocity.has_value());
@@ -732,7 +710,7 @@ TEST(ViscosityPasses, RatePointsNeverBuilt_IsWrongStageOrder) {
 TEST(ViscosityPasses, ArrayBoundToNoGrid_IsWrongGridVersion) {
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   ViscosityBuffers& buffers = fixture->buffers();
   const grid::FaceValues<double> unbound;
   std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
@@ -774,7 +752,7 @@ TEST(ViscosityPasses, VelocityAndMomentumBoundToNoGrid_IsWrongGridVersionNotBadI
   // Two unbound arrays both hold a null pointer: that is not an alias.
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   const grid::FaceValues<double> unbound_velocity;
   grid::FaceValues<double> unbound_momentum;
   EXPECT_EQ(

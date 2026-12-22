@@ -15,10 +15,8 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/testing/held_values.h"
-#include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
-#include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_passes.h"
 
 namespace fluidity::viscosity {
@@ -60,15 +58,7 @@ void CheckSymmetricAndNeverNegative(testing::SceneLayout layout) {
       testing::ShearChannelSettings{.layout = layout, .n = 8, .top_speed = 1.0, .profile = nullptr}
   );
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value());
-  ASSERT_TRUE(fixture->face_inertia.has_value());
-  grid::FaceValues<double>& face_inertia = fixture->buffers().arrays().face_inertia;
-  ASSERT_TRUE(grid::ApplyGridVersion(face_inertia, fixture->staggered_grid()).has_value());
-  const std::size_t place_count =
-      std::size_t{fixture->staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
-  for (std::size_t place = 0; place < place_count; ++place) {
-    face_inertia.data()[place] = fixture->face_inertia->values.data()[place];
-  }
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
 
   std::optional<pressure::HeldFaceValues<double>> first =
       pressure::BuildHeldFaceValues<double>(fixture->staggered_grid(), 0.0);

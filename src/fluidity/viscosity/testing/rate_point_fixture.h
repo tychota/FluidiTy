@@ -12,7 +12,7 @@
 //   Example: BuildRatePointFixture(ClosedBoxSettings{.n = 4}) is 4^3 cells of 0.01 m full of liquid at rest.
 //
 // Owns:    HeldAmounts, HeldBuffers, HeldBufferLimits, FindCoefficientOfPoint, RatePointFixture, BuildHeldAmounts,
-//          BuildHeldBuffers, BuildRatePointFixture
+//          BuildHeldBuffers, BuildRatePointFixture, ApplyRatePointsAndWorkArrays
 // Uses:    CPU-only guard (base/cpu_only.h), ViscousScene and the settings structs
 //          (viscosity/testing/viscosity_scenes.h), RatePointInputs (viscosity/rate_points.h), EdgeShearInputs
 //          (viscosity/rate_point_steps.h), ViscosityBuffers (viscosity/viscosity_buffers.h), HeldFaceValues
@@ -47,6 +47,7 @@
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
+#include "fluidity/viscosity/viscosity_error.h"
 
 namespace fluidity::viscosity::testing {
 
@@ -69,7 +70,8 @@ struct HeldBuffers {
 
 // How many rate points and coefficients a set of buffers has room for; a count of 0 gives the room for
 // kMaxRatePointsPerCell points in every cell and kMaxFacesPerRatePoint coefficients in every point. The solids and the
-// ingredients have the room of the fixture's scenes (4 solids, 1 ingredient) unless a count is given.
+// ingredients have the room of the fixture's scenes (4 solids, 1 ingredient) unless a count is given;
+// BuildRatePointFixture gives the room of its scene: its solids and its one ingredient.
 struct HeldBufferLimits {
   std::int64_t max_rate_point_count = 0;
   std::int64_t max_coefficient_count = 0;
@@ -139,6 +141,14 @@ struct RatePointFixture {
   [[nodiscard]] EdgeShearInputs ToStepInputs(std::vector<double>& cell_viscosity) const;
 };
 
+// Builds the rate points of `fixture` over the whole grid, then binds the buffers' face_inertia, velocity_diagonal,
+// error, scaled_error, direction and operator_output to the fixture's grid, fills face_inertia with the inertia of the
+// scene's equations (the array the rate points were built with) and every other of the five with 0, as the joint solve
+// leaves them before its first inner solve. The one set-up of the tests of the two passes and of the inner solve.
+//
+// Fails: the failure of BuildRatePoints; kBadInput when the fixture holds no face inertia or an array does not bind.
+std::expected<void, ViscosityFailure> ApplyRatePointsAndWorkArrays(RatePointFixture& fixture);
+
 // Builds a fixture for `settings`: one ingredient of 1 Pa s, a particle volume equal to the filled volume in every
 // cell, and the face inertia of the scene's equations. Gives null when a piece does not build.
 template <typename Settings>
@@ -152,7 +162,9 @@ std::unique_ptr<RatePointFixture> BuildRatePointFixture(const Settings& settings
   const grid::StaggeredGrid& staggered_grid = fixture->staggered_grid();
   fixture->geometry = fixture->scene->pressure_scene->geometry;
   std::optional<HeldAmounts> amounts = BuildHeldAmounts(staggered_grid, fixture->geometry.step_try);
-  std::optional<HeldBuffers> buffers = BuildHeldBuffers(staggered_grid);
+  HeldBufferLimits limits;
+  limits.max_solids = static_cast<std::uint32_t>(fixture->scene->solids.size());
+  std::optional<HeldBuffers> buffers = BuildHeldBuffers(staggered_grid, limits);
   fixture->face_inertia = pressure::BuildHeldFaceValues<double>(staggered_grid, 0.0);
   if (!amounts.has_value() || !buffers.has_value() || !fixture->face_inertia.has_value()) {
     return nullptr;

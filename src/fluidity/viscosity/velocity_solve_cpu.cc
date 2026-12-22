@@ -11,7 +11,6 @@
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
-#include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/velocity_solve.h"
 #include "fluidity/viscosity/velocity_solve_steps.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
@@ -149,30 +148,46 @@ SolveArrays BuildSolveArrays(
   return solve;
 }
 
+// Writes the diagonal of face place `place` into `diagonal`, from the face inertia and the stored coefficients of the
+// face's uses. This is the one place the diagonal is computed: SolveVelocity (step 2) and ComputeVelocityDiagonal both
+// call it. Fails kBadInput for a face inertia that is negative or NaN, kNotFinite for a diagonal that is not finite;
+// the failure names the face place and the value.
+std::expected<void, ViscosityFailure> ApplyDiagonalOfFacePlace(
+    const ViscosityArrays& arrays,
+    const double* face_inertia,
+    double* diagonal,
+    std::uint32_t place
+) {
+  const double place_inertia = face_inertia[place];
+  if (!(place_inertia >= 0.0)) {
+    return std::unexpected(BuildFaceFailure(ViscosityError::kBadInput, place, place_inertia));
+  }
+  const std::uint32_t first_use = arrays.first_use_of_face.data()[place];
+  const std::uint32_t use_count = arrays.first_use_of_face.data()[place + 1] - first_use;
+  const double place_diagonal = ComputeDiagonalOfFace(place_inertia, arrays.point_uses.data() + first_use, use_count);
+  diagonal[place] = place_diagonal;
+  if (!math::IsFinite(place_diagonal)) {
+    return std::unexpected(BuildFaceFailure(ViscosityError::kNotFinite, place, place_diagonal));
+  }
+  return {};
+}
+
 // Step 2, the first half: writes the diagonal of every face place, sets the velocity of every solved face to 0, the
 // error to the momentum at a solved face and to 0 elsewhere, and gives the largest magnitude of the momentum over the
 // solved faces. Fails kBadInput for a face inertia that is negative or NaN, kNotFinite for a momentum or a diagonal
 // that is not finite.
 std::expected<double, ViscosityFailure> ApplyStart(const ViscosityBuffers& buffers, const SolveArrays& solve) {
   const ViscosityArrays& arrays = buffers.arrays();
-  const std::uint32_t* first_use_of_face = arrays.first_use_of_face.data();
-  const RatePointUse* point_uses = arrays.point_uses.data();
   double largest_momentum_entry = 0.0;
   for (std::uint32_t place = 0; place < solve.face_place_count; ++place) {
-    const double face_inertia = solve.face_inertia[place];
-    if (!(face_inertia >= 0.0)) {
-      return std::unexpected(BuildFaceFailure(ViscosityError::kBadInput, place, face_inertia));
+    const std::expected<void, ViscosityFailure> diagonal_written =
+        ApplyDiagonalOfFacePlace(arrays, solve.face_inertia, solve.diagonal, place);
+    if (!diagonal_written.has_value()) {
+      return std::unexpected(diagonal_written.error());
     }
-    const std::uint32_t first_use = first_use_of_face[place];
-    const std::uint32_t use_count = first_use_of_face[place + 1] - first_use;
-    const double diagonal = ComputeDiagonalOfFace(face_inertia, point_uses + first_use, use_count);
-    solve.diagonal[place] = diagonal;
-    if (face_inertia == 0.0) {
+    if (solve.face_inertia[place] == 0.0) {
       solve.error[place] = 0.0;
       continue;
-    }
-    if (!math::IsFinite(diagonal)) {
-      return std::unexpected(BuildFaceFailure(ViscosityError::kNotFinite, place, diagonal));
     }
     const double momentum_entry = solve.momentum[place];
     if (!math::IsFinite(momentum_entry)) {
@@ -370,6 +385,32 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveVelocityWithOperator(
   }
   // The loop ends by a return at its last iteration; nothing else reaches here.
   return std::unexpected(BuildFailure(ViscosityError::kInternalFault));
+}
+
+std::expected<void, ViscosityFailure> ComputeVelocityDiagonal(ViscosityBuffers& buffers) {
+  ViscosityArrays& arrays = buffers.arrays();
+  // Step 1: the processor, the mark and the grid, in the order of Fails.
+  if (buffers.run_on() != RunOn::kCpu || arrays.face_inertia.run_on() != RunOn::kCpu
+      || arrays.velocity_diagonal.run_on() != RunOn::kCpu) {
+    return std::unexpected(BuildFailure(ViscosityError::kRunOnCallFailed));
+  }
+  if (buffers.rate_point_step_try() == 0) {
+    return std::unexpected(BuildFailure(ViscosityError::kWrongStageOrder));
+  }
+  if (!IsBoundToRatePoints(arrays.face_inertia, arrays) || !IsBoundToRatePoints(arrays.velocity_diagonal, arrays)) {
+    return std::unexpected(BuildFailure(ViscosityError::kWrongGridVersion));
+  }
+  // Step 2: the diagonal of every face place, in face place order.
+  const std::uint32_t face_place_count =
+      arrays.cell_viscosity.block_count() * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  for (std::uint32_t place = 0; place < face_place_count; ++place) {
+    const std::expected<void, ViscosityFailure> written =
+        ApplyDiagonalOfFacePlace(arrays, arrays.face_inertia.data(), arrays.velocity_diagonal.data(), place);
+    if (!written.has_value()) {
+      return std::unexpected(written.error());
+    }
+  }
+  return {};
 }
 
 // clang-tidy: the two velocity outputs are written by a later form of the solve; until then they are only null-checked.

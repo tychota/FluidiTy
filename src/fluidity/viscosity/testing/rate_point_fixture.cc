@@ -1,6 +1,7 @@
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -22,6 +23,7 @@
 #include "fluidity/transfer/transfer_error.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/rate_point_steps.h"
+#include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 
@@ -86,6 +88,41 @@ std::optional<HeldBuffers> BuildHeldBuffers(const grid::StaggeredGrid& staggered
   }
   held.buffers = std::make_unique<ViscosityBuffers>(std::move(*built));
   return held;
+}
+
+std::expected<void, ViscosityFailure> ApplyRatePointsAndWorkArrays(RatePointFixture& fixture) {
+  const std::expected<void, ViscosityFailure> built = BuildRatePoints(fixture.inputs(), fixture.buffers());
+  if (!built.has_value()) {
+    return built;
+  }
+  if (!fixture.face_inertia.has_value()) {
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kBadInput});
+  }
+  ViscosityArrays& arrays = fixture.buffers().arrays();
+  const std::array<grid::FaceValues<double>*, 6> work_arrays = {
+      &arrays.face_inertia,
+      &arrays.velocity_diagonal,
+      &arrays.error,
+      &arrays.scaled_error,
+      &arrays.direction,
+      &arrays.operator_output,
+  };
+  for (grid::FaceValues<double>* work_array : work_arrays) {
+    if (!grid::ApplyGridVersion(*work_array, fixture.staggered_grid()).has_value()) {
+      return std::unexpected(ViscosityFailure{.error = ViscosityError::kBadInput});
+    }
+  }
+  const std::size_t face_place_count =
+      std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    arrays.face_inertia.data()[place] = fixture.face_inertia->values.data()[place];
+    arrays.velocity_diagonal.data()[place] = 0.0;
+    arrays.error.data()[place] = 0.0;
+    arrays.scaled_error.data()[place] = 0.0;
+    arrays.direction.data()[place] = 0.0;
+    arrays.operator_output.data()[place] = 0.0;
+  }
+  return {};
 }
 
 EdgeShearInputs RatePointFixture::ToStepInputs(std::vector<double>& cell_viscosity) const {

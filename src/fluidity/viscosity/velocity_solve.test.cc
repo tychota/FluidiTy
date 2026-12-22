@@ -14,7 +14,6 @@
 #include <limits>
 #include <memory>
 #include <numbers>
-#include <optional>
 #include <random>
 #include <vector>
 
@@ -28,7 +27,6 @@
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/viscosity/deformation_rate.h"
-#include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/velocity_solve_steps.h"
@@ -55,41 +53,14 @@ std::size_t ComputeFacePlaceCount(const RatePointFixture& fixture) {
   return std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
 }
 
-// Builds the rate points of `fixture`, binds the buffers' face inertia to its grid and fills it with the inertia of
-// the scene's equations, as the joint solve will, then binds the other five face arrays that the solve works in.
-// Fails the test when a piece fails.
-bool ApplyRatePointsAndWorkArrays(RatePointFixture& fixture) {
-  const std::expected<void, ViscosityFailure> built = BuildRatePoints(fixture.inputs(), fixture.buffers());
-  if (!built.has_value()) {
-    ADD_FAILURE() << "BuildRatePoints failed, error " << static_cast<int>(built.error().error);
+// Builds the rate points of `fixture` and its work arrays (testing::ApplyRatePointsAndWorkArrays), as the joint solve
+// will. Fails the test when a piece fails.
+bool ApplyRatePointsOrFailTheTest(RatePointFixture& fixture) {
+  const std::expected<void, ViscosityFailure> applied = testing::ApplyRatePointsAndWorkArrays(fixture);
+  if (!applied.has_value()) {
+    ADD_FAILURE() << "the rate points or the work arrays did not build, error "
+                  << static_cast<int>(applied.error().error);
     return false;
-  }
-  ViscosityArrays& arrays = fixture.buffers().arrays();
-  const std::array<grid::FaceValues<double>*, 6> work_arrays = {
-      &arrays.face_inertia,
-      &arrays.velocity_diagonal,
-      &arrays.error,
-      &arrays.scaled_error,
-      &arrays.direction,
-      &arrays.operator_output,
-  };
-  for (grid::FaceValues<double>* work_array : work_arrays) {
-    if (!grid::ApplyGridVersion(*work_array, fixture.staggered_grid()).has_value()) {
-      ADD_FAILURE() << "a work array did not bind";
-      return false;
-    }
-  }
-  if (!fixture.face_inertia.has_value()) {
-    ADD_FAILURE() << "the scene has no face inertia";
-    return false;
-  }
-  for (std::size_t place = 0; place < ComputeFacePlaceCount(fixture); ++place) {
-    arrays.face_inertia.data()[place] = fixture.face_inertia->values.data()[place];
-    arrays.velocity_diagonal.data()[place] = 0.0;
-    arrays.error.data()[place] = 0.0;
-    arrays.scaled_error.data()[place] = 0.0;
-    arrays.direction.data()[place] = 0.0;
-    arrays.operator_output.data()[place] = 0.0;
   }
   return true;
 }
@@ -215,7 +186,7 @@ std::unique_ptr<ShearWave> BuildShearWave() {
           .plate_slip_length = 0.0,
       }
   );
-  if (wave->fixture == nullptr || !ApplyRatePointsAndWorkArrays(*wave->fixture)) {
+  if (wave->fixture == nullptr || !ApplyRatePointsOrFailTheTest(*wave->fixture)) {
     ADD_FAILURE() << "the shear wave scene did not build";
     return nullptr;
   }
@@ -870,7 +841,7 @@ std::unique_ptr<ShearWave> BuildTwoSizeLevelChannel(double step_duration = press
           },
       }
   );
-  if (wave->fixture == nullptr || !ApplyRatePointsAndWorkArrays(*wave->fixture)) {
+  if (wave->fixture == nullptr || !ApplyRatePointsOrFailTheTest(*wave->fixture)) {
     ADD_FAILURE() << "the channel of two size levels did not build";
     return nullptr;
   }
@@ -927,6 +898,80 @@ TEST(SolveVelocity, DiagonalOfTwoSizeLevels_IsFaceInertiaPlusSquaredStoredCoeffi
   // Two size levels: face inertias of both sizes, and the stored coefficients add to the diagonal of many faces.
   EXPECT_GT(largest_inertia, 4.0 * smallest_inertia);
   EXPECT_GT(faces_with_viscous_part, 50U);
+}
+
+TEST(ComputeVelocityDiagonal, BeforeAnySolve_IsTheDiagonalThatSolveVelocityWrites) {
+  const std::unique_ptr<ShearWave> wave = BuildTwoSizeLevelChannel();
+  ASSERT_NE(wave, nullptr);
+  ViscosityBuffers& buffers = wave->fixture->buffers();
+  ViscosityArrays& arrays = buffers.arrays();
+  const std::size_t place_count = ComputeFacePlaceCount(*wave->fixture);
+  // No solve has written the diagonal yet: it holds the 0 the set-up gave it.
+  for (std::size_t place = 0; place < place_count; ++place) {
+    ASSERT_EQ(arrays.velocity_diagonal.data()[place], 0.0);
+  }
+  ASSERT_TRUE(ComputeVelocityDiagonal(buffers).has_value());
+  std::vector<double> before_solve(place_count, 0.0);
+  std::size_t solved_count = 0;
+  for (std::size_t place = 0; place < place_count; ++place) {
+    before_solve[place] = arrays.velocity_diagonal.data()[place];
+    solved_count += arrays.face_inertia.data()[place] > 0.0 ? 1 : 0;
+    if (arrays.face_inertia.data()[place] > 0.0) {
+      EXPECT_GE(before_solve[place], arrays.face_inertia.data()[place]) << "face place " << place;
+    } else {
+      EXPECT_EQ(before_solve[place], 0.0) << "face place " << place;
+    }
+  }
+  EXPECT_GT(solved_count, 50U);
+  // The solve writes the same bits in its step 2.
+  ASSERT_TRUE(SolveWave(*wave, kDefaultSettings).has_value());
+  for (std::size_t place = 0; place < place_count; ++place) {
+    EXPECT_EQ(
+        std::bit_cast<std::uint64_t>(arrays.velocity_diagonal.data()[place]),
+        std::bit_cast<std::uint64_t>(before_solve[place])
+    ) << "face place "
+      << place;
+  }
+}
+
+TEST(ComputeVelocityDiagonal, Failures_AreInTheOrderOfTheChecks) {
+  const std::unique_ptr<ShearWave> wave = BuildTwoSizeLevelChannel();
+  ASSERT_NE(wave, nullptr);
+  ViscosityBuffers& buffers = wave->fixture->buffers();
+  ViscosityArrays& arrays = buffers.arrays();
+  std::size_t solved_place = 0;
+  while (arrays.face_inertia.data()[solved_place] == 0.0) {
+    ++solved_place;
+  }
+  // A negative inertia is kBadInput at its place, with the inertia.
+  const double kept_inertia = arrays.face_inertia.data()[solved_place];
+  arrays.face_inertia.data()[solved_place] = -2.0;
+  const std::expected<void, ViscosityFailure> negative = ComputeVelocityDiagonal(buffers);
+  ASSERT_FALSE(negative.has_value());
+  EXPECT_EQ(negative.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(negative.error().face_piece_index.value, solved_place);
+  EXPECT_EQ(negative.error().magnitude, -2.0);
+  // An infinite inertia gives an infinite diagonal.
+  arrays.face_inertia.data()[solved_place] = std::numeric_limits<double>::infinity();
+  const std::expected<void, ViscosityFailure> infinite = ComputeVelocityDiagonal(buffers);
+  ASSERT_FALSE(infinite.has_value());
+  EXPECT_EQ(infinite.error().error, ViscosityError::kNotFinite);
+  EXPECT_EQ(infinite.error().face_piece_index.value, solved_place);
+  arrays.face_inertia.data()[solved_place] = kept_inertia;
+  ASSERT_TRUE(ComputeVelocityDiagonal(buffers).has_value());
+  // An array bound to another grid is kWrongGridVersion.
+  const std::unique_ptr<RatePointFixture> other = BuildRatePointFixture(testing::ClosedBoxSettings{.n = 4});
+  ASSERT_NE(other, nullptr);
+  ASSERT_TRUE(grid::ApplyGridVersion(arrays.velocity_diagonal, other->staggered_grid()).has_value());
+  const std::expected<void, ViscosityFailure> other_grid = ComputeVelocityDiagonal(buffers);
+  ASSERT_FALSE(other_grid.has_value());
+  EXPECT_EQ(other_grid.error().error, ViscosityError::kWrongGridVersion);
+  ASSERT_TRUE(grid::ApplyGridVersion(arrays.velocity_diagonal, wave->fixture->staggered_grid()).has_value());
+  // A mark of 0 comes before the grid check.
+  buffers.set_rate_point_step_try(0);
+  const std::expected<void, ViscosityFailure> not_built = ComputeVelocityDiagonal(buffers);
+  ASSERT_FALSE(not_built.has_value());
+  EXPECT_EQ(not_built.error().error, ViscosityError::kWrongStageOrder);
 }
 
 // Solves a random momentum on the channel of two size levels and gives the iteration count.

@@ -39,7 +39,6 @@
 #include "fluidity/grid/testing/thread_replay.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/viscosity/deformation_rate.h"
-#include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
@@ -80,25 +79,6 @@ std::unique_ptr<RatePointFixture> BuildChannel() {
     return height;
   };
   return testing::BuildRatePointFixture(settings);
-}
-
-// Builds the rate points of `fixture`, binds the buffers' face inertia to its grid and fills it with the inertia of the
-// scene's equations, as the joint solve will.
-bool ApplyRatePointsAndFaceInertia(RatePointFixture& fixture) {
-  if (!BuildRatePoints(fixture.inputs(), fixture.buffers()).has_value()) {
-    return false;
-  }
-  grid::FaceValues<double>& face_inertia = fixture.buffers().arrays().face_inertia;
-  if (!grid::ApplyGridVersion(face_inertia, fixture.staggered_grid()).has_value()
-      || !fixture.face_inertia.has_value()) {
-    return false;
-  }
-  const std::size_t face_places =
-      std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
-  for (std::size_t place = 0; place < face_places; ++place) {
-    face_inertia.data()[place] = fixture.face_inertia->values.data()[place];
-  }
-  return true;
 }
 
 std::size_t ComputeFacePlaceCount(const RatePointFixture& fixture) {
@@ -269,7 +249,7 @@ void CheckReplaysGiveTheCpuResult(
 TEST(ViscosityPassesInEveryThreadOrder, RandomVelocity_GivesTheCpuWords) {
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel();
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   const std::optional<pressure::HeldFaceValues<double>> velocity = BuildRandomVelocity(*fixture, 20);
   ASSERT_TRUE(velocity.has_value());
   const PassResult cpu = ComputeOnCpu(*fixture, velocity->values);
@@ -292,7 +272,7 @@ TEST(ViscosityPassesInEveryThreadOrder, NotFiniteVelocityAtAFace_GivesTheCpuRate
   // rate, at its cell, whatever the order of the threads.
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel();
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   std::optional<pressure::HeldFaceValues<double>> velocity = BuildRandomVelocity(*fixture, 21);
   ASSERT_TRUE(velocity.has_value());
   const ViscosityArrays& arrays = fixture->buffers().arrays();
@@ -314,7 +294,7 @@ TEST(ViscosityPassesInEveryThreadOrder, NotFiniteFaceInertia_GivesTheCpuMomentum
   // only face that fails.
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel();
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   ViscosityArrays& arrays = fixture->buffers().arrays();
   std::uint32_t solved_face = 0;
   while (arrays.face_inertia.data()[solved_face] == 0.0) {
@@ -336,7 +316,7 @@ TEST(ViscosityPassesInEveryThreadOrder, KeyThatNoItemHolds_IsInternalFault) {
   // that failed; FindPassFailureOfKey says so by kInternalFault instead of reporting a failure that did not happen.
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel();
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   const std::optional<pressure::HeldFaceValues<double>> velocity = BuildRandomVelocity(*fixture, 23);
   ASSERT_TRUE(velocity.has_value());
   ASSERT_FALSE(ComputeOnCpu(*fixture, velocity->values).failure.has_value());

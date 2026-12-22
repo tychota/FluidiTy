@@ -25,7 +25,8 @@
 //   true error       momentum minus K u computed from one use of the operator; it differs from the running error by
 //                    the rounding of the iterations
 //   largest momentum entry   the largest magnitude of the momentum over the solved faces, in kg m/s
-// Owns:    VelocitySolveSettings, VelocitySolveReport, SolveVelocity, VelocityOperator, SolveVelocityWithOperator
+// Owns:    VelocitySolveSettings, VelocitySolveReport, ComputeVelocityDiagonal, SolveVelocity, VelocityOperator,
+//          SolveVelocityWithOperator
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), FaceValues (grid/grid_values.h),
 //          ViscosityBuffers (viscosity/viscosity_buffers.h), ViscosityFailure (viscosity/viscosity_error.h)
 // Implementation uses: the steps of viscosity/velocity_solve_steps.h (the dot product by blocks and the tree
@@ -59,6 +60,30 @@ struct VelocitySolveReport {
   int iteration_count = 0;  // The iterations used, 0 for a momentum of 0 at every solved face.
   double largest_momentum_error = 0;  // kg m/s: the true error of the accepted velocity, from the operator.
 };
+
+// Writes the diagonal of the operator K = M + S^T S for every face place into the buffers' velocity_diagonal: 0 at a
+// given face, else the face inertia plus the square of the stored coefficient of each use of the face, in the order of
+// the list by face. The joint solve needs the diagonal before any velocity solve has run (for the pressure diagonal),
+// and SolveVelocity computes it again in its step 2 with the same function, so there is one way to find it.
+//
+// Method: steps 1 and 2.
+//   Step 1 checks the processor, the rate point mark and the grid, in the order of Fails.
+//   Step 2 writes the diagonal of each face place in face place order (ComputeDiagonalOfFace), and checks the face
+//   inertia and the diagonal of the place before it goes on.
+// Units: kg.
+// Requires: `buffers` are on the CPU and the rate points were built (BuildRatePoints) for the grid; the buffers'
+//   face_inertia and velocity_diagonal are bound to that grid, and face_inertia holds the inertia the rate points were
+//   built with (see ComputeMomentumFromVelocity).
+// Fails, in the order of the checks:
+//        kRunOnCallFailed   `buffers`, the face_inertia or the velocity_diagonal is not on the CPU
+//        kWrongStageOrder   the rate point mark of `buffers` is 0
+//        kWrongGridVersion  the face_inertia or the velocity_diagonal is not bound to the grid version and block
+//                           count of the rate points
+//        kBadInput          a face inertia is negative or NaN (face_piece_index the face; magnitude the inertia)
+//        kNotFinite         a diagonal is not finite (face_piece_index the face; magnitude the diagonal)
+//        On failure the velocity_diagonal holds unspecified values at the places from the failing one on; nothing else
+//        changes.
+std::expected<void, ViscosityFailure> ComputeVelocityDiagonal(ViscosityBuffers& buffers);
 
 // Solves K x = momentum for the face velocity x, from x = 0, by the conjugate gradient method scaled by the diagonal.
 //
