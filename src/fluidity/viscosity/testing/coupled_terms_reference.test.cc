@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "fluidity/base/run_on.h"
@@ -24,9 +25,12 @@ namespace {
 
 constexpr double kStepDuration = 0.01;  // s, the scene's step.
 constexpr double kFaceArea = 0.01;  // m2.
-constexpr double kBlockedArea = 0.004;  // m2, 40 % of the face between cells 1 and 3.
-constexpr double kOpenArea = 0.006;  // m2, the other 60 %.
+constexpr double kBlockedArea = 0.004;  // m2, the part of the face between cells 1 and 3 that its material blocks.
 constexpr double kViscosity = 50;  // Pa s.
+// The hand points that touch neither the near face nor the free solid (ReferenceRatePoint::touches_near_face and
+// touches_free_solid): the points that the check on the open twin compares in full.
+// No point touches both: 66 - 6 - 16.
+constexpr int kPointsAwayFromNearFaceAndFreeSolidCount = 44;
 
 // The pressure numbers of the cells: cell n (1 to 7) is n - 1; the blob is kPressureBlob.
 constexpr int kPressureCell1 = 0;
@@ -71,16 +75,25 @@ TEST(CoupledTermsReference, Scene_HasTheStatedCounts) {
   ASSERT_EQ(reference.rate_points.size(), 66U);
   EXPECT_EQ(reference.rate_coefficients.output_count, 66);
   int stretch_count = 0;
-  int coupled_count = 0;
+  int near_face_count = 0;
+  int free_solid_count = 0;
+  int away_count = 0;
   for (const ReferenceRatePoint& rate_point : reference.rate_points) {
     EXPECT_FALSE(rate_point.source.empty()) << rate_point.name;
     EXPECT_GT(rate_point.weight, 0) << rate_point.name;
     stretch_count += rate_point.is_shear ? 0 : 1;
-    coupled_count += rate_point.needs_coupled_inputs ? 1 : 0;
+    near_face_count += rate_point.touches_near_face ? 1 : 0;
+    free_solid_count += rate_point.touches_free_solid ? 1 : 0;
+    away_count += !rate_point.touches_near_face && !rate_point.touches_free_solid ? 1 : 0;
   }
   EXPECT_EQ(stretch_count, 21);
-  // The points that read the near face or the free solid at its faces: the builder gives them after Task 27.
-  EXPECT_EQ(coupled_count, 18);
+  // The near face: the stretch y points of cells 1 and 3, the two shear points that read its stick (xy at (1, 1) built
+  // by cell 0, yz at (1, 1) built by cell 1) and the two whose rule (b) looks at its piece (xy at (2, 1) and yz at
+  // (1, 0), built by cell 1).
+  EXPECT_EQ(near_face_count, 6);
+  // The free solid: the stretch z points of cells 4 to 7 and the 12 shear points xz and yz on the plane z = 0.2.
+  EXPECT_EQ(free_solid_count, 16);
+  EXPECT_EQ(away_count, kPointsAwayFromNearFaceAndFreeSolidCount);
 }
 
 // Hand values of the entries that the coupled terms add, at a viscosity of 50 Pa s and a step of 0.01 s. A stretch
@@ -102,11 +115,21 @@ TEST(CoupledTermsReference, VelocityOperator_HasTheHandEntriesOfTheNearFace) {
   // The other pair of the xy point, the faces 01 and 23 of the x velocity: 0.01 x 0.15 x (+-5)(10).
   EXPECT_NEAR(entry(kUnknownNearFace, kUnknownFace01), -0.075, 1e-15);
   EXPECT_NEAR(entry(kUnknownNearFace, kUnknownFace23), 0.075, 1e-15);
-  // The stretch points read the blocked part at w_before, so they add nothing between the near face and face 13.
-  EXPECT_EQ(entry(kUnknownNearFace, kUnknownFace13), 0);
-  // The open 60 % of the face: mass 1000 x 0.006 x 0.1 = 0.6 kg (pressure's rule) plus the two stretch points y of
-  // cells 1 and 3, each of weight 0.1 and coefficient 6: 2 x 0.01 x 0.1 x 36 = 0.072.
-  EXPECT_NEAR(entry(kUnknownFace13, kUnknownFace13), 0.672, 1e-15);
+  // The piece is closed, so the stretch points y of cells 1 and 3 read the blocked part at w_before in g only, and the
+  // near face has no coefficient in them: g = -/+ 0.004 x 0.06 / 0.001 = -/+ 0.24 for each.
+  int near_face_stretch_count = 0;
+  for (std::size_t point = 0; point < reference.rate_points.size(); ++point) {
+    const ReferenceRatePoint& rate_point = reference.rate_points[point];
+    const bool is_y_stretch_beside_near_face = !rate_point.is_shear && rate_point.first_axis == 1
+        && (rate_point.cell_number == 1 || rate_point.cell_number == 3);
+    if (is_y_stretch_beside_near_face) {
+      ++near_face_stretch_count;
+      const double expected_g = rate_point.cell_number == 1 ? 0.24 : -0.24;
+      EXPECT_NEAR(rate_point.rate_from_solids, expected_g, 1e-15) << rate_point.name;
+      EXPECT_EQ(reference.rate_coefficients.At(static_cast<int>(point), kUnknownNearFace), 0) << rate_point.name;
+    }
+  }
+  EXPECT_EQ(near_face_stretch_count, 2);
 }
 
 // Hand values of two liquid faces that the shear points of the plate and of the blob touch.
@@ -143,10 +166,12 @@ TEST(CoupledTermsReference, VelocityOperator_HasTheHandEntriesOfTheFreeSolid) {
   EXPECT_NEAR(entry(solid, solid), 0.5 + 0.4, 1e-15);
   EXPECT_NEAR(entry(solid + 1, solid + 1), 0.5 + 0.4, 1e-15);
   EXPECT_NEAR(entry(solid + 2, solid + 2), 0.5, 1e-15);
-  // The angular entries: for the xz points r_z = -0.04 and -r_y = 0.03 or 0.07 (y of the cells 0.05 and 0.15 about
+  // The angular entries: for the xz points r_z = -0.04 and -r_y = 0.03 or -0.07 (y of the cells 0.05 and 0.15 about
   // 0.08), so (Omega_y, Omega_z) have 10 x (-0.04, 0.03 or -0.07) = (-0.4, 0.3 or -0.7); the yz points have
-  // 10 x (0.04, r_x) with r_x = -0.07 or 0.03. Sums of 0.01 x weight x coefficient^2 over the points: Omega_z
-  // 0.01 x (0.05 x 0.09 x 2 + 0.1 x 0.09 + 0.05 x 0.49 x ... ) are long, so the test states the total.
+  // 10 x (0.04, r_x) = (0.4, -0.7 or 0.3) on (Omega_x, Omega_z), with r_x = -0.07 or 0.03. Each line of three points
+  // across the plate has the weights 0.05, 0.1 and 0.05, 0.2 in all. Omega_z: the xz points give
+  // 0.01 x 0.2 x (0.09 + 0.49) = 0.00116 and the yz points the same, 0.00232 in all. Omega_x: the six yz points,
+  // 0.01 x 0.4 x 0.16 = 0.00064.
   EXPECT_NEAR(entry(solid + 5, solid + 5), 0.9e-3 + 0.00232, 1e-15);
   EXPECT_NEAR(entry(solid + 3, solid + 3), 1.2e-3 + 0.00064, 1e-15);
   // The tensor's off-diagonal entries and the viscous part: I_xz = -5e-5, I_yz = 8e-5.
@@ -155,8 +180,8 @@ TEST(CoupledTermsReference, VelocityOperator_HasTheHandEntriesOfTheFreeSolid) {
   // V_x with Omega_y: the six xz points, 0.01 x weight x 10 x (-0.4) summed over weights 0.4 (all have r_z = -0.04).
   EXPECT_NEAR(entry(solid, solid + 4), -0.016, 1e-15);
   // The coupling of a liquid face to the solid: the one point that reads face 45 and the solid, the xz point at
-  // (0.1, 0.05, 0.2) of weight 0.1: face 45 has -10 and V_x 10, Omega_z 0.3 (Ruling 90 and the origin at the centre of
-  // mass): 0.01 x 0.1 x (-10)(10) = -0.1 and 0.01 x 0.1 x (-10)(0.3) = -0.003.
+  // (0.1, 0.05, 0.2) of weight 0.1: face 45 has -10 and V_x 10, Omega_z 0.3 (the origin is the centre of mass):
+  // 0.01 x 0.1 x (-10)(10) = -0.1 and 0.01 x 0.1 x (-10)(0.3) = -0.003.
   EXPECT_NEAR(entry(kUnknownFace45, solid), -0.1, 1e-15);
   EXPECT_NEAR(entry(kUnknownFace45, solid + 5), -0.003, 1e-15);
 }
@@ -216,8 +241,8 @@ TEST(CoupledTermsReference, VelocityOperator_IsPositiveDefinite) {
 
 // The flow equation of a cell, a blob and the solid is the transpose of the push column: the force of the pressures on
 // an unknown was built from the forces, D from the flow of volume, and they are minus each other entry by entry. This
-// is what makes the system symmetric, and a wrong sign anywhere breaks it. D is pressure's inflow minus outflow
-// (design as-built section 12), so the push is -D^T and the step has - dt D^T z.
+// is what makes the system symmetric, and a wrong sign anywhere breaks it. D is pressure's inflow minus outflow (the
+// display equations of design 06 D5 use outflow minus inflow), so the push is -D^T and the step has - dt D^T z.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(CoupledTermsReference, PushIsMinusTheFlowOperatorTransposed) {
   const CoupledTermsReference reference = BuildCoupledTermsReference({});
@@ -236,9 +261,8 @@ TEST(CoupledTermsReference, PushIsMinusTheFlowOperatorTransposed) {
   EXPECT_DOUBLE_EQ(reference.flow_operator.At(kPressureCell1, kUnknownNearFace), -kBlockedArea);
   EXPECT_DOUBLE_EQ(reference.flow_operator.At(kPressureCell3, kUnknownNearFace), kBlockedArea);
   // The plate is pushed up (+z) by the pressure of each cell under it: A e_z at the centre of the piece, and the torque
-  // r x force about the origin (0.12, 0.08, 0.24). Cell 4: r = (-0.07, -0.03, -0.04), r x (0, 0, A) = (r_y, -r_x, 0) A
-  // =
-  // (-0.03, 0.07, 0) A. Cell 7: r = (0.03, 0.07, -0.04), so (0.07, -0.03, 0) A.
+  // r x force about the origin (0.12, 0.08, 0.24). Cell 4: r = (-0.07, -0.03, -0.04), so
+  // r x (0, 0, A) = (r_y, -r_x, 0) A = (-0.03, 0.07, 0) A. Cell 7: r = (0.03, 0.07, -0.04), so (0.07, -0.03, 0) A.
   const int solid = kUnknownSolidMotion;
   EXPECT_DOUBLE_EQ(reference.push_per_pressure.At(solid + 2, kPressureCell4), kFaceArea);
   EXPECT_NEAR(reference.push_per_pressure.At(solid + 3, kPressureCell4), -0.03 * kFaceArea, 1e-17);
@@ -327,12 +351,10 @@ TEST(CoupledTermsReference, PressureOperatorWithoutViscosity_HasTheTwoPointWeigh
   EXPECT_NEAR(pressure_operator->At(kPressureBlob, kPressureCell1), -2e-6, 1e-20);
   EXPECT_NEAR(pressure_operator->At(kPressureBlob, kPressureCell2), -2e-6, 1e-20);
   EXPECT_NEAR(pressure_operator->At(kPressureBlob, kPressureCell4), -2e-6, 1e-20);
-  // Cells 1 and 3: the open 60 % (0.01 x 0.006^2 / 0.6 = 6e-7) and the blocked 40 % through the near face
-  // (0.01 x 0.004^2 / 0.12 = 1.3333e-6).
-  const double connection_weight = kStepDuration * kOpenArea * kOpenArea / 0.6;
+  // Cells 1 and 3: only the near face joins them, with the weight 0.01 x 0.004^2 / 0.12 = 1.3333e-6.
   const double near_face_weight = kStepDuration * kBlockedArea * kBlockedArea / 0.12;
-  EXPECT_NEAR(connection_weight + near_face_weight, 1.93333333333e-6, 1e-17);
-  EXPECT_NEAR(pressure_operator->At(kPressureCell1, kPressureCell3), -(connection_weight + near_face_weight), 1e-20);
+  EXPECT_NEAR(near_face_weight, 1.33333333333e-6, 1e-17);
+  EXPECT_NEAR(pressure_operator->At(kPressureCell1, kPressureCell3), -near_face_weight, 1e-20);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
@@ -449,13 +471,6 @@ TEST(CoupledTermsReference, DenseStepWithoutViscosity_GivesTheEliminatedVelociti
               * (pressure[ToIndex(kPressureCell1)] - pressure[ToIndex(kPressureCell3)]),
       1e-14
   );
-  // Face 13 (open 60 %, mass 0.6 kg): u = u_before + dt A_open / m (p_1 - p_3).
-  EXPECT_NEAR(
-      velocity[ToIndex(kUnknownFace13)],
-      before(kUnknownFace13)
-          + kStepDuration * kOpenArea / 0.6 * (pressure[ToIndex(kPressureCell1)] - pressure[ToIndex(kPressureCell3)]),
-      1e-14
-  );
   // Face 01 (the blob is the low end, with the reference offset 5 Pa, 0.5 kg): u = u_before + dt A / m (q + 5 - p_1).
   EXPECT_NEAR(
       velocity[ToIndex(kUnknownFace01)],
@@ -488,9 +503,9 @@ struct BuilderTable {
   grid::GridTables tables;
 };
 
-std::optional<BuilderTable> BuildBuilderTable() {
+std::optional<BuilderTable> BuildBuilderTable(const testing::CoupledTermsSceneSettings& settings) {
   BuilderTable table;
-  table.fixture = testing::BuildRatePointFixture(testing::CoupledTermsSceneSettings{});
+  table.fixture = testing::BuildRatePointFixture(settings);
   if (table.fixture == nullptr) {
     return std::nullopt;
   }
@@ -503,10 +518,22 @@ std::optional<BuilderTable> BuildBuilderTable() {
   return table;
 }
 
+// The twin of the scene: the face between cells 1 and 3 open and no material, which BuildRatePoints builds today.
+testing::CoupledTermsSceneSettings BuildTwinSettings() {
+  testing::CoupledTermsSceneSettings settings;
+  settings.has_near_material_face = false;
+  return settings;
+}
+
 // The cell number of the scene (x + 2 y + 4 z) of a builder point's cell.
 int ToSceneCellNumber(const grid::CellId cell) {
   const grid::CellCoord coord = grid::ToCellCoord(cell);
   return static_cast<int>(coord.x) + (2 * static_cast<int>(coord.y)) + (4 * static_cast<int>(coord.z));
+}
+
+bool ComputeIsSamePosition(Vec3 first, Vec3 second) {
+  return std::abs(first.x - second.x) < 1e-12 && std::abs(first.y - second.y) < 1e-12
+      && std::abs(first.z - second.z) < 1e-12;
 }
 
 // The builder's coefficient of the face at `position` (axis `axis`) in `point`, summed over the point's entries, or 0.
@@ -518,8 +545,7 @@ double FindBuilderCoefficientAt(const BuilderTable& table, const DeformationRate
             .coefficients[static_cast<std::size_t>(point.first_coefficient) + static_cast<std::size_t>(entry)];
     const Vec3 face_position = grid::ComputeFacePosition(table.tables, coefficient.face_piece_index);
     const bool is_same_face = static_cast<int>(grid::ToAxis(coefficient.face_piece_index)) == axis
-        && std::abs(face_position.x - position.x) < 1e-12 && std::abs(face_position.y - position.y) < 1e-12
-        && std::abs(face_position.z - position.z) < 1e-12;
+        && ComputeIsSamePosition(face_position, position);
     if (is_same_face) {
       sum += coefficient.coefficient;
     }
@@ -540,129 +566,229 @@ int FindFaceAxis(Vec3 position) {
   return is_on_plane(position.y) ? 1 : 2;
 }
 
-// Compares the hand table with the builder's. The kind, cell, axes and weight of every point are compared. The
-// coefficients on the liquid faces and the rate from solids are compared for the points that do not read the near
-// face or the free solid in a way that only Task 27 builds (`include_coupled_points` false) or for all of them. The
-// builder gives the faces of the plate as solid-flow faces, and has no near material face before Task 27, so the
-// points whose `needs_coupled_inputs` is set (their count is in Scene_HasTheStatedCounts) differ from the hand table
-// until then. Returns the number of points whose coefficients were compared.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-int CheckHandTableAgainstBuilder(bool include_coupled_points) {
-  const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});
-  const std::optional<BuilderTable> table = BuildBuilderTable();
-  EXPECT_TRUE(table.has_value());
-  if (!table.has_value()) {
-    return 0;
+// Which hand points a comparison takes in full.
+enum class PointSelection : std::uint8_t {
+  kAwayFromNearFaceAndFreeSolid,  // The points that touch neither the near face nor the free solid.
+  kAll,
+};
+
+bool ComputeIsSelected(const ReferenceRatePoint& point, PointSelection selection) {
+  if (selection == PointSelection::kAll) {
+    return true;
   }
-  EXPECT_EQ(table->snapshot.points.size(), reference.rate_points.size());
-  if (table->snapshot.points.size() != reference.rate_points.size()) {
-    return 0;
+  return !point.touches_near_face && !point.touches_free_solid;
+}
+
+// What a comparison of the hand table with the builder's found.
+struct TableComparison {
+  int compared_point_count = 0;  // Points compared in full.
+  int compared_face_count = 0;  // Face inertias compared.
+  std::vector<std::string> mismatches;  // One line for each point or face that differs.
+};
+
+// Compares the rate points. A DeformationRatePoint has no position, so its cell and axes stand for it: the two lists
+// are in the builder's order, and the kind, cell and axes of every point must agree. The points of `selection` are
+// compared in full: the weight, the rate from solids (g) and the coefficient of every liquid face, at the closeness of
+// design 06 section 6, and no builder coefficient may be left out (the squares of the matched ones add up to the
+// builder's own). Each point that differs adds one line to `comparison.mismatches`.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): one check for each value of a point.
+void ApplyRatePointComparison(
+    const CoupledTermsReference& reference,
+    const BuilderTable& table,
+    PointSelection selection,
+    TableComparison& comparison
+) {
+  if (table.snapshot.points.size() != reference.rate_points.size()) {
+    comparison.mismatches.push_back(
+        "the builder has " + std::to_string(table.snapshot.points.size()) + " points, the hand table "
+        + std::to_string(reference.rate_points.size())
+    );
+    return;
   }
-  int compared_count = 0;
   for (std::size_t index = 0; index < reference.rate_points.size(); ++index) {
     const ReferenceRatePoint& hand = reference.rate_points[index];
-    const DeformationRatePoint& built = table->snapshot.points[index];
-    EXPECT_EQ(static_cast<int>(built.kind), hand.is_shear ? 1 : 0) << hand.name;
-    EXPECT_EQ(ToSceneCellNumber(built.cell), hand.cell_number) << hand.name;
-    EXPECT_EQ(static_cast<int>(built.first_axis), hand.first_axis) << hand.name;
-    EXPECT_EQ(static_cast<int>(built.second_axis), hand.second_axis) << hand.name;
-    EXPECT_TRUE(ComputeIsClose(built.point_weight, hand.weight)) << hand.name << ": " << built.point_weight;
-    if (hand.needs_coupled_inputs && !include_coupled_points) {
+    const DeformationRatePoint& built = table.snapshot.points[index];
+    const bool is_same_point = static_cast<int>(built.kind) == (hand.is_shear ? 1 : 0)
+        && ToSceneCellNumber(built.cell) == hand.cell_number && static_cast<int>(built.first_axis) == hand.first_axis
+        && static_cast<int>(built.second_axis) == hand.second_axis;
+    if (!is_same_point) {
+      comparison.mismatches.push_back(hand.name + ": the builder's point has another kind, cell or axes");
       continue;
     }
-    ++compared_count;
-    EXPECT_TRUE(ComputeIsClose(built.rate_from_solids, hand.rate_from_solids))
-        << hand.name << ": g " << built.rate_from_solids << " against " << hand.rate_from_solids;
-    // Every liquid face the hand point reads has the builder's coefficient, and every builder coefficient is the
-    // hand's.
+    if (!ComputeIsSelected(hand, selection)) {
+      continue;
+    }
+    ++comparison.compared_point_count;
+    std::string differences;
+    if (!ComputeIsClose(built.point_weight, hand.weight)) {
+      differences += " weight " + std::to_string(built.point_weight);
+    }
+    if (!ComputeIsClose(built.rate_from_solids, hand.rate_from_solids)) {
+      differences += " g " + std::to_string(built.rate_from_solids);
+    }
     std::vector<double> hand_sum_of_face(kInteriorFaceCount, 0.0);
     for (const ReferenceRatePointEntry& entry : hand.entries) {
       if (entry.unknown_index < kInteriorFaceCount) {
         hand_sum_of_face[ToIndex(entry.unknown_index)] += entry.coefficient;
       }
     }
-    double builder_sum_of_squares = 0;
-    for (std::int32_t entry = 0; entry < built.coefficient_count; ++entry) {
-      const double coefficient =
-          table->snapshot
-              .coefficients[static_cast<std::size_t>(built.first_coefficient) + static_cast<std::size_t>(entry)]
-              .coefficient;
-      builder_sum_of_squares += coefficient * coefficient;
-    }
     double hand_sum_of_squares = 0;
     for (int face = 0; face < kInteriorFaceCount; ++face) {
       const Vec3 position = reference.unknown_positions[ToIndex(face)];
-      const double coefficient = FindBuilderCoefficientAt(*table, built, FindFaceAxis(position), position);
-      EXPECT_TRUE(ComputeIsClose(coefficient, hand_sum_of_face[ToIndex(face)]))
-          << hand.name << ", " << reference.unknown_names[ToIndex(face)] << ": " << coefficient << " against "
-          << hand_sum_of_face[ToIndex(face)];
-      hand_sum_of_squares += hand_sum_of_face[ToIndex(face)] * hand_sum_of_face[ToIndex(face)];
+      const double built_coefficient = FindBuilderCoefficientAt(table, built, FindFaceAxis(position), position);
+      const double hand_coefficient = hand_sum_of_face[ToIndex(face)];
+      if (!ComputeIsClose(built_coefficient, hand_coefficient)) {
+        differences += " " + reference.unknown_names[ToIndex(face)] + " " + std::to_string(built_coefficient);
+      }
+      hand_sum_of_squares += hand_coefficient * hand_coefficient;
     }
-    // No coefficient of the builder is left out: the squares of the matched ones add up to the builder's own.
-    EXPECT_TRUE(ComputeIsClose(builder_sum_of_squares, hand_sum_of_squares)) << hand.name;
+    double built_sum_of_squares = 0;
+    for (std::int32_t entry = 0; entry < built.coefficient_count; ++entry) {
+      const double coefficient =
+          table.snapshot
+              .coefficients[static_cast<std::size_t>(built.first_coefficient) + static_cast<std::size_t>(entry)]
+              .coefficient;
+      built_sum_of_squares += coefficient * coefficient;
+    }
+    if (!ComputeIsClose(built_sum_of_squares, hand_sum_of_squares)) {
+      differences += " a coefficient on a face the hand point does not read";
+    }
+    if (!differences.empty()) {
+      comparison.mismatches.push_back(hand.name + ": the builder has" + differences);
+    }
   }
-  return compared_count;
 }
 
-// The face inertia of the builder's scene (ComputeFaceInertia of pressure) against the hand rule, which is density x
-// open area x the distance between the two pressures: 1 kg, and 0.5 kg for a connection of the blob. The open part of
-// the near face is the one face that differs before Task 27 (0.6 kg by hand, 1 kg in the built geometry, which keeps
-// the face fully open). Returns the number of faces compared.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-int CheckFaceInertiaAgainstBuilder(bool include_near_face) {
-  const CoupledTermsReference reference = BuildCoupledTermsReference({});
-  const std::optional<BuilderTable> table = BuildBuilderTable();
-  EXPECT_TRUE(table.has_value());
-  if (!table.has_value()) {
-    return 0;
-  }
+// Compares the face inertia of the built scene (ComputeFaceInertia of pressure) with the hand rule, density x open area
+// x the distance between the two pressures: 1 kg, and 0.5 kg for a connection of the blob. Every hand face is found
+// once among the built faces with an inertia, by position and axis. A built face with an inertia that the hand table
+// lacks is a mismatch, except the face between cells 1 and 3, which touches the near face: open in the twin, closed
+// (no inertia) in the full scene.
+void ApplyFaceInertiaComparison(
+    const CoupledTermsReference& reference,
+    const BuilderTable& table,
+    TableComparison& comparison
+) {
   const std::size_t face_place_count =
-      std::size_t{table->fixture->staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
-  int solved_face_count = 0;
-  int compared_count = 0;
+      std::size_t{table.fixture->staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  const Vec3 near_face_position = reference.unknown_positions[ToIndex(kUnknownNearFace)];
+  std::vector<int> found_count(kInteriorFaceCount, 0);
   for (std::size_t place = 0; place < face_place_count; ++place) {
-    const double built_inertia = table->fixture->face_inertia_data()[place];
+    const double built_inertia = table.fixture->face_inertia_data()[place];
     if (!(built_inertia > 0)) {
       continue;
     }
-    ++solved_face_count;
     const grid::FacePlaceIndex face{static_cast<std::uint32_t>(place)};
-    const Vec3 position = grid::ComputeFacePosition(table->tables, face);
+    const Vec3 position = grid::ComputeFacePosition(table.tables, face);
+    const int axis = static_cast<int>(grid::ToAxis(face));
+    const bool is_near_face = axis == 1 && ComputeIsSamePosition(position, near_face_position);
+    if (is_near_face) {
+      continue;
+    }
+    bool is_hand_face = false;
     for (int unknown = 0; unknown < kInteriorFaceCount; ++unknown) {
       const Vec3 hand_position = reference.unknown_positions[ToIndex(unknown)];
-      const bool is_same_face = std::abs(position.x - hand_position.x) < 1e-12
-          && std::abs(position.y - hand_position.y) < 1e-12 && std::abs(position.z - hand_position.z) < 1e-12
-          && static_cast<int>(grid::ToAxis(face)) == FindFaceAxis(hand_position);
-      if (!is_same_face || (unknown == kUnknownFace13 && !include_near_face)) {
+      if (axis != FindFaceAxis(hand_position) || !ComputeIsSamePosition(position, hand_position)) {
         continue;
       }
-      ++compared_count;
-      EXPECT_TRUE(ComputeIsClose(built_inertia, reference.inertia.At(unknown, unknown)))
-          << reference.unknown_names[ToIndex(unknown)] << ": " << built_inertia << " against "
-          << reference.inertia.At(unknown, unknown);
+      is_hand_face = true;
+      ++found_count[ToIndex(unknown)];
+      ++comparison.compared_face_count;
+      if (!ComputeIsClose(built_inertia, reference.inertia.At(unknown, unknown))) {
+        comparison.mismatches.push_back(
+            reference.unknown_names[ToIndex(unknown)] + ": the builder's face inertia is "
+            + std::to_string(built_inertia)
+        );
+      }
+    }
+    if (!is_hand_face) {
+      comparison.mismatches.push_back("face place " + std::to_string(place) + " has an inertia but no hand unknown");
     }
   }
-  EXPECT_EQ(solved_face_count, kInteriorFaceCount);
-  return compared_count;
+  for (int unknown = 0; unknown < kInteriorFaceCount; ++unknown) {
+    if (found_count[ToIndex(unknown)] != 1) {
+      comparison.mismatches.push_back(reference.unknown_names[ToIndex(unknown)] + " is not found once");
+    }
+  }
 }
 
-// What the builder gives now: the kind, cell, axes and weight of all 66 points, and the liquid coefficients and the
-// rate from solids of the 48 points that do not read the near face or the free solid at its faces, as Task 27 will.
-// Left to the test below until Task 27: the 18 points that read the near face (m2), the faces of the free solid
-// (m3), or a pair that rule (b) takes by them, and the face inertia of the near face's open part.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(CoupledTermsReference, HandTable_IsTheTableOfBuildRatePointsOnTheBuiltScene) {
-  EXPECT_EQ(CheckHandTableAgainstBuilder(false), 48);
-  EXPECT_EQ(CheckFaceInertiaAgainstBuilder(false), kInteriorFaceCount - 1);
+TableComparison
+BuildTableComparison(const CoupledTermsReference& reference, const BuilderTable& table, PointSelection selection) {
+  TableComparison comparison;
+  ApplyRatePointComparison(reference, table, selection, comparison);
+  ApplyFaceInertiaComparison(reference, table, comparison);
+  return comparison;
 }
 
-// For Task 27 to switch on, by removing the prefix DISABLED_: with the near material faces and the free solids in the
-// rate points, all 66 points of the hand table, and the near face's inertia, equal the builder's. Task 27 also
-// compares the columns on the near face and on the six solid numbers, which the builder does not store before then.
+std::string ToMessage(const std::vector<std::string>& lines) {
+  std::string joined;
+  for (const std::string& line : lines) {
+    joined += line + "\n";
+  }
+  return joined;
+}
+
+// The hand points that touch neither the near face nor the free solid, counted by the rule of ReferenceRatePoint:
+// the points that the twin check compares in full.
+int ComputePointCountAwayFromNearFaceAndFreeSolid(const CoupledTermsReference& reference) {
+  int count = 0;
+  for (const ReferenceRatePoint& point : reference.rate_points) {
+    count += ComputeIsSelected(point, PointSelection::kAwayFromNearFaceAndFreeSolid) ? 1 : 0;
+  }
+  return count;
+}
+
+// The twin of the scene (the face between cells 1 and 3 open, no material) is what BuildRatePoints builds today. Every
+// hand point that touches neither the near face nor the free solid, and every hand face inertia (none of them is the
+// near face or a face of the plate), equals the builder's on the twin. The cell and axes of a point stand for its
+// position, which DeformationRatePoint does not have.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(CoupledTermsReference, DISABLED_HandTable_IsTheTableOfBuildRatePointsAfterTask27) {
-  EXPECT_EQ(CheckHandTableAgainstBuilder(true), 66);
-  EXPECT_EQ(CheckFaceInertiaAgainstBuilder(true), kInteriorFaceCount);
+TEST(CoupledTermsReference, HandTable_IsTheTableOfBuildRatePointsOnTheOpenTwin) {
+  const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});
+  const std::optional<BuilderTable> table = BuildBuilderTable(BuildTwinSettings());
+  ASSERT_TRUE(table.has_value());
+  const TableComparison comparison =
+      BuildTableComparison(reference, *table, PointSelection::kAwayFromNearFaceAndFreeSolid);
+  EXPECT_TRUE(comparison.mismatches.empty()) << ToMessage(comparison.mismatches);
+  EXPECT_EQ(comparison.compared_point_count, kPointsAwayFromNearFaceAndFreeSolidCount);
+  EXPECT_EQ(comparison.compared_point_count, ComputePointCountAwayFromNearFaceAndFreeSolid(reference));
+  EXPECT_EQ(comparison.compared_face_count, kInteriorFaceCount);
+}
+
+// The twin check catches one wrong coefficient: the first compared point that reads a liquid face gets its first
+// coefficient off by 1e-11 of itself, past the closeness of design 06 section 6, and that point alone differs.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CoupledTermsReference, HandTableWithOneWrongCoefficient_DiffersFromTheOpenTwin) {
+  CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});
+  const auto is_mutable = [](const ReferenceRatePoint& point) {
+    return ComputeIsSelected(point, PointSelection::kAwayFromNearFaceAndFreeSolid) && !point.entries.empty()
+        && point.entries.front().unknown_index < kInteriorFaceCount;
+  };
+  const auto mutated_point = std::ranges::find_if(reference.rate_points, is_mutable);
+  ASSERT_NE(mutated_point, reference.rate_points.end());
+  mutated_point->entries.front().coefficient *= 1 + 1e-11;
+  const std::optional<BuilderTable> table = BuildBuilderTable(BuildTwinSettings());
+  ASSERT_TRUE(table.has_value());
+  const TableComparison comparison =
+      BuildTableComparison(reference, *table, PointSelection::kAwayFromNearFaceAndFreeSolid);
+  ASSERT_EQ(comparison.mismatches.size(), 1U) << ToMessage(comparison.mismatches);
+  EXPECT_EQ(comparison.mismatches.front().rfind(mutated_point->name + ":", 0), 0U) << comparison.mismatches.front();
+}
+
+// To switch on by removing the prefix DISABLED_ once near faces and free solids are in the rate points: BuildRatePoints
+// gives a near material face its stick at h / 2, reads the faces of a free solid as missing, and lets a blocking
+// material face join the wet quarters on its two sides (today the closed face joins none, and the scene fails with
+// kLiquidAtEdgeNotConnected). Then all 66 points and the 11 face inertias of the full scene equal the hand table's. The
+// columns on the near face and on the six solid numbers are compared when the builder stores them.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CoupledTermsReference, DISABLED_HandTable_IsTheBuiltTableWithJoiningNearFacesAndFreeSolidsInTheRatePoints) {
+  const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});
+  const std::optional<BuilderTable> table = BuildBuilderTable(testing::CoupledTermsSceneSettings{});
+  ASSERT_TRUE(table.has_value());
+  const TableComparison comparison = BuildTableComparison(reference, *table, PointSelection::kAll);
+  EXPECT_TRUE(comparison.mismatches.empty()) << ToMessage(comparison.mismatches);
+  EXPECT_EQ(comparison.compared_point_count, 66);
+  EXPECT_EQ(comparison.compared_face_count, kInteriorFaceCount);
 }
 
 }  // namespace

@@ -16,16 +16,17 @@
 namespace fluidity::viscosity {
 namespace {
 
-// The numbers of the scene (see the header) come from the scene settings the builders are given, so the reference and
-// the scene that the builders make cannot drift apart.
+// The settings of the scene (see the header): the reference reads the numbers of the scene that the builders make from
+// the same settings. The cell width, the plate height, the gas cell, the near face's cells and the list of faces are
+// not settings: they are written again below and in viscosity_scenes.cc, and the builder check finds the built faces
+// by the positions written here.
 constexpr testing::CoupledTermsSceneSettings kScene{};
 
 constexpr double kCellWidth = 0.1;  // m.
 constexpr double kFaceArea = kCellWidth * kCellWidth;  // m2.
 constexpr double kCellVolume = kFaceArea * kCellWidth;  // m3.
 constexpr double kPlateHeight = 2 * kCellWidth;  // m, the plane z of the free solid's lower side.
-constexpr double kBlockedArea = kScene.near_face_blocked_area;  // m2, A_k.
-constexpr double kOpenArea = kFaceArea - kBlockedArea;  // m2, the open part of the near face's piece.
+constexpr double kBlockedArea = kScene.near_face_blocked_area;  // m2, A_k: what the material blocks and moves.
 constexpr double kStepDuration = kScene.dt;  // s.
 constexpr int kSolidNumberCount = 6;
 constexpr int kCellCount = 8;
@@ -79,7 +80,7 @@ int ToPressureIndex(int cell_number) {
 }
 
 // One face between two cells of the grid, with the number of its unknown: the faces of the liquid (and of the blob's
-// connections), whose velocity is solved. The near face's open part is one of them.
+// connections), whose velocity is solved. The near face is not one of them.
 struct InteriorFace {
   int axis = 0;
   int low_cell = 0;
@@ -87,11 +88,10 @@ struct InteriorFace {
   int unknown_index = 0;
 };
 
-constexpr std::array<InteriorFace, 12> kInteriorFaces = {
+constexpr std::array<InteriorFace, kInteriorFaceCount> kInteriorFaces = {
     InteriorFace{.axis = 0, .low_cell = 0, .high_cell = 1, .unknown_index = kUnknownFace01},
     InteriorFace{.axis = 1, .low_cell = 0, .high_cell = 2, .unknown_index = kUnknownFace02},
     InteriorFace{.axis = 2, .low_cell = 0, .high_cell = 4, .unknown_index = kUnknownFace04},
-    InteriorFace{.axis = 1, .low_cell = 1, .high_cell = 3, .unknown_index = kUnknownFace13},
     InteriorFace{.axis = 0, .low_cell = 2, .high_cell = 3, .unknown_index = kUnknownFace23},
     InteriorFace{.axis = 2, .low_cell = 1, .high_cell = 5, .unknown_index = kUnknownFace15},
     InteriorFace{.axis = 2, .low_cell = 2, .high_cell = 6, .unknown_index = kUnknownFace26},
@@ -102,17 +102,11 @@ constexpr std::array<InteriorFace, 12> kInteriorFaces = {
     InteriorFace{.axis = 0, .low_cell = 6, .high_cell = 7, .unknown_index = kUnknownFace67},
 };
 
-// The open area of an interior face: the whole piece, but for the near face's piece.
-double ToOpenArea(const InteriorFace& face) {
-  const bool is_near_face = face.low_cell == kNearFaceLowCell && face.high_cell == kNearFaceHighCell;
-  return is_near_face ? kOpenArea : kFaceArea;
-}
-
 // What rule M makes of one face of a pair (design 06 step 3).
 enum class FaceKind : std::uint8_t {
   kNoPlace,  // Beyond the grid: missing.
   kLiquid,  // A solved face (a liquid face or a connection of the blob): read, an unknown.
-  kNearMaterialFace,  // The face of the near face's piece: missing, and the material sticks.
+  kNearMaterialFace,  // The closed piece of the near face: missing, and the material sticks.
   kGivenAtWall,  // A closed face on a closed side of the domain box with liquid behind it: read, given at 0.
   kNotRead,  // A closed face of the gas cell: missing.
   kInFreeSolid,  // A face on the free solid: missing.
@@ -121,12 +115,30 @@ enum class FaceKind : std::uint8_t {
 struct FaceInfo {
   FaceKind kind = FaceKind::kNoPlace;
   int unknown_index = -1;  // For kLiquid.
-  double open_area = 0;  // m2, for kLiquid.
   Vec3 centre{};  // m.
 };
 
 bool ComputeIsRead(FaceKind kind) {
   return kind == FaceKind::kLiquid || kind == FaceKind::kGivenAtWall;
+}
+
+// Which of the coupled faces a rate point touches: the near face, or a face of the free solid. A point touches a face
+// when the face is one of the faces it reads or one that its rules look at: a face of its nominal pair, a face of a
+// candidate pair of rule (b), or the piece of a candidate connection of rule (b). The value of a point that touches
+// neither does not depend on how a builder reads those faces.
+struct FaceTouches {
+  bool near_face = false;
+  bool free_solid = false;
+};
+
+void ApplyFaceTouch(const FaceInfo& face, FaceTouches& touches) {
+  touches.near_face = touches.near_face || face.kind == FaceKind::kNearMaterialFace;
+  touches.free_solid = touches.free_solid || face.kind == FaceKind::kInFreeSolid;
+}
+
+void ApplyFaceTouches(const FaceTouches& other, FaceTouches& touches) {
+  touches.near_face = touches.near_face || other.near_face;
+  touches.free_solid = touches.free_solid || other.free_solid;
 }
 
 Vec3 ToFaceCentre(int axis, const Coordinates& high_cell) {
@@ -158,12 +170,15 @@ FaceInfo ComputeFaceInfo(int axis, const Coordinates& high_cell) {
   if (position == 1) {
     const int high_number = ToCellNumber(high_cell);
     const int low_number = ToCellNumber(ToMoved(high_cell, axis, -1));
+    const bool is_near_face = axis == 1 && low_number == kNearFaceLowCell && high_number == kNearFaceHighCell;
+    if (is_near_face) {
+      info.kind = FaceKind::kNearMaterialFace;
+      return info;
+    }
     for (const InteriorFace& face : kInteriorFaces) {
       if (face.axis == axis && face.low_cell == low_number && face.high_cell == high_number) {
-        const bool is_near_face = face.low_cell == kNearFaceLowCell && face.high_cell == kNearFaceHighCell;
-        info.kind = is_near_face ? FaceKind::kNearMaterialFace : FaceKind::kLiquid;
+        info.kind = FaceKind::kLiquid;
         info.unknown_index = face.unknown_index;
-        info.open_area = ToOpenArea(face);
         return info;
       }
     }
@@ -243,7 +258,7 @@ void ApplySolidEntries(std::vector<ReferenceRatePointEntry>& entries, int axis, 
 // false when rule (b) finds no pair for it, and then the edge has no point.
 struct DerivativeTerms {
   bool has_pair = true;
-  bool needs_coupled_inputs = false;  // It reads the near face or the free solid.
+  FaceTouches touches;
   std::string source;
   std::vector<ReferenceRatePointEntry> entries;
 };
@@ -257,16 +272,22 @@ struct EdgeSpot {
 
 // Whether the piece between the cells `low_cell` and `high_cell`, neighbours along `axis`, is an open connection
 // (design 06 rule (b)): both cells hold liquid, and the piece has an open area. Every piece between two liquid cells of
-// the grid is open in the scene, the near face's piece over its open part. A piece to the gas blob is not: the gas cell
-// holds no liquid.
-bool ComputeIsOpenConnection(int axis, const Coordinates& low_cell, const Coordinates& high_cell) {
+// the grid is open in the scene but the near face's piece, which is closed (open area 0). A piece to the gas blob is
+// not open: the gas cell holds no liquid. The piece is added to `touches`.
+bool ComputeIsOpenConnection(
+    int axis,
+    const Coordinates& low_cell,
+    const Coordinates& high_cell,
+    FaceTouches& touches
+) {
   if (!ComputeIsInGrid(low_cell) || !ComputeIsInGrid(high_cell)) {
     return false;
   }
   const bool is_between_liquid_cells =
       ComputeIsLiquidCell(ToCellNumber(low_cell)) && ComputeIsLiquidCell(ToCellNumber(high_cell));
   const FaceInfo info = ComputeFaceInfo(axis, high_cell);
-  return is_between_liquid_cells && (info.kind == FaceKind::kLiquid || info.kind == FaceKind::kNearMaterialFace);
+  ApplyFaceTouch(info, touches);
+  return is_between_liquid_cells && info.kind == FaceKind::kLiquid;
 }
 
 // The face place order of the lower face of a candidate pair of rule (b): by z, then y, then x of its high cell.
@@ -290,7 +311,6 @@ int ComputeSquaredCellOffset(const Coordinates& first, const Coordinates& second
 // offset in cells) to the nominal pair's, ties by the earlier lower face. Gives the two faces' unknowns, lower first.
 struct ReplacementPair {
   bool is_found = false;
-  bool has_coupled_candidate = false;  // A candidate was the near face or a face of the free solid.
   Coordinates lower_cell{};
   FaceInfo lower_face;
   FaceInfo upper_face;
@@ -298,23 +318,24 @@ struct ReplacementPair {
 
 // Offers the two pairs of faces of `axis` that the cells `low_cell` and `high_cell` (neighbours along `across`, joined
 // by an open piece) give, at those cells and one cell further along `axis`, to `best`: a pair of read faces that is
-// nearer to `nominal_lower_cell` than the best so far, or as near with an earlier lower face, replaces it.
+// nearer to `nominal_lower_cell` than the best so far, or as near with an earlier lower face, replaces it. Every face
+// looked at is added to `touches`.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 void ApplyReplacementPairs(
     int axis,
     const Coordinates& low_cell,
     const Coordinates& high_cell,
     const Coordinates& nominal_lower_cell,
-    ReplacementPair& best
+    ReplacementPair& best,
+    FaceTouches& touches
 ) {
   for (int shift = 0; shift <= 1; ++shift) {
     const Coordinates lower_cell = ToMoved(low_cell, axis, shift);
     const Coordinates upper_cell = ToMoved(high_cell, axis, shift);
     const FaceInfo lower_face = ComputeFaceInfo(axis, lower_cell);
     const FaceInfo upper_face = ComputeFaceInfo(axis, upper_cell);
-    const bool is_coupled = lower_face.kind == FaceKind::kNearMaterialFace || lower_face.kind == FaceKind::kInFreeSolid
-        || upper_face.kind == FaceKind::kNearMaterialFace || upper_face.kind == FaceKind::kInFreeSolid;
-    best.has_coupled_candidate = best.has_coupled_candidate || is_coupled;
+    ApplyFaceTouch(lower_face, touches);
+    ApplyFaceTouch(upper_face, touches);
     if (!ComputeIsRead(lower_face.kind) || !ComputeIsRead(upper_face.kind)) {
       continue;
     }
@@ -337,7 +358,8 @@ ReplacementPair FindReplacementPair(
     int axis,
     int across,
     const std::vector<Coordinates>& wet_cells,
-    const Coordinates& nominal_lower_cell
+    const Coordinates& nominal_lower_cell,
+    FaceTouches& touches
 ) {
   ReplacementPair best;
   for (const Coordinates& wet_cell : wet_cells) {
@@ -345,8 +367,8 @@ ReplacementPair FindReplacementPair(
       const Coordinates neighbour = ToMoved(wet_cell, across, side);
       const Coordinates& low_cell = side > 0 ? wet_cell : neighbour;
       const Coordinates& high_cell = side > 0 ? neighbour : wet_cell;
-      if (ComputeIsOpenConnection(across, low_cell, high_cell)) {
-        ApplyReplacementPairs(axis, low_cell, high_cell, nominal_lower_cell, best);
+      if (ComputeIsOpenConnection(across, low_cell, high_cell, touches)) {
+        ApplyReplacementPairs(axis, low_cell, high_cell, nominal_lower_cell, best, touches);
       }
     }
   }
@@ -380,6 +402,8 @@ DerivativeTerms ComputeDerivative(
   const Coordinates upper_cell = ToMoved(lower_cell, across, 1);
   const FaceInfo lower_face = ComputeFaceInfo(axis, lower_cell);
   const FaceInfo upper_face = ComputeFaceInfo(axis, upper_cell);
+  ApplyFaceTouch(lower_face, terms.touches);
+  ApplyFaceTouch(upper_face, terms.touches);
   const bool is_lower_read = ComputeIsRead(lower_face.kind);
   const bool is_upper_read = ComputeIsRead(upper_face.kind);
   if (is_lower_read && is_upper_read) {
@@ -396,7 +420,6 @@ DerivativeTerms ComputeDerivative(
     if (missing_face.kind == FaceKind::kNearMaterialFace) {
       // A near material face sticks at d = h / 2, with its velocity w on the other side of the read face.
       terms.source = "a near material face: the material sticks at d = h / 2";
-      terms.needs_coupled_inputs = true;
       ApplyReadFace(terms.entries, read_face, read_sign * kStickCoefficient);
       ApplyEntry(terms.entries, kUnknownNearFace, -read_sign * kStickCoefficient);
       return terms;
@@ -412,7 +435,6 @@ DerivativeTerms ComputeDerivative(
       if (is_free_solid) {
         // The plate over the scene, slip length 0: -/+ 1/h on the read face, +/- 1/h times R xi on the solid.
         terms.source = "rule (a) with the free solid: stick at d = h / 2, the solid at R xi";
-        terms.needs_coupled_inputs = true;
         ApplyReadFace(terms.entries, read_face, read_sign * kStickCoefficient);
         ApplySolidEntries(terms.entries, axis, spot.position, -read_sign * kStickCoefficient);
       } else {
@@ -423,10 +445,7 @@ DerivativeTerms ComputeDerivative(
     }
   }
   // Rule (b): both faces missing, or one missing with no solid of rule (a) on the plane.
-  const ReplacementPair replacement = FindReplacementPair(axis, across, wet_cells, lower_cell);
-  terms.needs_coupled_inputs = replacement.has_coupled_candidate || lower_face.kind == FaceKind::kNearMaterialFace
-      || upper_face.kind == FaceKind::kNearMaterialFace || lower_face.kind == FaceKind::kInFreeSolid
-      || upper_face.kind == FaceKind::kInFreeSolid;
+  const ReplacementPair replacement = FindReplacementPair(axis, across, wet_cells, lower_cell, terms.touches);
   if (!replacement.is_found) {
     terms.has_pair = false;
     terms.source = "rule (b) finds no pair";
@@ -464,27 +483,24 @@ void ApplyStretchPointsOfCell(CoupledTermsReference& reference, double viscosity
     point.cell_number = cell_number;
     point.first_axis = axis;
     point.second_axis = axis;
-    point.position = {
-        .x = (static_cast<double>(cell[0]) + 0.5) * kCellWidth,
-        .y = (static_cast<double>(cell[1]) + 0.5) * kCellWidth,
-        .z = (static_cast<double>(cell[2]) + 0.5) * kCellWidth,
-    };
     point.weight = weight;
     for (int side = 0; side <= 1; ++side) {
       const double sign = side == 0 ? -1.0 : 1.0;
       const FaceInfo face = ComputeFaceInfo(axis, ToMoved(cell, axis, side));
+      FaceTouches touches;
+      ApplyFaceTouch(face, touches);
+      point.touches_near_face = point.touches_near_face || touches.near_face;
+      point.touches_free_solid = point.touches_free_solid || touches.free_solid;
       if (face.kind == FaceKind::kLiquid) {
-        ApplyEntry(point.entries, face.unknown_index, sign * face.open_area / kCellVolume);
+        ApplyEntry(point.entries, face.unknown_index, sign * kFaceArea / kCellVolume);
       } else if (face.kind == FaceKind::kNearMaterialFace) {
-        // The open part is an unknown; the blocked part is read at w_before.
-        ApplyEntry(point.entries, face.unknown_index, sign * face.open_area / kCellVolume);
+        // The piece is closed, so it has no coefficient; its blocked part is read at w_before.
         point.rate_from_solids += sign * kBlockedArea * near_face_before / kCellVolume;
-        point.needs_coupled_inputs = true;
         point.source += "; the blocked part of the near face at w_before in g";
       } else if (face.kind == FaceKind::kInFreeSolid) {
-        // The solid's flow through the piece, at the motion before pressure (Ruling 90).
+        // The solid's flow through the piece, at the motion before pressure.
         point.rate_from_solids += sign * kFaceArea * ComputeSolidVelocityBefore(axis, face.centre) / kCellVolume;
-        point.source += "; the free solid's part at its motion before the step in g (Ruling 90)";
+        point.source += "; the free solid's part at its motion before the step in g";
       }
     }
     ApplyNewRatePoint(reference, std::move(point));
@@ -570,7 +586,6 @@ void ApplyShearPointsOfCell(CoupledTermsReference& reference, double viscosity, 
       point.cell_number = cell_number;
       point.first_axis = pair.first_axis;
       point.second_axis = pair.second_axis;
-      point.position = spot.position;
       point.weight = weight;
       point.name = "shear " + ToAxisName(pair.first_axis) + ToAxisName(pair.second_axis) + " at ("
           + std::to_string(spot.lattice[ToIndex(pair.first_axis)]) + ", "
@@ -578,7 +593,10 @@ void ApplyShearPointsOfCell(CoupledTermsReference& reference, double viscosity, 
       point.source = "design 06 step 3, " + std::to_string(wet_cells.size()) + " liquid quarters; d"
           + ToAxisName(pair.first_axis) + "/d" + ToAxisName(pair.second_axis) + ": " + first.source + "; d"
           + ToAxisName(pair.second_axis) + "/d" + ToAxisName(pair.first_axis) + ": " + second.source;
-      point.needs_coupled_inputs = first.needs_coupled_inputs || second.needs_coupled_inputs;
+      FaceTouches touches = first.touches;
+      ApplyFaceTouches(second.touches, touches);
+      point.touches_near_face = touches.near_face;
+      point.touches_free_solid = touches.free_solid;
       point.entries = first.entries;
       for (const ReferenceRatePointEntry& entry : second.entries) {
         point.entries.push_back(entry);
@@ -595,7 +613,7 @@ void ApplyInertia(CoupledTermsReference& reference) {
     // a cell width between two liquid cells and half of it from a liquid cell to the gas (pressure's face density).
     const bool is_blob_connection = face.low_cell == kGasCell;
     const double distance = is_blob_connection ? 0.5 * kCellWidth : kCellWidth;
-    inertia.At(face.unknown_index, face.unknown_index) = kScene.density * ToOpenArea(face) * distance;
+    inertia.At(face.unknown_index, face.unknown_index) = kScene.density * kFaceArea * distance;
   }
   inertia.At(kUnknownNearFace, kUnknownNearFace) = kScene.near_face_mass;
   const std::array<std::array<double, 3>, 3> tensor = {
@@ -630,8 +648,8 @@ Vec3 ToPlatePieceCentre(int cell_number) {
 void ApplyFlowOperator(CoupledTermsReference& reference) {
   DenseMatrix& flow = reference.flow_operator;
   for (const InteriorFace& face : kInteriorFaces) {
-    flow.At(ToPressureIndex(face.low_cell), face.unknown_index) = -ToOpenArea(face);
-    flow.At(ToPressureIndex(face.high_cell), face.unknown_index) = ToOpenArea(face);
+    flow.At(ToPressureIndex(face.low_cell), face.unknown_index) = -kFaceArea;
+    flow.At(ToPressureIndex(face.high_cell), face.unknown_index) = kFaceArea;
   }
   flow.At(ToPressureIndex(kNearFaceLowCell), kUnknownNearFace) = -kBlockedArea;
   flow.At(ToPressureIndex(kNearFaceHighCell), kUnknownNearFace) = kBlockedArea;
@@ -649,7 +667,7 @@ void ApplyFlowOperator(CoupledTermsReference& reference) {
 void ApplyPush(CoupledTermsReference& reference) {
   DenseMatrix& push = reference.push_per_pressure;
   for (const InteriorFace& face : kInteriorFaces) {
-    const double area = ToOpenArea(face);
+    const double area = kFaceArea;
     push.At(face.unknown_index, ToPressureIndex(face.low_cell)) = area;
     push.At(face.unknown_index, ToPressureIndex(face.high_cell)) = -area;
     // The blob end of a connection is at the blob pressure plus the offset; the given part is the offset's push.
@@ -753,25 +771,34 @@ void ApplyStepErrors(const CoupledTermsReference& reference, DenseStepResult& re
 
 }  // namespace
 
-testing::CoupledTermsSceneSettings ToSceneSettings(const CoupledTermsSettings& settings) {
-  testing::CoupledTermsSceneSettings scene = kScene;
-  scene.viscosity = settings.viscosity;
-  return scene;
-}
-
 CoupledTermsReference BuildCoupledTermsReference(const CoupledTermsSettings& settings) {
   CoupledTermsReference reference;
   reference.step_duration = kStepDuration;
   reference.unknown_names = {
-      "face 01",  "face 02",  "face 04",  "face 13",  "face 23",  "face 15",   "face 26",
-      "face 37",  "face 45",  "face 46",  "face 57",  "face 67",  "near face", "solid Vx",
-      "solid Vy", "solid Vz", "solid Wx", "solid Wy", "solid Wz",
+      "face 01",
+      "face 02",
+      "face 04",
+      "face 23",
+      "face 15",
+      "face 26",
+      "face 37",
+      "face 45",
+      "face 46",
+      "face 57",
+      "face 67",
+      "near face",
+      "solid Vx",
+      "solid Vy",
+      "solid Vz",
+      "solid Wx",
+      "solid Wy",
+      "solid Wz",
   };
   reference.unknown_positions.assign(kUnknownCount, kScene.solid_origin);
   for (const InteriorFace& face : kInteriorFaces) {
     reference.unknown_positions[ToIndex(face.unknown_index)] = ToFaceCentre(face.axis, ToCoordinates(face.high_cell));
   }
-  reference.unknown_positions[ToIndex(kUnknownNearFace)] = reference.unknown_positions[ToIndex(kUnknownFace13)];
+  reference.unknown_positions[ToIndex(kUnknownNearFace)] = ToFaceCentre(1, ToCoordinates(kNearFaceHighCell));
   reference.pressure_names = {"cell 1", "cell 2", "cell 3", "cell 4", "cell 5", "cell 6", "cell 7", "blob"};
   reference.inertia = BuildZeroMatrix(kUnknownCount, kUnknownCount);
   reference.flow_operator = BuildZeroMatrix(kPressureCount, kUnknownCount);

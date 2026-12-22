@@ -31,6 +31,7 @@
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/liquid_surface.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
@@ -466,13 +467,13 @@ struct CoupledLiquidFace {
   int high_cell_number = 0;
 };
 
-// The liquid faces in the order of CoupledTermsSceneSettings::face_velocity_before: 0-1, 0-2, 0-4 (the blob's), 1-3
-// (the open part of the near face's), 2-3, 1-5, 2-6, 3-7, 4-5, 4-6, 5-7, 6-7.
-constexpr std::array<CoupledLiquidFace, 12> kCoupledLiquidFaces = {
+// The liquid faces in the order of CoupledTermsSceneSettings::face_velocity_before: 0-1, 0-2, 0-4 (the blob's), 2-3,
+// 1-5, 2-6, 3-7, 4-5, 4-6, 5-7, 6-7. The face between cells 1 and 3 is the near face, closed, and has no liquid
+// velocity.
+constexpr std::array<CoupledLiquidFace, 11> kCoupledLiquidFaces = {
     CoupledLiquidFace{.axis = Axis::kX, .high_cell_number = 1},
     CoupledLiquidFace{.axis = Axis::kY, .high_cell_number = 2},
     CoupledLiquidFace{.axis = Axis::kZ, .high_cell_number = 4},
-    CoupledLiquidFace{.axis = Axis::kY, .high_cell_number = 3},
     CoupledLiquidFace{.axis = Axis::kX, .high_cell_number = 3},
     CoupledLiquidFace{.axis = Axis::kZ, .high_cell_number = 5},
     CoupledLiquidFace{.axis = Axis::kZ, .high_cell_number = 6},
@@ -484,8 +485,8 @@ constexpr std::array<CoupledLiquidFace, 12> kCoupledLiquidFaces = {
 };
 
 // Gives the equations of the coupled terms scene what no other scene gives them: the liquid velocities, the added
-// volume rate of cell 5, the blocking-material face between cells 1 and 3, the sealed gas blob in cell 0 and the free
-// solid with the pushes of cells 4 to 7, the four cells under it.
+// volume rate of cell 5, the blocking-material face between cells 1 and 3 (and the geometry of its piece), the sealed
+// gas blob in cell 0 and the free solid with the pushes of cells 4 to 7, the four cells under it.
 std::expected<void, pressure::PressureFailure>
 ApplyCoupledTermsInputs(ViscousScene& scene, const CoupledTermsSceneSettings& settings) {
   pressure::EquationScene& pressure_scene = *scene.pressure_scene;
@@ -507,20 +508,36 @@ ApplyCoupledTermsInputs(ViscousScene& scene, const CoupledTermsSceneSettings& se
   const grid::CellPlaceIndex cell_5 = FindCoupledCell(tables, 5);
   pressure_scene.arrays.added_volume_rate.data()[cell_5.value] = settings.added_volume_rate_of_cell_5;
 
-  // Step 2: the blocking-material face between cells 1 and 3 (the y face whose high cell is cell 3).
-  const grid::FacePlaceIndex near_face = FindCoupledFace(tables, Axis::kY, ToCoupledCoord(3));
-  if (near_face.value == grid::kNoIndex) {
-    return BuildFailureAt(pressure::PressureError::kInternalFault);
+  // Step 2: the blocking-material face between cells 1 and 3 (the y face whose high cell is cell 3). The face is fully
+  // blocked: pressure's geometry cannot cut a face between two liquid cells to a share, so the piece is written here,
+  // closed (open area 0), with the flow of the blocked part, A_k w_before, as the piece's solid volume rate. The
+  // blocking face takes the same flow as its coverage volume rate, so that the balance of each end counts the blocked
+  // part once: the piece adds A_k w_before and the face adds A_k w_before - coverage = 0 more. A piece with an open
+  // part would make its cells crossed (fitted shear points), which the dense reference does not have. The twin keeps
+  // the open piece that FindLiquidSurface made and has no blocking face.
+  scene.blocking_faces.clear();
+  if (settings.has_near_material_face) {
+    const grid::FacePlaceIndex near_face = FindCoupledFace(tables, Axis::kY, ToCoupledCoord(3));
+    if (near_face.value == grid::kNoIndex) {
+      return BuildFailureAt(pressure::PressureError::kInternalFault);
+    }
+    const double blocked_flow = settings.near_face_blocked_area * settings.near_face_velocity_before;  // m3/s.
+    pressure::FacePieceGeometry& near_piece =
+        pressure::ToPressureArrays(*pressure_scene.held.buffers).face_piece_geometry.data()[near_face.value];
+    near_piece.open_area = 0.0;
+    near_piece.air_open_area = 0.0;
+    near_piece.solid_volume_rate = blocked_flow;
+    pressure_scene.arrays.velocity_before_pressure.data()[near_face.value] = settings.near_face_velocity_before;
+    const pressure::BlockingMaterialFace blocking_face = {
+        .face_piece_index = near_face,
+        .material_set = 0,
+        .blocked_area = settings.near_face_blocked_area,
+        .face_mass = settings.near_face_mass,
+        .velocity_before_pressure = settings.near_face_velocity_before,
+        .coverage_volume_rate = blocked_flow,
+    };
+    scene.blocking_faces = {blocking_face};
   }
-  const pressure::BlockingMaterialFace blocking_face = {
-      .face_piece_index = near_face,
-      .material_set = 0,
-      .blocked_area = settings.near_face_blocked_area,
-      .face_mass = settings.near_face_mass,
-      .velocity_before_pressure = settings.near_face_velocity_before,
-      .coverage_volume_rate = 0.0,
-  };
-  scene.blocking_faces = {blocking_face};
 
   // Step 3: the sealed gas blob in cell 0, whose connections carry the reference offset.
   std::optional<pressure::HeldCellValues<std::uint32_t>> blob_of_cell =

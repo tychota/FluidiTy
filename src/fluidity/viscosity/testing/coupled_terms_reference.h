@@ -1,5 +1,5 @@
 // Test-only: the coupled terms of the joint solve, written out by hand as dense matrices for a scene of eight cells
-// that the builders of the rebuild can build (viscosity_scenes.h, CoupledTermsSceneSettings).
+// whose grid, geometry and equations the builders of the rebuild make (viscosity_scenes.h, CoupledTermsSceneSettings).
 //
 // Purpose: give the tests of the coupled terms (a sealed gas blob, a near material face and a free solid) one small
 //   system that was written down from the equations and not built by the sparse code, so a test compares the sparse
@@ -14,46 +14,48 @@
 //   allowance. The reference builds each of them for the scene below, entry by entry, and names the design line that
 //   each entry comes from. The push of the pressures on each unknown is built separately, from the forces, and the
 //   tests show that it is minus the transpose of D: that is what makes the system symmetric. The sign of D is the one
-//   of pressure (inflow minus outflow, push -dt D^T z); design 06 writes outflow minus inflow, and as-built section 12
-//   of the design records the difference.
+//   of pressure (inflow minus outflow, push -dt D^T z); the display equations of design 06 D5 use the opposite sign
+//   (outflow minus inflow), which turns the sign of both places and gives the same equations.
 //
 // The scene: a grid of 2 x 2 x 2 cells, each 0.1 m wide, numbered x + 2 y + 4 z. Cell 0 is a sealed gas blob, cells 1
 //   to 7 are liquid, the domain box closes every side but the top and lets the liquid slide (slip length +infinity),
 //   and a free solid, a plate, lies over the four upper cells with its lower side on the plane z = 0.2 m (slip length
 //   0, the liquid sticks). The plate is thicker than the closed piece it shows to the liquid, so that every cell keeps
 //   a corner off the solid: the geometry of pressure closes a cell whose eight corners are all on a solid, which
-//   makes a one-cell-thick plane or a solid cell impossible to build. The face between cells 1 and 3 is the near
-//   material face: 40 % of its area (0.004 m2) is blocked by a material of face mass 0.12 kg, and the other 60 % is
-//   open to the liquid. The near face is a partial blocker between two liquid cells, and a rate point that reads the
-//   face counts four liquid quarters for its weight. The geometry that the builder makes keeps that face fully open
-//   (it cannot cut a face between two liquid cells to a share), so only the equations' BlockingMaterialFace carries
-//   the blocked part, and the near face's rate points wait for Task 27 (below).
+//   makes a one-cell-thick plane or a solid cell impossible to build.
+//   The face between cells 1 and 3 is the near material face, and it is fully blocked: a material of face mass
+//   0.12 kg moves 0.004 m2 of it, and no liquid flows through the rest. A face that is only partly blocked would make
+//   its two cells crossed, with fitted shear points that this reference does not have. The closed face joins no wet
+//   quarters around an edge, so BuildRatePoints cannot build this scene until near faces reach the rate points (it
+//   gives kLiquidAtEdgeNotConnected where only the near face joins the quarters).
 //   The liquid has the density 1000 kg/m3 and a viscosity of CoupledTermsSettings::viscosity. The step is 0.01 s
 //   long. The free solid has the mass 0.5 kg, and its origin is its centre of mass, not the centre of the plate: its
 //   mass is not uniform on purpose, so that the origin and the centre of the box differ (the condition of the
 //   builders: origin_at_start is the centre of mass, the inertia is in world axes about it, and the motion is
-//   converted to the pose centre of the contact). Twelve faces carry a liquid velocity (the three faces of the blob
-//   are connections of the blob; face 13 is the open part of the near face), one carries the velocity of the
-//   material, six numbers belong to the solid: 19 unknowns. Seven cells and the blob have a pressure: 8 pressures.
+//   converted to the pose centre of the contact). Eleven faces carry a liquid velocity (the three faces of the blob are
+//   connections of the blob), the near face carries the velocity w of the material, and six numbers belong to the
+//   solid: 18 unknowns. Seven cells and the blob have a pressure: 8 pressures.
 //   The face inertia is pressure's rule (ComputeFaceInertia): density x open area x pressure distance, 1 kg for a
-//   whole face between liquid cells, 0.5 kg for a connection of the blob (half a cell), 0.6 kg for the open part of
-//   the near face.
+//   whole face between liquid cells and 0.5 kg for a connection of the blob (half a cell).
 //   Rate points: the full list that BuildRatePoints gives on that grid, 66 of them (21 stretch points, 3 for each
 //   liquid cell, and 45 shear points at the edges of the grid), each with the rule that makes it written in its
 //   `source`. The reference does not copy the builder: it applies the rules of design 06 steps 2 and 3, (M), the four
-//   missing-face cases, (a) and (b), to a small table of the faces of the scene.
-//   What the builder gives now, and what waits: the builder of the rate points reads a free solid as a driven solid
-//   (its faces are given faces) and has no near material face yet, so the points that read the near face (the stretch
-//   points of cells 1 and 3 in y, the shear points around the near face) and the shear and z-stretch points that read
-//   the free solid at its top faces differ from the hand table until Task 27 gives them the stick of a near material
-//   face and the missing faces of a free solid. Each point says so in `needs_coupled_inputs`; the test
-//   CoupledTermsBuilderCheck compares all others with BuildRatePoints now, and
-//   DISABLED_CoupledTermsBuilderCheckAfterTask27 compares every point once Task 27 is in. A free solid's stretch part
-//   is read at its motion before the pressure step, as for a material (Ruling 90): the viscous normal force of the
-//   change of the motion in the step is left out of the liquid, and not given to the solid. The extra inertia that this
-//   leaves is 2 mu dt V / h^2 for each stretch point that touches the solid in plug motion, with V the cell volume and
-//   h the cell width. Example: the velocity operator's entry for the near face with itself is the face mass 0.12 plus
-//   the sum over the rate points of dt x weight x coefficient^2 (see the test).
+//   missing-face cases, (a) and (b), to a small table of the faces of the scene. The shear points that read the near
+//   face count the liquid quarters around their edge for their weight: four between cells 1, 3, 5 and 7, three at the
+//   corner of cells 0 to 3, beside the blob.
+//   A free solid's stretch part is read at its motion before the pressure step, as for a material: the viscous normal
+//   force of the change of the motion in the step is left out of the liquid, and not given to the solid. This lag
+//   gives the liquid at each stretch point that touches the solid in plug motion an extra inertia of 2 mu dt V / h^2,
+//   with V the cell volume and h the cell width, where the exact term is 0. Example: the velocity operator's entry for
+//   the near face with itself is the face mass 0.12 plus the sum over the rate points of dt x weight x coefficient^2
+//   (see the test).
+//
+// How the table is checked against the builder: each point records whether it touches the near face or the free solid
+//   (a face it reads, or one that its rules look at). The scene's twin, with the face between cells 1 and 3 open and
+//   no material (CoupledTermsSceneSettings::has_near_material_face false), is what BuildRatePoints builds today, and a
+//   test compares every point and every face inertia that touches neither with it. The full scene, all 66 points,
+//   waits in a disabled test for near faces and free solids in the rate points, with a blocking material face that
+//   joins the wet quarters on its two sides.
 //
 // Words:
 //   near face      the near material face of the scene (design: ViscousMaterialFace)
@@ -61,8 +63,7 @@
 //   pressure       one entry of z: the pressure of a cell with an equation or of the gas blob
 //   push           the force of the pressures on an unknown, per unit of pressure (N/Pa), and the part that the given
 //                  pressures add (N)
-// Owns:    ToSceneSettings, DenseMatrix, ReferenceRatePointEntry, ReferenceRatePoint, CoupledTermsSettings,
-// CoupledTermsReference,
+// Owns:    DenseMatrix, ReferenceRatePointEntry, ReferenceRatePoint, CoupledTermsSettings, CoupledTermsReference,
 //          DenseStepResult, the unknown and pressure indexes of the scene, BuildCoupledTermsReference,
 //          BuildVelocityOperator, BuildPressureOperator, ComputeBaseMomentum, ComputeRatesAt, ComputePowerLostAt,
 //          ComputeLargestAsymmetry, ComputeTranspose, FindCholeskyFactor, SolveStepThroughPressure,
@@ -106,24 +107,24 @@ struct DenseMatrix {
   }
 };
 
-// The unknown numbers of x. A face number says which two cells the face joins.
+// The unknown numbers of x. A face number says which two cells the face joins. The face between cells 1 and 3 is the
+// near face: it is closed to the liquid and has no liquid unknown, only the velocity w of its material.
 inline constexpr int kUnknownFace01 = 0;  // Blob connection, x.
 inline constexpr int kUnknownFace02 = 1;  // Blob connection, y.
 inline constexpr int kUnknownFace04 = 2;  // Blob connection, z.
-inline constexpr int kUnknownFace13 = 3;  // The open 60 % of the near face (y).
-inline constexpr int kUnknownFace23 = 4;
-inline constexpr int kUnknownFace15 = 5;
-inline constexpr int kUnknownFace26 = 6;
-inline constexpr int kUnknownFace37 = 7;
-inline constexpr int kUnknownFace45 = 8;
-inline constexpr int kUnknownFace46 = 9;
-inline constexpr int kUnknownFace57 = 10;
-inline constexpr int kUnknownFace67 = 11;
-inline constexpr int kUnknownNearFace = 12;  // The velocity w of the near material face, m/s.
-inline constexpr int kUnknownSolidMotion =
-    13;  // Six numbers: velocity x y z (m/s) of the origin, then angular velocity x y z (rad/s).
-inline constexpr int kUnknownCount = 19;
-inline constexpr int kInteriorFaceCount = 12;  // The first unknowns, the face velocities of the liquid.
+inline constexpr int kUnknownFace23 = 3;
+inline constexpr int kUnknownFace15 = 4;
+inline constexpr int kUnknownFace26 = 5;
+inline constexpr int kUnknownFace37 = 6;
+inline constexpr int kUnknownFace45 = 7;
+inline constexpr int kUnknownFace46 = 8;
+inline constexpr int kUnknownFace57 = 9;
+inline constexpr int kUnknownFace67 = 10;
+inline constexpr int kUnknownNearFace = 11;  // The velocity w of the near material face, m/s.
+// Six numbers: velocity x y z (m/s) of the origin, then angular velocity x y z (rad/s).
+inline constexpr int kUnknownSolidMotion = 12;
+inline constexpr int kUnknownCount = 18;
+inline constexpr int kInteriorFaceCount = 11;  // The first unknowns, the face velocities of the liquid.
 
 // The pressure numbers of z: cells 1 to 7 are 0 to 6, the blob (cell 0) is the last.
 inline constexpr int kPressureBlob = 7;
@@ -141,12 +142,14 @@ struct ReferenceRatePoint {
   std::string name;
   std::string source;
   bool is_shear = false;
-  bool needs_coupled_inputs =
-      false;  // It reads the near face or the free solid, so the builder gives it after Task 27.
+  // Whether the near face, or a face of the free solid, is one of the faces the point reads or one that its rules look
+  // at (a face of its nominal pair, a face of a candidate pair of rule (b) or the piece of a candidate connection). A
+  // point that touches neither has the same value whatever a builder makes of those faces.
+  bool touches_near_face = false;
+  bool touches_free_solid = false;
   int cell_number = 0;  // The cell that builds it: the cell of a stretch point, the lowest cell around a shear edge.
   int first_axis = 0;  // Axes 0, 1, 2 are x, y, z. A stretch point has both equal.
   int second_axis = 0;
-  Vec3 position{};  // m.
   double weight = 0;  // kg m2/s: 2 x viscosity x volume for a stretch point, 4 x viscosity x volume for a shear point.
   double rate_from_solids = 0;  // 1/s, the part of the rate that no unknown gives.
   std::vector<ReferenceRatePointEntry> entries;
@@ -169,8 +172,8 @@ struct CoupledTermsReference {
   DenseMatrix rate_coefficients;  // E: one output for each rate point, one input for each unknown, 1/m.
   std::vector<double> rate_weights;  // W, one for each rate point, kg m2/s.
   std::vector<double> rate_from_solids;  // g, one for each rate point, 1/s.
-  DenseMatrix
-      flow_operator;  // D: kPressureCount by kUnknownCount, m2 and m2 per unit of solid motion. Inflow - outflow.
+  // D: kPressureCount by kUnknownCount, m2 and m2 per unit of solid motion. Inflow - outflow.
+  DenseMatrix flow_operator;
   // The force of the pressures on each unknown, per unit of pressure (N/Pa, or N m/Pa for a rotation of the solid).
   // Built from the forces, not from D.
   DenseMatrix push_per_pressure;  // kUnknownCount by kPressureCount.
@@ -188,9 +191,6 @@ struct DenseStepResult {
   double largest_momentum_error = 0;  // Largest absolute error of the momentum equation, in N s.
   double largest_flow_error = 0;  // Largest absolute error of the flow equation, in m3/s.
 };
-
-// The scene settings that the reference and the scene that the builders make share, with the viscosity of `settings`.
-testing::CoupledTermsSceneSettings ToSceneSettings(const CoupledTermsSettings& settings);
 
 // Builds the terms of the scene in the header's comment for `settings`.
 //

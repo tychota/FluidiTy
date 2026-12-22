@@ -5907,9 +5907,10 @@ times the area $A$, since $W c^2 = 4 mu A d dot 1 \/ (4 d^2) = mu A \/ d$. Had t
 one whole width away and the coefficient $0.5 \/ h$, the force would be four times smaller for the same weight. The
 stretch points do not read $w_k$ as an unknown. They read the blocked part of the face at $w_(k,"before")$ through
 `solid_volume_rate`, so the viscous normal stress of the change $w_k - w_(k,"before")$ in the step is left out of the
-liquid and is not given to the material. The two omissions go together, so the system stays symmetric, and the term is
-0 at rest and as the viscosity goes to 0. The slide of the earlier text, a missing face replaced by the rule of the free
-surface, does not survive: the material sticks.
+liquid and is not given to the material. This lag moves a term from $E$ to $bold(g)$: it changes the right side, not
+the operator, which is symmetric and positive whatever the rate points read (see why the dense reference is symmetric
+and positive, below). The term is 0 at rest and as the viscosity goes to 0. The slide of the earlier text, a missing
+face replaced by the rule of the free surface, does not survive: the material sticks.
 
 *A free solid.* The solid has the mass $m$, the inertia tensor $I_"start"$ about its origin, which is its centre of
 mass, and the motion $bold(xi) = (V, Omega)$. Its momentum changes by the impulse of the pressures and of the viscous
@@ -5929,13 +5930,16 @@ the contact code, the velocity of the centre of the solid's pose, is $V + Omega 
 push of the pressures $-Delta t thin D_xi^T bold(z)$ plus the viscous push $-Delta t thin R^T E_s^T W (E bold(x) +
 bold(g))$ is $M_"solid" (bold(xi) - bold(xi)_"before")$: the identity of the paragraph on the force on every solid. As
 for a material, the stretch points read the blocked part of the solid at the motion before pressure,
-$bold(xi)_"before"$: the viscous normal stress of the change of the motion in the step is left out of the liquid and
-is not given to the solid, so the system stays symmetric and the term is 0 at rest and as the viscosity goes to 0.
-What it leaves out is an extra inertia of the solid's normal motion: each stretch point that touches the solid with
-its whole face in plug motion has the weight $2 mu V$ and the coefficient $A \/ V = 1 \/ h$ on the normal velocity, so
-reading it at $bold(xi)$ would add $2 mu thin Delta t thin V \/ h^2$ to the inertia of that velocity. With $mu = 50$
-Pa s, $h = 0.1$ m and $Delta t = 0.01$ s it is $0.1$ kg for each such point, against the solid's mass of 0.5 kg in the
-reference scene.
+$bold(xi)_"before"$, through `solid_volume_rate`. This is a lag: the viscous normal stress of the change of the motion
+in the step is left out of the liquid and is not given to the solid. In plug motion, where the liquid moves with the
+solid and the exact term is 0, a stretch point that touches the solid with its whole face reads the rate
+$(n dot V_"before" - n dot V) \/ h$ instead of 0. With its weight $2 mu V_"cell"$ and its coefficient $1 \/ h$ on the
+normal velocity, the lag gives the liquid there a spurious extra inertia of $2 mu thin Delta t thin V_"cell" \/ h^2$,
+with $V_"cell"$ the cell volume. With $mu = 50$ Pa s, $h = 0.1$ m and $Delta t = 0.01$ s it is $0.1$ kg for each such
+point, against the solid's mass of 0.5 kg in the reference scene. The term is still 0 at rest and as the viscosity
+goes to 0. The lag does not decide the symmetry: reading the solid at $bold(xi)$ would put the entries $c thin R$ on
+the six numbers into $E$ instead of a value into $bold(g)$, and $M + Delta t thin E^T W E$ is symmetric and positive
+with either $E$. The lag is kept so that a free solid is read as a material is, through `solid_volume_rate`.
 
 *A sealed gas blob.* Gas with $p V^gamma$ constant obeys $Delta q = -gamma p_0 Delta V \/ V$ for a small change about
 the background pressure $p_0$ of the blob (its absolute pressure, `background_pressure`, not the atmosphere's). Liquid

@@ -203,12 +203,21 @@ struct FloatingCubeSettings {
 //   (centre - origin)). The plate is thicker than its closed piece, and a free solid a cell thick would close the whole
 //   cell: a cell whose eight corners all lie on solids is solid, so a one-cell-thick plane, or a solid cell between
 //   liquid cells, cannot be built. Every face piece of the liquid cells is fully open except the four that the plate
-//   closes: pressure's geometry cannot cut a face between two liquid cells to a share, so the face between cells 1
-//   and 3 is open over its whole 0.01 m2 here, and only the equations carry its near material face.
+//   closes and the face between cells 1 and 3, the near face. The near face is fully blocked: the scene writes its
+//   piece closed (open area 0) after FindLiquidSurface, with the flow of the blocked part, A_k w_before, as the piece's
+//   solid volume rate, because pressure's geometry cannot cut a face between two liquid cells to a share. A face that
+//   is only partly blocked would make its two cells crossed (fitted shear points), which the dense reference does not
+//   have. BuildRatePoints cannot build this scene yet: a closed piece joins no wet quarters around an edge, so the
+//   edges whose quarters only the near face joins give kLiquidAtEdgeNotConnected until near faces reach the rate
+//   points.
+//   With `has_near_material_face` false the scene is the twin that BuildRatePoints builds today: the face between
+//   cells 1 and 3 is an ordinary open liquid face with the velocity 0 before pressure, and no material blocks it.
 // Equations: the pressure equations of the scene with one sealed gas blob (cell 0, `blob_reference_offset` Pa above
-//   its background at its connections), one blocking-material face (the face between cells 1 and 3, with the area the
-//   material blocks), one free solid (mass, inertia, motion before pressure and the pushes of cells 4 to 7, which
-//   touch it), the liquid velocities before pressure `face_velocity_before` and an added volume rate in cell 5.
+//   its background at its connections), one blocking-material face (the closed face between cells 1 and 3, with the
+//   area the material blocks; none in the twin), one free solid (mass, inertia, motion before pressure and the pushes
+//   of cells 4 to 7, which touch it), the liquid velocities before pressure `face_velocity_before` and an added volume
+//   rate in cell 5. The blocking face's flow A_k w_before is counted once: the piece carries it as its solid volume
+//   rate and the face carries the same amount as its coverage volume rate.
 //   `solid_origin` is the centre of mass of the solid, which is not the centre of its box: the mass is not uniform on
 //   purpose, so a mistake that takes the box centre for the origin shows. `solid_inertia` is in world axes about it.
 // Liquid: `density` and `viscosity` in every liquid cell.
@@ -216,12 +225,12 @@ struct CoupledTermsSceneSettings {
   double viscosity = 50;  // Pa s.
   double dt = 0.01;  // s.
   double density = 1000;  // kg/m3.
-  // m/s along +axis, by face: the faces between cells 0-1, 1-2, 2-3, 4-5, 5-6 (x) and 0-4, 1-5, 2-6 (y).
-  std::array<double, 12> face_velocity_before = {
+  // m/s along +axis, by face, in the order of the faces 0-1, 0-2, 0-4, 2-3, 1-5, 2-6, 3-7, 4-5, 4-6, 5-7, 6-7 (the
+  // blob's three first). The face 1-3 has none: it is closed, or open at 0 m/s in the twin.
+  std::array<double, 11> face_velocity_before = {
       0.05,
       0.02,
       -0.03,
-      0.04,
       0.01,
       -0.02,
       0.03,
@@ -232,10 +241,13 @@ struct CoupledTermsSceneSettings {
       0.035,
   };
   double added_volume_rate_of_cell_5 = 1e-6;  // m3/s.
-  // The blocking-material face between cells 1 and 2.
-  double near_face_blocked_area = 0.004;  // m2.
+  // Whether a material fully blocks the face between cells 1 and 3 (the scene of the reference), or the face is an
+  // open liquid face (the twin that BuildRatePoints builds today).
+  bool has_near_material_face = true;
+  // The blocking-material face between cells 1 and 3, a y face, closed.
+  double near_face_blocked_area = 0.004;  // m2, the part of the piece that the material blocks and moves.
   double near_face_mass = 0.12;  // kg.
-  double near_face_velocity_before = 0.06;  // m/s along +x.
+  double near_face_velocity_before = 0.06;  // m/s along +y.
   // The sealed gas blob in cell 0.
   double gas_volume = 1e-3;  // m3.
   double heat_ratio = 1.4;
