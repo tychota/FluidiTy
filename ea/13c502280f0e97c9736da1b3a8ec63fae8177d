@@ -1,0 +1,25 @@
+src/fluidity/viscosity/rate_points.no_gpu.test.cc
+  s_3c9d154010e85d::t_0577f7944e9115 8,41
+src/fluidity/viscosity/rate_points_gpu.h
+  s_3c9d154010e85d::t_10579b1ab60d67 24-26,50-53
+src/fluidity/viscosity/testing/gpu_rate_point_mirror.h
+  s_3c9d154010e85d::t_fbf33078e168bb 28,32
+tests/viscosity/rate_points_on_gpu.test.cc
+  s_3c9d154010e85d::t_10f9adfa9e3415 21,23,29,36,225
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ea13c502280f0e97c9736da1b3a8ec63fae8177d",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
