@@ -5907,9 +5907,11 @@ times the area $A$, since $W c^2 = 4 mu A d dot 1 \/ (4 d^2) = mu A \/ d$. Had t
 one whole width away and the coefficient $0.5 \/ h$, the force would be four times smaller for the same weight. The
 stretch points do not read $w_k$ as an unknown. They read the blocked part of the face at $w_(k,"before")$ through
 `solid_volume_rate`, so the viscous normal stress of the change $w_k - w_(k,"before")$ in the step is left out of the
-liquid and is not given to the material. This lag moves a term from $E$ to $bold(g)$: it changes the right side, not
-the operator, which is symmetric and positive whatever the rate points read (see why the dense reference is symmetric
-and positive, below). The term is 0 at rest and as the viscosity goes to 0. The slide of the earlier text, a missing
+liquid and is not given to the material. This lag moves a term from $E$ to $bold(g)$. Had the blocked part been read at
+$w_k$, the stretch points of the two cells would put $plus.minus A_k \/ V$ on $w_k$, which adds $Delta t thin W c^2$ to
+the entry of $w_k$ with itself and couples $w_k$ to the other faces of those cells. The operator is symmetric and
+positive with either $E$, whatever the rate points read (see why the dense reference is symmetric and positive,
+below). The term is 0 at rest and as the viscosity goes to 0. The slide of the earlier text, a missing
 face replaced by the rule of the free surface, does not survive: the material sticks.
 
 *A free solid.* The solid has the mass $m$, the inertia tensor $I_"start"$ about its origin, which is its centre of

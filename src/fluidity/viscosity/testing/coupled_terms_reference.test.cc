@@ -3,9 +3,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,8 +31,8 @@ constexpr double kBlockedArea = 0.004;  // m2, the part of the face between cell
 constexpr double kViscosity = 50;  // Pa s.
 // The hand points that touch neither the near face nor the free solid (ReferenceRatePoint::touches_near_face and
 // touches_free_solid): the points that the check on the open twin compares in full.
-// No point touches both: 66 - 6 - 16.
-constexpr int kPointsAwayFromNearFaceAndFreeSolidCount = 44;
+// No point touches both: 66 - 6 - 12.
+constexpr int kPointsAwayFromNearFaceAndFreeSolidCount = 48;
 
 // The pressure numbers of the cells: cell n (1 to 7) is n - 1; the blob is kPressureBlob.
 constexpr int kPressureCell1 = 0;
@@ -91,8 +93,9 @@ TEST(CoupledTermsReference, Scene_HasTheStatedCounts) {
   // by cell 0, yz at (1, 1) built by cell 1) and the two whose rule (b) looks at its piece (xy at (2, 1) and yz at
   // (1, 0), built by cell 1).
   EXPECT_EQ(near_face_count, 6);
-  // The free solid: the stretch z points of cells 4 to 7 and the 12 shear points xz and yz on the plane z = 0.2.
-  EXPECT_EQ(free_solid_count, 16);
+  // The free solid: the 12 shear points xz and yz on the plane z = 0.2. The four stretch z points of cells 4 to 7 read
+  // the solid at its motion before pressure, as the builder reads a driven solid, and are compared.
+  EXPECT_EQ(free_solid_count, 12);
   EXPECT_EQ(away_count, kPointsAwayFromNearFaceAndFreeSolidCount);
 }
 
@@ -579,6 +582,18 @@ bool ComputeIsSelected(const ReferenceRatePoint& point, PointSelection selection
   return !point.touches_near_face && !point.touches_free_solid;
 }
 
+// A double with 17 significant digits, so that two doubles that differ by one bit print differently.
+std::string ToFullPrecision(double value) {
+  std::array<char, 32> text{};
+  std::snprintf(text.data(), text.size(), "%.17g", value);
+  return {text.data()};
+}
+
+// "name: built B, hand H" for one value of a point.
+std::string ToDifference(const std::string& name, double built_value, double hand_value) {
+  return " " + name + ": built " + ToFullPrecision(built_value) + ", hand " + ToFullPrecision(hand_value) + ";";
+}
+
 // What a comparison of the hand table with the builder's found.
 struct TableComparison {
   int compared_point_count = 0;  // Points compared in full.
@@ -589,8 +604,10 @@ struct TableComparison {
 // Compares the rate points. A DeformationRatePoint has no position, so its cell and axes stand for it: the two lists
 // are in the builder's order, and the kind, cell and axes of every point must agree. The points of `selection` are
 // compared in full: the weight, the rate from solids (g) and the coefficient of every liquid face, at the closeness of
-// design 06 section 6, and no builder coefficient may be left out (the squares of the matched ones add up to the
-// builder's own). Each point that differs adds one line to `comparison.mismatches`.
+// design 06 section 6, and the squares of the builder's coefficients must add up to the hand's (which fails for a
+// builder coefficient that the hand point lacks, or for one that differs). The weight of every point is compared,
+// selected or not. Each point that differs adds one line to `comparison.mismatches`, with the builder's and the hand
+// value at 17 digits.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): one check for each value of a point.
 void ApplyRatePointComparison(
     const CoupledTermsReference& reference,
@@ -615,16 +632,21 @@ void ApplyRatePointComparison(
       comparison.mismatches.push_back(hand.name + ": the builder's point has another kind, cell or axes");
       continue;
     }
+    std::string differences;
+    if (!ComputeIsClose(built.point_weight, hand.weight)) {
+      differences += ToDifference("weight", built.point_weight, hand.weight);
+    }
     if (!ComputeIsSelected(hand, selection)) {
+      // The weight counts liquid quarters and none of them depends on how a builder reads the near face or the solid,
+      // so every point's weight is compared.
+      if (!differences.empty()) {
+        comparison.mismatches.push_back(hand.name + ": the builder differs:" + differences);
+      }
       continue;
     }
     ++comparison.compared_point_count;
-    std::string differences;
-    if (!ComputeIsClose(built.point_weight, hand.weight)) {
-      differences += " weight " + std::to_string(built.point_weight);
-    }
     if (!ComputeIsClose(built.rate_from_solids, hand.rate_from_solids)) {
-      differences += " g " + std::to_string(built.rate_from_solids);
+      differences += ToDifference("g", built.rate_from_solids, hand.rate_from_solids);
     }
     std::vector<double> hand_sum_of_face(kInteriorFaceCount, 0.0);
     for (const ReferenceRatePointEntry& entry : hand.entries) {
@@ -638,7 +660,11 @@ void ApplyRatePointComparison(
       const double built_coefficient = FindBuilderCoefficientAt(table, built, FindFaceAxis(position), position);
       const double hand_coefficient = hand_sum_of_face[ToIndex(face)];
       if (!ComputeIsClose(built_coefficient, hand_coefficient)) {
-        differences += " " + reference.unknown_names[ToIndex(face)] + " " + std::to_string(built_coefficient);
+        differences += ToDifference(
+            "coefficient on " + reference.unknown_names[ToIndex(face)],
+            built_coefficient,
+            hand_coefficient
+        );
       }
       hand_sum_of_squares += hand_coefficient * hand_coefficient;
     }
@@ -651,10 +677,10 @@ void ApplyRatePointComparison(
       built_sum_of_squares += coefficient * coefficient;
     }
     if (!ComputeIsClose(built_sum_of_squares, hand_sum_of_squares)) {
-      differences += " a coefficient on a face the hand point does not read";
+      differences += ToDifference("sum of the squares of the coefficients", built_sum_of_squares, hand_sum_of_squares);
     }
     if (!differences.empty()) {
-      comparison.mismatches.push_back(hand.name + ": the builder has" + differences);
+      comparison.mismatches.push_back(hand.name + ": the builder differs:" + differences);
     }
   }
 }

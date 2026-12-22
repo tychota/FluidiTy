@@ -204,14 +204,14 @@ struct FloatingCubeSettings {
 //   cell: a cell whose eight corners all lie on solids is solid, so a one-cell-thick plane, or a solid cell between
 //   liquid cells, cannot be built. Every face piece of the liquid cells is fully open except the four that the plate
 //   closes and the face between cells 1 and 3, the near face. The near face is fully blocked: the scene writes its
-//   piece closed (open area 0) after FindLiquidSurface, with the flow of the blocked part, A_k w_before, as the piece's
-//   solid volume rate, because pressure's geometry cannot cut a face between two liquid cells to a share. A face that
-//   is only partly blocked would make its two cells crossed (fitted shear points), which the dense reference does not
-//   have. BuildRatePoints cannot build this scene yet: a closed piece joins no wet quarters around an edge, so the
-//   edges whose quarters only the near face joins give kLiquidAtEdgeNotConnected until near faces reach the rate
-//   points.
-//   With `has_near_material_face` false the scene is the twin that BuildRatePoints builds today: the face between
-//   cells 1 and 3 is an ordinary open liquid face with the velocity 0 before pressure, and no material blocks it.
+//   piece closed (open area 0, which also closes the 0.006 m2 that the material does not move) after FindLiquidSurface,
+//   with the flow of the blocked part, A_k w_before, as the piece's solid volume rate, because pressure's geometry
+//   cannot cut a face between two liquid cells to a share. A face that is only partly blocked would make its two cells
+//   crossed (fitted shear points), which the dense reference does not have. BuildRatePoints cannot build this scene
+//   yet: a closed piece joins no wet quarters around an edge, so the edges whose quarters only the near face joins give
+//   kLiquidAtEdgeNotConnected until near faces reach the rate points. With `has_near_material_face` false the scene is
+//   the twin that BuildRatePoints builds today: the face between cells 1 and 3 is an ordinary open liquid face with the
+//   velocity 0 before pressure, and no material blocks it.
 // Equations: the pressure equations of the scene with one sealed gas blob (cell 0, `blob_reference_offset` Pa above
 //   its background at its connections), one blocking-material face (the closed face between cells 1 and 3, with the
 //   area the material blocks; none in the twin), one free solid (mass, inertia, motion before pressure and the pushes

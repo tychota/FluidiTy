@@ -487,10 +487,11 @@ void ApplyStretchPointsOfCell(CoupledTermsReference& reference, double viscosity
     for (int side = 0; side <= 1; ++side) {
       const double sign = side == 0 ? -1.0 : 1.0;
       const FaceInfo face = ComputeFaceInfo(axis, ToMoved(cell, axis, side));
+      // A stretch point reads a free solid at its motion before pressure, as the builder reads a driven solid, so it
+      // does not touch the free solid in the sense of ReferenceRatePoint.
       FaceTouches touches;
       ApplyFaceTouch(face, touches);
       point.touches_near_face = point.touches_near_face || touches.near_face;
-      point.touches_free_solid = point.touches_free_solid || touches.free_solid;
       if (face.kind == FaceKind::kLiquid) {
         ApplyEntry(point.entries, face.unknown_index, sign * kFaceArea / kCellVolume);
       } else if (face.kind == FaceKind::kNearMaterialFace) {
