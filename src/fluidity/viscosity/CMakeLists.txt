@@ -27,3 +27,19 @@ fluidity_add_test(
   LABEL no_gpu
 )
 fluidity_add_test(viscosity_advice_test SOURCES viscosity_advice.test.cc LABEL cpu)
+
+# Test-only: the references and scenes that the tests of this module share. Never linked by the library.
+fluidity_add_test_library(
+  fluidity_viscosity_test_support
+  SOURCES
+  testing/nearby_face_positions_reference.cc
+  LINKS
+  fluidity_pressure_test_support
+)
+
+fluidity_add_test(
+  viscosity_nearby_face_positions_reference_test
+  SOURCES testing/nearby_face_positions_reference.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
+)
