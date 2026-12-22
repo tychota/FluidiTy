@@ -1,0 +1,57 @@
+src/fluidity/viscosity/testing/rate_point_fixture.h
+  s_3c9d154010e85d::t_6e8064e7818c80 1-162
+  s_3c9d154010e85d::t_b2eb1d494483cd 163-175
+src/fluidity/viscosity/rate_points.fitted.test.cc
+  s_3c9d154010e85d::t_b278a7724d4258 1-570,572,574,581-583,587,589,596,598-599,601,607,618,626
+  s_3c9d154010e85d::t_74204f518fb0cd 571,573,575-580,584-586,588,590-595,597,600,602-606,608-617,619-625,627-679
+src/fluidity/viscosity/rate_points_cpu.cc
+  s_3c9d154010e85d::t_bd0ba561d57e49 374
+  s_3c9d154010e85d::t_fe81dd4919efd8 375
+  s_3c9d154010e85d::t_98af64d582bb97 79,119,328,370,396,404,410,418,421,445,451
+  s_3c9d154010e85d::t_b7a5ae9ed6d527 6,8,10,78,118,120,156-157,182-187,273-327,329-369,371-373,376-382,387,389-390,394,400-403,405-409,411-417,419-420,422,425-427,430-431,436-440,442-444,446,448-450,452-462,465-507,514-515,520,554-556,558-559,563-567,570-579,581,598-599,601-626
+tests/viscosity/rate_points_fitted.test.cc
+  s_3c9d154010e85d::t_994c2ac7f898fe 1-250
+  s_3c9d154010e85d::t_ab2b0587e7c629 251-564
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_7f232e1f4e8dfc 61,114-120
+src/fluidity/viscosity/rate_point_steps.h
+  s_3c9d154010e85d::t_243d77287b58c5 1-2,26-37,56-67,76-78,95,99,360-362,435-444,458,1332-1781
+src/fluidity/viscosity/rate_point_steps.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_15f0976517ab3f 16-18,37-43
+src/fluidity/viscosity/rate_points.h
+  s_3c9d154010e85d::t_437b5d781dd8ae 1-2,18-26,33,50,85-87,92-93,114-126,129-131,150-152,159-163,173-174,177-183,186,188-190
+src/fluidity/viscosity/rate_points.stretch.test.cc
+  s_3c9d154010e85d::t_bde7a4c4170abe 473,499-507,515,805-807,834-837,839,842-844,915-916,977-978
+src/fluidity/viscosity/testing/rate_point_fixture.cc
+  s_3c9d154010e85d::t_10e5cb05255005 1-118
+src/fluidity/viscosity/viscosity_buffers.cc
+  s_3c9d154010e85d::t_34c5f052d7b9d9 215-217
+src/fluidity/viscosity/viscosity_buffers.h
+  s_3c9d154010e85d::t_5fb52c6c1c20d5 138-145,221-232,256
+src/fluidity/viscosity/viscosity_buffers.test.cc
+  s_3c9d154010e85d::t_c3d4c85c475f65 90-91
+src/fluidity/viscosity/viscosity_memory_estimate.cc
+  s_3c9d154010e85d::t_d964259d0d6c80 102-104
+src/fluidity/viscosity/viscosity_memory_estimate.h
+  s_3c9d154010e85d::t_b26a4b9dfddb0b 40-41
+src/fluidity/viscosity/viscosity_memory_estimate.test.cc
+  s_3c9d154010e85d::t_0df6b783fa844f 56,67-68,112,217-218,226,228,230-231,246-247,249
+tests/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_1c71f64de00843 95-106
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8cbca3ccb940e5c242bf872a16b4355666fa208c",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "unknown"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
