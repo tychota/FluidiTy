@@ -98,11 +98,12 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
   // Step 2: the rate points and the two lists of coefficients, by rate point and by face.
   estimate.push_back(BuildEntry("viscosity: rate points", points, kElementBytes<DeformationRatePoint>));
   estimate.push_back(BuildEntry("viscosity: coefficients", coefficients, kElementBytes<FaceCoefficient>));
-  estimate.push_back(BuildEntry("viscosity: point uses", coefficients, kElementBytes<FaceCoefficient>));
+  estimate.push_back(BuildEntry("viscosity: point uses", coefficients, kElementBytes<RatePointUse>));
   estimate.push_back(BuildEntry("viscosity: first use of face", faces + 1, kElementBytes<std::uint32_t>));
   estimate.push_back(BuildEntry("viscosity: grouping destination", coefficients, kElementBytes<std::uint32_t>));
   estimate.push_back(BuildEntry("viscosity: grouping item order", coefficients, kElementBytes<std::uint32_t>));
   estimate.push_back(BuildEntry("viscosity: rate point rates", points, kDoubleBytes));
+  estimate.push_back(BuildEntry("viscosity: first point of block", blocks + 1, kElementBytes<std::uint32_t>));
 
   // Step 3: the face arrays. Face inertia is the output of pressure's ComputeFaceInertia; the other eight are the
   // vectors of the velocity solve.

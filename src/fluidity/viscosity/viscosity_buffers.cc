@@ -211,11 +211,12 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
   arrays.kept_responses = taker.TakeManyValues<CellDoubles, kKeptDirectionCount>(block_count, build_cell_values);
   arrays.points = taker.TakeBuffer<DeformationRatePoint>(points);
   arrays.coefficients = taker.TakeBuffer<FaceCoefficient>(coefficients);
-  arrays.point_uses = taker.TakeBuffer<FaceCoefficient>(coefficients);
+  arrays.point_uses = taker.TakeBuffer<RatePointUse>(coefficients);
   arrays.first_use_of_face = taker.TakeBuffer<std::uint32_t>(faces + 1);
   arrays.grouping_destination = taker.TakeBuffer<std::uint32_t>(coefficients);
   arrays.grouping_item_order = taker.TakeBuffer<std::uint32_t>(coefficients);
   arrays.point_rate = taker.TakeBuffer<double>(points);
+  arrays.first_point_of_block = taker.TakeBuffer<std::uint32_t>(std::uint64_t{block_count} + 1);
   arrays.face_inertia = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
   arrays.velocity_diagonal = taker.TakeValues<FaceDoubles>(block_count, build_face_values);
   arrays.base_momentum = taker.TakeValues<FaceDoubles>(block_count, build_face_values);

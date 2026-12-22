@@ -10,6 +10,8 @@ fluidity_add_headers(
   viscosity_error.h
   viscosity_error_message.h
   viscosity_memory_estimate.h
+  viscosity_pass_steps.h
+  viscosity_passes.h
 )
 
 target_sources(
@@ -21,6 +23,7 @@ target_sources(
     viscosity_capability.cc
     viscosity_error_message.cc
     viscosity_memory_estimate.cc
+    viscosity_passes_cpu.cc
 )
 
 fluidity_add_test(viscosity_failure_mapping_test SOURCES failure_mapping.test.cc LABEL cpu)
@@ -45,6 +48,11 @@ fluidity_add_test(
 fluidity_add_test(
   viscosity_rate_point_steps_shared_gpu_compile_test
   SOURCES rate_point_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(
+  viscosity_pass_steps_shared_gpu_compile_test
+  SOURCES viscosity_pass_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
 fluidity_add_test(viscosity_advice_test SOURCES viscosity_advice.test.cc LABEL cpu)
@@ -115,6 +123,13 @@ fluidity_add_test(
 fluidity_add_test(
   viscosity_rate_points_fitted_test
   SOURCES rate_points.fitted.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  viscosity_passes_test
+  SOURCES viscosity_passes.test.cc
   LABEL cpu
   LINKS fluidity_viscosity_test_support
 )

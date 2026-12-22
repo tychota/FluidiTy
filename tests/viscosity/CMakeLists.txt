@@ -104,3 +104,15 @@ fluidity_add_test(
   LINKS
   fluidity_viscosity_test_support
 )
+
+fluidity_add_test(
+  passes_symmetric_functional_test
+  SOURCES
+  passes_symmetric.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)

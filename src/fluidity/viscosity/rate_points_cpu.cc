@@ -392,7 +392,17 @@ ViscosityFailure ApplyPoints(
   const PlaceRange places = FindPlaceRange(inputs);
   CellShearPoints cell_shear_points;
   CellFittedPoints cell_fitted_points;
+  // The first point of each block: no point before the range, the running count at the start of each block of the
+  // range, and the total from the end of the range on (written after the loop).
+  const std::uint32_t first_block = inputs.block_range.first_block;
+  for (std::uint32_t block = 0; block <= first_block; ++block) {
+    arrays.first_point_of_block.data()[block] = 0;
+  }
   for (std::uint32_t place = places.first_place; place < places.end_place; ++place) {
+    if (place % static_cast<std::uint32_t>(grid::kCellPlacesPerBlock) == 0) {
+      arrays.first_point_of_block.data()[place / static_cast<std::uint32_t>(grid::kCellPlacesPerBlock)] =
+          static_cast<std::uint32_t>(written.point_count);
+    }
     if (step_inputs.tables.cell_states[place] != grid::CellState::kActive) {
       continue;
     }
@@ -429,6 +439,10 @@ ViscosityFailure ApplyPoints(
     }
     WriteBuiltPoints(cell_shear_points.points, cell_shear_points.point_count, arrays, written);
     WriteBuiltPoints(cell_fitted_points.points, cell_fitted_points.point_count, arrays, written);
+  }
+  const std::uint32_t end_block = first_block + inputs.block_range.block_count;
+  for (std::uint32_t block = end_block; block <= inputs.grid->counts().cell_blocks; ++block) {
+    arrays.first_point_of_block.data()[block] = static_cast<std::uint32_t>(written.point_count);
   }
   return {};
 }
@@ -500,7 +514,7 @@ ApplyListByFace(const RatePointInputs& inputs, ViscosityBuffers& buffers, const 
     const std::uint32_t point_index =
         FindPointOfCoefficient(written_points, static_cast<std::int32_t>(coefficient_index));
     arrays.point_uses.data()[use] = {
-        .face_piece_index = {.value = point_index},
+        .point_index = point_index,
         .coefficient = arrays.coefficients.data()[coefficient_index].coefficient,
     };
   }
@@ -617,16 +631,20 @@ RatePointsSnapshot ReadRatePoints(const ViscosityBuffers& buffers) {
   }
   snapshot.point_uses.resize(coefficient_count);
   for (std::size_t use = 0; use < coefficient_count; ++use) {
-    const FaceCoefficient& stored_use = arrays.point_uses.data()[use];
-    const DeformationRatePoint& rate_point = snapshot.points[stored_use.face_piece_index.value];
+    const RatePointUse& stored_use = arrays.point_uses.data()[use];
+    const DeformationRatePoint& rate_point = snapshot.points[stored_use.point_index];
     const double scale = std::sqrt(step_duration * rate_point.point_weight);
     snapshot.point_uses[use] = {
-        .point_index = stored_use.face_piece_index.value,
+        .point_index = stored_use.point_index,
         .coefficient = scale > 0.0 ? stored_use.coefficient / scale : 0.0,
     };
   }
-  const std::size_t cell_place_count =
-      std::size_t{arrays.cell_viscosity.block_count()} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+  const std::size_t block_count = arrays.cell_viscosity.block_count();
+  snapshot.first_point_of_block.resize(block_count + 1);
+  for (std::size_t block = 0; block <= block_count; ++block) {
+    snapshot.first_point_of_block[block] = arrays.first_point_of_block.data()[block];
+  }
+  const std::size_t cell_place_count = block_count * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
   snapshot.cell_viscosity.resize(cell_place_count);
   for (std::size_t place = 0; place < cell_place_count; ++place) {
     snapshot.cell_viscosity[place] = arrays.cell_viscosity.data()[place];

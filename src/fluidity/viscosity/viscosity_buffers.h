@@ -135,15 +135,18 @@ struct ViscosityArrays {
   std::vector<grid::CellValues<double>> kept_responses;  // kKeptDirectionCount.
   Buffer<DeformationRatePoint> points;  // max_rate_point_count.
   Buffer<FaceCoefficient> coefficients;  // By rate point: max_coefficient_count.
-  // By face: max_coefficient_count entries. The use of a rate point by a face holds the rate point's index in
-  // face_piece_index (the field is reused: both are 4-byte indexes) and the scaled coefficient.
-  Buffer<FaceCoefficient> point_uses;
+  // By face: max_coefficient_count entries. Each is a rate point's index and its scaled coefficient on the face.
+  Buffer<RatePointUse> point_uses;
   Buffer<std::uint32_t> first_use_of_face;  // max_face_count + 1.
   // The work arrays of the grouping that builds the two lists above (BuildGroupsByDestination): the face place of each
   // coefficient and the coefficients by face. Not read after the call.
   Buffer<std::uint32_t> grouping_destination;  // max_coefficient_count.
   Buffer<std::uint32_t> grouping_item_order;  // max_coefficient_count.
   Buffer<double> point_rate;  // max_rate_point_count.
+  // The first rate point of each cell block of the bound grid, and one past the last point of the last block: cell
+  // blocks + 1 entries, non-decreasing. The points of block b are [first_point_of_block[b], first_point_of_block[b +
+  // 1]).
+  Buffer<std::uint32_t> first_point_of_block;
   grid::FaceValues<double> face_inertia;  // kg.
   grid::FaceValues<double> velocity_diagonal;
   grid::FaceValues<double> base_momentum;

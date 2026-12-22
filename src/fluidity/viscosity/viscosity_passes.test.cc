@@ -1,0 +1,722 @@
+#include "fluidity/viscosity/viscosity_passes.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <random>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/axis.h"
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/pressure/testing/held_values.h"
+#include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/rate_points.h"
+#include "fluidity/viscosity/testing/rate_point_fixture.h"
+#include "fluidity/viscosity/testing/viscosity_scenes.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
+#include "fluidity/viscosity/viscosity_error.h"
+
+namespace fluidity::viscosity {
+namespace {
+
+// NOLINTBEGIN(readability-function-cognitive-complexity): a test expands one branch for each EXPECT_ macro.
+
+using testing::BuildRatePointFixture;
+using testing::RatePointFixture;
+
+constexpr double kShear = 2.0;  // 1/s, the shear of the channel's profile u_x = kShear z.
+
+// Builds the rate points of `fixture`, binds the buffers' face inertia to its grid and fills it with the inertia of the
+// scene's equations, as the joint solve will. Fails the test when a piece fails.
+bool ApplyRatePointsAndFaceInertia(RatePointFixture& fixture) {
+  const std::expected<void, ViscosityFailure> built = BuildRatePoints(fixture.inputs(), fixture.buffers());
+  if (!built.has_value()) {
+    ADD_FAILURE() << "BuildRatePoints failed, error " << static_cast<int>(built.error().error);
+    return false;
+  }
+  grid::FaceValues<double>& face_inertia = fixture.buffers().arrays().face_inertia;
+  if (!grid::ApplyGridVersion(face_inertia, fixture.staggered_grid()).has_value()
+      || !fixture.face_inertia.has_value()) {
+    ADD_FAILURE() << "the face inertia did not bind";
+    return false;
+  }
+  const std::size_t face_places =
+      std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_places; ++place) {
+    face_inertia.data()[place] = fixture.face_inertia->values.data()[place];
+  }
+  return true;
+}
+
+// A generator of a reproducible sequence, from `seed`.
+std::mt19937_64 BuildGenerator(std::uint64_t seed) {
+  return std::mt19937_64(seed);
+}
+
+// The number of face places of the grid of `fixture`.
+std::size_t ComputeFacePlaceCount(const RatePointFixture& fixture) {
+  return std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
+}
+
+// A face array bound to the grid of `fixture`, every place `fill`.
+std::optional<pressure::HeldFaceValues<double>> BuildFaceArray(const RatePointFixture& fixture, double fill) {
+  return pressure::BuildHeldFaceValues<double>(fixture.staggered_grid(), fill);
+}
+
+// Writes into `velocity` the component along each face's axis of the field `field`, at every face piece place.
+template <typename Field>
+void ApplyField(const RatePointFixture& fixture, Field field, grid::FaceValues<double>& velocity) {
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  for (std::size_t place = 0; place < ComputeFacePlaceCount(fixture); ++place) {
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece) {
+      continue;
+    }
+    const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+    const Vec3 value = field(grid::ComputeFacePosition(tables, face));
+    const Axis axis = grid::ToAxis(face);
+    double component = value.z;
+    if (axis == Axis::kX) {
+      component = value.x;
+    } else if (axis == Axis::kY) {
+      component = value.y;
+    }
+    velocity.data()[place] = component;
+  }
+}
+
+// The channel of `layout`: 1 Pa s everywhere, u_x = kShear z given at the closed x ends, and the plate at z 1 moving at
+// kShear m/s. The liquid fills [0, 1] in z and the whole footprint of the grid.
+std::unique_ptr<RatePointFixture> BuildChannel(testing::SceneLayout layout) {
+  return BuildRatePointFixture(
+      testing::ShearChannelSettings{
+          .layout = layout,
+          .n = 8,
+          .top_speed = kShear,
+          .profile = [](double height) {
+            return kShear * height;
+          },
+      }
+  );
+}
+
+// The liquid volume of the channel: 2/n x 2/n x 1 m3 for one size, 4/n x 4/n x 1 for two.
+double ComputeChannelVolume(testing::SceneLayout layout) {
+  const double footprint = layout == testing::SceneLayout::kSameSize ? 2.0 / 8.0 : 4.0 / 8.0;
+  return footprint * footprint;
+}
+
+void CheckLinearShearPower(testing::SceneLayout layout) {
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(layout);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value());
+  ApplyField(
+      *fixture,
+      [](Vec3 position) {
+        return Vec3{.x = kShear * position.z, .y = 0.0, .z = 0.0};
+      },
+      velocity->values
+  );
+  const std::expected<double, ViscosityFailure> power =
+      ComputePowerLostToViscosity(fixture->buffers(), velocity->values);
+  ASSERT_TRUE(power.has_value());
+  // 1 Pa s x shear^2 x volume.
+  const double expected_power = kShear * kShear * ComputeChannelVolume(layout);
+  EXPECT_NEAR(*power, expected_power, 1e-10 * expected_power);
+}
+
+TEST(ComputePowerLostToViscosity, LinearShearInAChannelOfOneSize_IsViscosityShearSquaredVolume) {
+  CheckLinearShearPower(testing::SceneLayout::kSameSize);
+}
+
+TEST(ComputePowerLostToViscosity, LinearShearInAChannelWithASizeChange_IsViscosityShearSquaredVolume) {
+  CheckLinearShearPower(testing::SceneLayout::kSizeChange);
+}
+
+// The power of a rigid motion of a block of liquid in air: 0 up to round-off of the rates (1e-12 1/s or less).
+void CheckRigidMotionLosesNoPower(testing::SceneLayout layout, bool is_rotation) {
+  const std::unique_ptr<RatePointFixture> fixture =
+      BuildRatePointFixture(testing::LiquidBlockInAirSettings{.layout = layout, .n = 8, .solids = {}});
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value());
+  if (is_rotation) {
+    // A turn of 2 rad/s about the axis through (0.5, 0.5, 0.5) along (1, 2, 2) / 3.
+    ApplyField(
+        *fixture,
+        [](Vec3 position) {
+          const Vec3 omega = {.x = 2.0 / 3.0, .y = 4.0 / 3.0, .z = 4.0 / 3.0};
+          const Vec3 arm = {.x = position.x - 0.5, .y = position.y - 0.5, .z = position.z - 0.5};
+          return Vec3{
+              .x = (omega.y * arm.z) - (omega.z * arm.y),
+              .y = (omega.z * arm.x) - (omega.x * arm.z),
+              .z = (omega.x * arm.y) - (omega.y * arm.x),
+          };
+        },
+        velocity->values
+    );
+  } else {
+    ApplyField(
+        *fixture,
+        [](Vec3) {
+          return Vec3{.x = 0.3, .y = -0.2, .z = 0.1};
+        },
+        velocity->values
+    );
+  }
+  const std::expected<double, ViscosityFailure> power =
+      ComputePowerLostToViscosity(fixture->buffers(), velocity->values);
+  ASSERT_TRUE(power.has_value());
+  // A wrong rate would be 10 1/s or more over the liquid's 0.125 m3 at 1 Pa s: tens of W. Round-off gives 1e-20.
+  EXPECT_GE(*power, 0.0);
+  EXPECT_LT(*power, 1e-18);
+}
+
+TEST(ComputePowerLostToViscosity, RigidTranslationOfALiquidBlock_IsZero) {
+  CheckRigidMotionLosesNoPower(testing::SceneLayout::kSameSize, false);
+}
+
+TEST(ComputePowerLostToViscosity, RigidRotationOfALiquidBlockAcrossASizeChange_IsZero) {
+  CheckRigidMotionLosesNoPower(testing::SceneLayout::kSizeChange, true);
+}
+
+TEST(ComputePowerLostToViscosity, PartialsPerBlockThenTree_NotOneSumInPlaceOrder) {
+  // Three rate points by hand in the two blocks of the channel's grid: weight 1 kg m2/s, step duration 1 s, stored
+  // coefficient 1 on one face, no part from solids. Point 0 (block 0) reads a face at 1e8 m/s, its power is 1e16 W;
+  // points 1 and 2 (block 1) read a face at 1 m/s, 1 W each. The block partials are 1e16 and 2, and 1e16 + 2 is a
+  // double. A running sum over the points in place order gives 1e16 + 1 = 1e16 (ties to even), then 1e16 again.
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ViscosityBuffers& buffers = fixture->buffers();
+  ViscosityArrays& arrays = buffers.arrays();
+  const DeformationRatePoint point = {
+      .kind = RatePointKind::kStretch,
+      .first_axis = Axis::kX,
+      .second_axis = Axis::kX,
+      .cell = grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 0}),
+      .first_coefficient = 0,
+      .coefficient_count = 1,
+      .point_weight = 1.0,
+      .rate_from_solids = 0.0,
+  };
+  for (std::int32_t index = 0; index < 3; ++index) {
+    arrays.points.data()[index] = point;
+    arrays.points.data()[index].first_coefficient = index;
+    arrays.coefficients.data()[index] = {.face_piece_index = {.value = index == 0 ? 0U : 1U}, .coefficient = 1.0};
+  }
+  arrays.first_point_of_block.data()[0] = 0;
+  arrays.first_point_of_block.data()[1] = 1;
+  arrays.first_point_of_block.data()[2] = 3;
+  buffers.set_rate_point_counts(3, 3);
+  buffers.set_rate_point_step_duration(1.0);
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value());
+  velocity->values.data()[0] = 1.0e8;
+  velocity->values.data()[1] = 1.0;
+  const std::expected<double, ViscosityFailure> power = ComputePowerLostToViscosity(buffers, velocity->values);
+  ASSERT_TRUE(power.has_value());
+  EXPECT_EQ(*power, 10000000000000002.0);
+}
+
+TEST(ComputePowerLostToViscosity, PartialOfABlockWithNoPoint_IsZero) {
+  // The same three points in block 1 only: block 0 holds none, and the total is the one partial.
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ViscosityBuffers& buffers = fixture->buffers();
+  ViscosityArrays& arrays = buffers.arrays();
+  for (std::int32_t index = 0; index < 2; ++index) {
+    arrays.points.data()[index] = {
+        .kind = RatePointKind::kStretch,
+        .first_axis = Axis::kX,
+        .second_axis = Axis::kX,
+        .cell = grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 4}),
+        .first_coefficient = index,
+        .coefficient_count = 1,
+        .point_weight = 0.5,
+        .rate_from_solids = 0.0,
+    };
+    arrays.coefficients.data()[index] = {.face_piece_index = {.value = 1}, .coefficient = 2.0};
+  }
+  arrays.first_point_of_block.data()[0] = 0;
+  arrays.first_point_of_block.data()[1] = 0;
+  arrays.first_point_of_block.data()[2] = 2;
+  buffers.set_rate_point_counts(2, 2);
+  buffers.set_rate_point_step_duration(0.5);
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value());
+  velocity->values.data()[1] = 3.0;
+  // Scaled rate 2 x 3 = 6 and scale sqrt(0.5 x 0.5) = 0.5, so the plain rate is 12 1/s and each point loses
+  // 0.5 x 12^2 = 72 W: 144 W in all.
+  const std::expected<double, ViscosityFailure> power = ComputePowerLostToViscosity(buffers, velocity->values);
+  ASSERT_TRUE(power.has_value());
+  EXPECT_EQ(*power, 144.0);
+}
+
+TEST(ComputePowerLostToViscosity, PartOfTheRateFromSolids_IsAddedBeforeTheSquare) {
+  // One point of weight 8 kg m2/s, stored coefficient 2 on a face of 3 m/s, step duration 0.5 s, rate_from_solids 1
+  // 1/s: scale 2, scaled rate 6, plain rate 3 + 1 = 4, power 8 x 16 = 128 W.
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ViscosityBuffers& buffers = fixture->buffers();
+  ViscosityArrays& arrays = buffers.arrays();
+  arrays.points.data()[0] = {
+      .kind = RatePointKind::kStretch,
+      .first_axis = Axis::kX,
+      .second_axis = Axis::kX,
+      .cell = grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 0}),
+      .first_coefficient = 0,
+      .coefficient_count = 1,
+      .point_weight = 8.0,
+      .rate_from_solids = 1.0,
+  };
+  arrays.coefficients.data()[0] = {.face_piece_index = {.value = 1}, .coefficient = 2.0};
+  arrays.first_point_of_block.data()[0] = 0;
+  arrays.first_point_of_block.data()[1] = 1;
+  arrays.first_point_of_block.data()[2] = 1;
+  buffers.set_rate_point_counts(1, 1);
+  buffers.set_rate_point_step_duration(0.5);
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value());
+  velocity->values.data()[1] = 3.0;
+  const std::expected<double, ViscosityFailure> power = ComputePowerLostToViscosity(buffers, velocity->values);
+  ASSERT_TRUE(power.has_value());
+  EXPECT_EQ(*power, 128.0);
+}
+
+// The expected momentum of every face from the snapshot's plain numbers: face inertia x velocity + step duration x the
+// sum over the face's uses of weight x plain coefficient x plain rate, and 0 at a given face.
+std::vector<double> ComputeExpectedMomentum(
+    const RatePointFixture& fixture,
+    const RatePointsSnapshot& snapshot,
+    const grid::FaceValues<double>& velocity
+) {
+  std::vector<double> plain_rate(snapshot.points.size(), 0.0);
+  for (std::size_t point = 0; point < snapshot.points.size(); ++point) {
+    for (std::int32_t entry = 0; entry < snapshot.points[point].coefficient_count; ++entry) {
+      const FaceCoefficient& coefficient = snapshot.coefficients[snapshot.points[point].first_coefficient + entry];
+      plain_rate[point] += coefficient.coefficient * velocity.data()[coefficient.face_piece_index.value];
+    }
+  }
+  const double step_duration = fixture.scene->step_duration;
+  std::vector<double> momentum(ComputeFacePlaceCount(fixture), 0.0);
+  for (std::size_t face = 0; face < momentum.size(); ++face) {
+    const double inertia = fixture.buffers().arrays().face_inertia.data()[face];
+    if (inertia == 0.0) {
+      continue;
+    }
+    double drag = 0.0;
+    for (std::uint32_t use = snapshot.first_use_of_face[face]; use < snapshot.first_use_of_face[face + 1]; ++use) {
+      const RatePointsSnapshot::PointUse& point_use = snapshot.point_uses[use];
+      drag += snapshot.points[point_use.point_index].point_weight * point_use.coefficient
+          * plain_rate[point_use.point_index];
+    }
+    momentum[face] = (inertia * velocity.data()[face]) + (step_duration * drag);
+  }
+  return momentum;
+}
+
+TEST(ComputeMomentumFromVelocity, RandomVelocityOfAChannelWithASizeChange_IsMassPlusDtEtWE) {
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSizeChange);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  std::optional<pressure::HeldFaceValues<double>> momentum = BuildFaceArray(*fixture, -1.0);
+  ASSERT_TRUE(velocity.has_value() && momentum.has_value());
+  std::mt19937_64 random = BuildGenerator(18);
+  std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+  for (std::size_t place = 0; place < ComputeFacePlaceCount(*fixture); ++place) {
+    velocity->values.data()[place] = uniform(random);
+  }
+  const std::expected<void, ViscosityFailure> applied = ComputeMomentumFromVelocity(
+      fixture->buffers(),
+      velocity->values,
+      nullptr,
+      nullptr,
+      momentum->values,
+      nullptr,
+      nullptr
+  );
+  ASSERT_TRUE(applied.has_value());
+  const RatePointsSnapshot snapshot = ReadRatePoints(fixture->buffers());
+  const std::vector<double> expected = ComputeExpectedMomentum(*fixture, snapshot, velocity->values);
+  double largest = 0.0;
+  for (const double value : expected) {
+    largest = std::max(largest, std::abs(value));
+  }
+  ASSERT_GT(largest, 0.0);
+  std::size_t given_count = 0;
+  std::size_t drag_count = 0;
+  for (std::size_t face = 0; face < expected.size(); ++face) {
+    EXPECT_NEAR(momentum->values.data()[face], expected[face], 1e-12 * largest) << "face " << face;
+    given_count += fixture->buffers().arrays().face_inertia.data()[face] == 0.0 ? 1 : 0;
+    drag_count += snapshot.first_use_of_face[face + 1] > snapshot.first_use_of_face[face] ? 1 : 0;
+    if (fixture->buffers().arrays().face_inertia.data()[face] == 0.0) {
+      EXPECT_EQ(momentum->values.data()[face], 0.0) << "face " << face;
+    }
+  }
+  EXPECT_GT(given_count, 0U);
+  EXPECT_GT(drag_count, 0U);
+}
+
+TEST(ComputeMomentumFromVelocity, FaceOfInertiaZeroThatHasUses_IsGivenAndHoldsZero) {
+  // The builder stores 0 on a given face, so no use of a given face is nonzero; the operator still gives a face of
+  // inertia 0 momentum 0 whatever its list holds. Set the inertia of the first face that has a nonzero use to 0.
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ViscosityArrays& arrays = fixture->buffers().arrays();
+  const RatePointsSnapshot snapshot = ReadRatePoints(fixture->buffers());
+  std::size_t face_with_use = ComputeFacePlaceCount(*fixture);
+  for (std::size_t face = 0; face < ComputeFacePlaceCount(*fixture) && face_with_use == ComputeFacePlaceCount(*fixture);
+       ++face) {
+    for (std::uint32_t use = snapshot.first_use_of_face[face]; use < snapshot.first_use_of_face[face + 1]; ++use) {
+      if (snapshot.point_uses[use].coefficient != 0.0 && arrays.face_inertia.data()[face] > 0.0) {
+        face_with_use = face;
+      }
+    }
+  }
+  ASSERT_LT(face_with_use, ComputeFacePlaceCount(*fixture));
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 1.0);
+  std::optional<pressure::HeldFaceValues<double>> momentum = BuildFaceArray(*fixture, -1.0);
+  ASSERT_TRUE(velocity.has_value() && momentum.has_value());
+  ASSERT_TRUE(ComputeMomentumFromVelocity(
+                  fixture->buffers(),
+                  velocity->values,
+                  nullptr,
+                  nullptr,
+                  momentum->values,
+                  nullptr,
+                  nullptr
+  )
+                  .has_value());
+  EXPECT_NE(momentum->values.data()[face_with_use], 0.0);
+  arrays.face_inertia.data()[face_with_use] = 0.0;
+  ASSERT_TRUE(ComputeMomentumFromVelocity(
+                  fixture->buffers(),
+                  velocity->values,
+                  nullptr,
+                  nullptr,
+                  momentum->values,
+                  nullptr,
+                  nullptr
+  )
+                  .has_value());
+  EXPECT_EQ(momentum->values.data()[face_with_use], 0.0);
+}
+
+TEST(ComputeMomentumFromVelocity, TwiceOnTheSameVelocity_GivesTheSameBits) {
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  std::optional<pressure::HeldFaceValues<double>> first = BuildFaceArray(*fixture, 0.0);
+  std::optional<pressure::HeldFaceValues<double>> second = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value() && first.has_value() && second.has_value());
+  std::mt19937_64 random = BuildGenerator(19);
+  std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+  for (std::size_t place = 0; place < ComputeFacePlaceCount(*fixture); ++place) {
+    velocity->values.data()[place] = uniform(random);
+  }
+  ASSERT_TRUE(ComputeMomentumFromVelocity(
+                  fixture->buffers(),
+                  velocity->values,
+                  nullptr,
+                  nullptr,
+                  first->values,
+                  nullptr,
+                  nullptr
+  )
+                  .has_value());
+  ASSERT_TRUE(ComputeMomentumFromVelocity(
+                  fixture->buffers(),
+                  velocity->values,
+                  nullptr,
+                  nullptr,
+                  second->values,
+                  nullptr,
+                  nullptr
+  )
+                  .has_value());
+  for (std::size_t place = 0; place < ComputeFacePlaceCount(*fixture); ++place) {
+    EXPECT_EQ(first->values.data()[place], second->values.data()[place]) << "face " << place;
+  }
+}
+
+TEST(ComputeScaledPointRates, OneFaceVelocity_IsTheStoredCoefficientTimesIt) {
+  // Every face at 0 but one: each point that reads that face has scaled rate stored coefficient x velocity, the others
+  // 0.
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  const ViscosityArrays& arrays = fixture->buffers().arrays();
+  const FaceCoefficient& first_entry = arrays.coefficients.data()[arrays.points.data()[0].first_coefficient];
+  const std::uint32_t face = first_entry.face_piece_index.value;
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value());
+  velocity->values.data()[face] = 4.0;
+  ASSERT_TRUE(ComputeScaledPointRates(fixture->buffers(), velocity->values, nullptr, nullptr).has_value());
+  std::size_t reading_count = 0;
+  for (std::int32_t point = 0; point < fixture->buffers().rate_point_count(); ++point) {
+    double expected_rate = 0.0;
+    for (std::int32_t entry = 0; entry < arrays.points.data()[point].coefficient_count; ++entry) {
+      const FaceCoefficient& stored = arrays.coefficients.data()[arrays.points.data()[point].first_coefficient + entry];
+      if (stored.face_piece_index.value == face) {
+        expected_rate += 4.0 * stored.coefficient;
+        ++reading_count;
+      }
+    }
+    EXPECT_EQ(arrays.point_rate.data()[point], expected_rate) << "point " << point;
+  }
+  EXPECT_GT(reading_count, 0U);
+}
+
+TEST(ComputeScaledPointRates, NotFiniteFaceVelocity_IsNotFiniteAtTheFirstPointThatReadsIt) {
+  // The face of the last point's first coefficient is read by the points listed for it, the first of which fails. The
+  // failure names that point's cell place, which lies in block 0 or 1 of the channel's two blocks.
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  const ViscosityArrays& arrays = fixture->buffers().arrays();
+  const std::int32_t last_point = fixture->buffers().rate_point_count() - 1;
+  const std::uint32_t face =
+      arrays.coefficients.data()[arrays.points.data()[last_point].first_coefficient].face_piece_index.value;
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value());
+  velocity->values.data()[face] = std::numeric_limits<double>::quiet_NaN();
+  std::int32_t first_reader = -1;
+  for (std::int32_t point = 0; point <= last_point && first_reader < 0; ++point) {
+    for (std::int32_t entry = 0; entry < arrays.points.data()[point].coefficient_count; ++entry) {
+      if (arrays.coefficients.data()[arrays.points.data()[point].first_coefficient + entry].face_piece_index.value
+          == face) {
+        first_reader = point;
+        break;
+      }
+    }
+  }
+  ASSERT_GE(first_reader, 0);
+  const std::expected<void, ViscosityFailure> applied =
+      ComputeScaledPointRates(fixture->buffers(), velocity->values, nullptr, nullptr);
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_EQ(applied.error().error, ViscosityError::kNotFinite);
+  const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
+  EXPECT_EQ(
+      applied.error().cell_index.value,
+      grid::FindCellPlace(tables, arrays.points.data()[first_reader].cell).value
+  );
+  // The power lost meets the same value and gives no total.
+  const std::expected<double, ViscosityFailure> power =
+      ComputePowerLostToViscosity(fixture->buffers(), velocity->values);
+  ASSERT_FALSE(power.has_value());
+  EXPECT_EQ(power.error().error, ViscosityError::kNotFinite);
+}
+
+TEST(ComputeMomentumFromVelocity, NotFiniteFaceInertia_IsNotFiniteAtTheFace) {
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ViscosityArrays& arrays = fixture->buffers().arrays();
+  std::uint32_t solved_face = 0;
+  while (arrays.face_inertia.data()[solved_face] == 0.0) {
+    ++solved_face;
+  }
+  arrays.face_inertia.data()[solved_face] = std::numeric_limits<double>::infinity();
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 1.0);
+  std::optional<pressure::HeldFaceValues<double>> momentum = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value() && momentum.has_value());
+  const std::expected<void, ViscosityFailure> applied = ComputeMomentumFromVelocity(
+      fixture->buffers(),
+      velocity->values,
+      nullptr,
+      nullptr,
+      momentum->values,
+      nullptr,
+      nullptr
+  );
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_EQ(applied.error().error, ViscosityError::kNotFinite);
+  EXPECT_EQ(applied.error().face_piece_index.value, solved_face);
+}
+
+TEST(ViscosityPasses, MaterialFaceOrFreeSolidArrayWhileTheRatePointsHoldNone_IsBadInput) {
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ViscosityBuffers& buffers = fixture->buffers();
+  std::expected<Buffer<double>, BufferError> array = BuildBuffer<double>(RunOn::kCpu, 6);
+  ASSERT_TRUE(array.has_value());
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  std::optional<pressure::HeldFaceValues<double>> momentum = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value() && momentum.has_value());
+  Buffer<double>& given = *array;
+
+  // Each of the two inputs of the point pass, alone.
+  EXPECT_EQ(
+      ComputeScaledPointRates(buffers, velocity->values, &given, nullptr).error().error,
+      ViscosityError::kBadInput
+  );
+  EXPECT_EQ(
+      ComputeScaledPointRates(buffers, velocity->values, nullptr, &given).error().error,
+      ViscosityError::kBadInput
+  );
+  // Each of the four arrays of the operator, alone.
+  EXPECT_EQ(
+      ComputeMomentumFromVelocity(buffers, velocity->values, &given, nullptr, momentum->values, nullptr, nullptr)
+          .error()
+          .error,
+      ViscosityError::kBadInput
+  );
+  EXPECT_EQ(
+      ComputeMomentumFromVelocity(buffers, velocity->values, nullptr, &given, momentum->values, nullptr, nullptr)
+          .error()
+          .error,
+      ViscosityError::kBadInput
+  );
+  EXPECT_EQ(
+      ComputeMomentumFromVelocity(buffers, velocity->values, nullptr, nullptr, momentum->values, &given, nullptr)
+          .error()
+          .error,
+      ViscosityError::kBadInput
+  );
+  EXPECT_EQ(
+      ComputeMomentumFromVelocity(buffers, velocity->values, nullptr, nullptr, momentum->values, nullptr, &given)
+          .error()
+          .error,
+      ViscosityError::kBadInput
+  );
+  // The power lost: a span of any size.
+  const std::array<double, 6> values = {};
+  EXPECT_EQ(
+      ComputePowerLostToViscosity(buffers, velocity->values, values, {}).error().error,
+      ViscosityError::kBadInput
+  );
+  EXPECT_EQ(
+      ComputePowerLostToViscosity(buffers, velocity->values, {}, values).error().error,
+      ViscosityError::kBadInput
+  );
+  // Null and empty are accepted.
+  EXPECT_TRUE(ComputeScaledPointRates(buffers, velocity->values, nullptr, nullptr).has_value());
+  EXPECT_TRUE(ComputePowerLostToViscosity(buffers, velocity->values, {}, {}).has_value());
+}
+
+TEST(ViscosityPasses, MomentumThatIsTheVelocityOrTheFaceInertia_IsBadInput) {
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ViscosityBuffers& buffers = fixture->buffers();
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value());
+  EXPECT_EQ(
+      ComputeMomentumFromVelocity(buffers, velocity->values, nullptr, nullptr, velocity->values, nullptr, nullptr)
+          .error()
+          .error,
+      ViscosityError::kBadInput
+  );
+  EXPECT_EQ(
+      ComputeMomentumFromVelocity(
+          buffers,
+          velocity->values,
+          nullptr,
+          nullptr,
+          buffers.arrays().face_inertia,
+          nullptr,
+          nullptr
+      )
+          .error()
+          .error,
+      ViscosityError::kBadInput
+  );
+}
+
+TEST(ViscosityPasses, RatePointsNeverBuilt_IsWrongStageOrder) {
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  std::optional<pressure::HeldFaceValues<double>> momentum = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value() && momentum.has_value());
+  ViscosityBuffers& buffers = fixture->buffers();
+  ASSERT_EQ(buffers.rate_point_step_try(), 0U);
+  EXPECT_EQ(
+      ComputeScaledPointRates(buffers, velocity->values, nullptr, nullptr).error().error,
+      ViscosityError::kWrongStageOrder
+  );
+  EXPECT_EQ(
+      ComputeMomentumFromVelocity(buffers, velocity->values, nullptr, nullptr, momentum->values, nullptr, nullptr)
+          .error()
+          .error,
+      ViscosityError::kWrongStageOrder
+  );
+  EXPECT_EQ(ComputePowerLostToViscosity(buffers, velocity->values).error().error, ViscosityError::kWrongStageOrder);
+
+  // A failed build leaves the mark 0, so a pass after it fails the same way.
+  RatePointInputs inputs = fixture->inputs();
+  inputs.step_duration = -1.0;
+  ASSERT_FALSE(BuildRatePoints(inputs, buffers).has_value());
+  EXPECT_EQ(ComputePowerLostToViscosity(buffers, velocity->values).error().error, ViscosityError::kWrongStageOrder);
+}
+
+TEST(ViscosityPasses, ArrayBoundToNoGrid_IsWrongGridVersion) {
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(ApplyRatePointsAndFaceInertia(*fixture));
+  ViscosityBuffers& buffers = fixture->buffers();
+  const grid::FaceValues<double> unbound;
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  std::optional<pressure::HeldFaceValues<double>> momentum = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value() && momentum.has_value());
+  EXPECT_EQ(
+      ComputeScaledPointRates(buffers, unbound, nullptr, nullptr).error().error,
+      ViscosityError::kWrongGridVersion
+  );
+  EXPECT_EQ(ComputePowerLostToViscosity(buffers, unbound).error().error, ViscosityError::kWrongGridVersion);
+  EXPECT_TRUE(
+      ComputeMomentumFromVelocity(buffers, velocity->values, nullptr, nullptr, momentum->values, nullptr, nullptr)
+          .has_value()
+  );
+  // The velocity, the momentum and the buffers' face inertia each are checked.
+  grid::FaceValues<double> unbound_momentum;
+  EXPECT_EQ(
+      ComputeMomentumFromVelocity(buffers, unbound, nullptr, nullptr, momentum->values, nullptr, nullptr).error().error,
+      ViscosityError::kWrongGridVersion
+  );
+  EXPECT_EQ(
+      ComputeMomentumFromVelocity(buffers, velocity->values, nullptr, nullptr, unbound_momentum, nullptr, nullptr)
+          .error()
+          .error,
+      ViscosityError::kWrongGridVersion
+  );
+  // A moved-from array is bound to no grid.
+  grid::FaceValues<double> moved = std::move(buffers.arrays().face_inertia);
+  EXPECT_EQ(
+      ComputeMomentumFromVelocity(buffers, velocity->values, nullptr, nullptr, momentum->values, nullptr, nullptr)
+          .error()
+          .error,
+      ViscosityError::kWrongGridVersion
+  );
+  buffers.arrays().face_inertia = std::move(moved);
+}
+
+// NOLINTEND(readability-function-cognitive-complexity)
+
+}  // namespace
+}  // namespace fluidity::viscosity

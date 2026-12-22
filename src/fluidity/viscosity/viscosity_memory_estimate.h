@@ -38,7 +38,8 @@ namespace fluidity::viscosity {
 //     copies 3); kept directions (cells, 8, copies 32); kept responses (cells, 8, copies 32).
 //   2 rate points (points, 40 bytes); coefficients by rate point and point uses by face (coefficients each, 16
 //     bytes); first use of face (faces + 1, 4 bytes); the two work arrays of the grouping that makes the two lists
-//     (grouping destination and grouping item order, coefficients each, 4 bytes); rate point rates (points, 8).
+//     (grouping destination and grouping item order, coefficients each, 4 bytes); rate point rates (points, 8); first
+//     point of block (blocks + 1, 4 bytes).
 //   3 face inertia (faces, 8 bytes, its own entry: one value per face place, never per cell); the eight other face
 //     vectors: velocity diagonal, base momentum, momentum, candidate velocity, error, scaled error, direction and
 //     operator output (faces, 8, copies 8).

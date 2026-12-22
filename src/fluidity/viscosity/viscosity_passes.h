@@ -1,0 +1,135 @@
+// The two passes of the viscous operator, and the power lost to viscosity, on the rate points of the buffers.
+//
+// Purpose: apply the operator K = M + dt E^T W E to a face velocity in two passes, and measure the power the
+//   viscosity takes out of a velocity, so the inner solve, the push on solids and the tests call each piece alone.
+//
+// Idea: the rate points built by BuildRatePoints store their coefficients scaled by sqrt(step duration x weight), so
+//   one use of the operator is symmetric by construction. The point pass (ComputeScaledPointRates) gives each rate
+//   point its scaled rate, the sum of stored coefficient x face velocity over its coefficients in face order. The face
+//   pass (ComputeMomentumFromVelocity, after the point pass) gives each face its face inertia times its velocity plus,
+//   over the rate points of its list by face in rate point order, the stored coefficient times the point's scaled
+//   rate; a given face (inertia 0) gets 0. Every output has one writer and no sum crosses items, so no floating-point
+//   atomic is needed. The power lost is the sum over the rate points of weight x (E u + g)^2 for the velocity u and the
+//   part g that known velocities fix; it is one partial per cell block, then math::TreeSum over the partials in block
+//   order. It is 0 for a rigid motion, and never negative.
+//   Example: a liquid block that moves as one has every rate point at rate 0, so its power lost is 0.0. A channel
+//   sheared at rate s through liquid of viscosity mu and volume V loses mu s^2 V.
+//   The material faces and the free solids are not built into the rate points yet: their arrays are null here, and a
+//   non-null one is kBadInput until the rate points hold them.
+//
+// Words:
+//   scaled rate   the sum of stored coefficient x face velocity of one rate point, sqrt(step duration x weight) times
+//                 the plain rate without the part from known velocities (viscosity/viscosity_pass_steps.h)
+//   given face    a face with face inertia 0: it is not solved, and the operator gives it momentum 0
+// Owns:    ComputeScaledPointRates, ComputeMomentumFromVelocity, ComputePowerLostToViscosity
+// Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), FaceValues (grid/grid_values.h),
+//          ViscosityBuffers (viscosity/viscosity_buffers.h), ViscosityFailure (viscosity/viscosity_error.h)
+// Implementation uses: the steps of viscosity/viscosity_pass_steps.h, math::TreeSumOf (base/tree_sum.h),
+//          ToCellCoord, ToCellPlaceIndex (grid/grid_ids.h)
+// Used by: the viscous solve and the tests of the viscosity module
+// Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-solve>
+
+#pragma once
+
+// The guard comes first, so GPU code that includes this file stops at the guard before any library header.
+#include "fluidity/base/cpu_only.h"
+
+#include <expected>
+#include <span>
+
+#include "fluidity/base/buffer.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
+#include "fluidity/viscosity/viscosity_error.h"
+
+namespace fluidity::viscosity {
+
+// Computes the scaled rate of every rate point of `buffers` for `velocity` into the buffers' point_rate array.
+//
+// Method: steps 1 and 2.
+//   Step 1 checks the inputs, in the order of Fails.
+//   Step 2 writes, for each rate point in index order, ComputeScaledPointRate: the sum over its stored coefficients,
+//   in coefficient order, of stored coefficient x velocity at the coefficient's face. The first rate that is not
+//   finite ends the step and fails.
+// Units: m kg^(1/2) / s. The velocity is in m/s along +axis, one value per face place of the bound grid; a face that
+//   no coefficient names is not read. The rate_from_solids of a point is not added: this is sqrt(dt W) E u without g.
+// Order: one sum per point, no sum across points. Two calls on equal inputs give equal bits.
+// Requires: `buffers` and `velocity` are on the CPU; the rate points were built (BuildRatePoints) for the grid
+//   `velocity` is bound to. The material face and free solid arrays are null: the rate points hold no material face
+//   and no free solid yet.
+// Fails: kBadInput          material_face_velocity or free_solid_motion is not null (the rate points hold none)
+//        kRunOnCallFailed   `buffers` or `velocity` is not on the CPU
+//        kWrongStageOrder   the rate point mark of `buffers` is 0
+//        kWrongGridVersion  `velocity` is not bound to the grid version and block count of the rate points
+//        kNotFinite         a rate is not finite (cell_index the point's cell, magnitude the rate)
+//        On failure the point_rate array holds unspecified values; nothing else changes.
+std::expected<void, ViscosityFailure> ComputeScaledPointRates(
+    ViscosityBuffers& buffers,
+    const grid::FaceValues<double>& velocity,
+    const Buffer<double>* material_face_velocity,
+    const Buffer<double>* free_solid_motion
+);
+
+// Applies one use of the viscous operator K = M + dt E^T W E to `velocity`: the point pass, then the face pass, into
+// `momentum`.
+//
+// Method: steps 1 to 3.
+//   Step 1 checks the inputs, in the order of Fails.
+//   Step 2 is ComputeScaledPointRates.
+//   Step 3 writes, for each face place of the bound grid in ascending order, ComputeMomentumOfFace: 0 when the face
+//   inertia (the buffers' face_inertia) is 0, else face inertia x velocity, then, for each use in the list by face in
+//   rate point order, stored coefficient x the point's scaled rate, one running sum. A face place that is no face piece
+//   has face inertia 0 and so gets 0. A momentum that is not finite fails.
+// Units: kg m/s for a velocity in m/s and a face inertia in kg.
+// Order: one sum per face, in the order of the list by face. No sum across faces.
+// Requires: as ComputeScaledPointRates; `momentum` is on the CPU, bound to the same grid, and is not `velocity`;
+//   the buffers' face_inertia is bound to that grid too; the material face and free solid arrays, in and out, are null.
+// Fails: kBadInput          a material face or free solid array is not null; `momentum` is `velocity` or the buffers'
+//                           face_inertia
+//        kRunOnCallFailed   `buffers`, `velocity` or `momentum` is not on the CPU
+//        kWrongStageOrder   the rate point mark of `buffers` is 0
+//        kWrongGridVersion  `velocity`, `momentum` or the buffers' face_inertia is not bound to the grid version and
+//                           block count of the rate points
+//        kNotFinite         a rate (cell_index the point's cell, magnitude the rate) or a momentum (face_piece_index
+//                           the face, magnitude the momentum) is not finite; a rate comes first
+//        On failure `momentum` and point_rate hold unspecified values; nothing else changes.
+std::expected<void, ViscosityFailure> ComputeMomentumFromVelocity(
+    ViscosityBuffers& buffers,
+    const grid::FaceValues<double>& velocity,
+    const Buffer<double>* material_face_velocity,
+    const Buffer<double>* free_solid_motion,
+    grid::FaceValues<double>& momentum,
+    Buffer<double>* material_face_momentum,
+    Buffer<double>* free_solid_momentum
+);
+
+// Computes the power lost to viscosity at `velocity`: the sum over the rate points of weight x (E u + g)^2, in W.
+//
+// Method: steps 1 to 3.
+//   Step 1 checks the inputs, in the order of Fails.
+//   Step 2 gives each cell block of the bound grid its partial, ComputePowerOfBlock: the powers of its points in
+//   point order, one running sum from +0.0 (a block with no point has partial +0.0). Each power is the weight x
+//   (rate + rate_from_solids)^2 of one point, from its stored coefficients and the point's own rate_from_solids.
+//   Step 3 adds the partials in block order with math::TreeSum's fixed tree. A partial or the total that is not finite
+//   fails.
+// Order: the partials by block, then the tree. The partials are not kept (the buffers are const); each is read by the
+//   tree when its turn comes. The result does not depend on how the points are cut into threads.
+// Units: W (kg m2 / s3). The velocity is in m/s along +axis, one value per face place of the bound grid, a given face
+//   included: it enters only through g, which BuildRatePoints stored.
+// Requires: `buffers` and `velocity` are on the CPU; the rate points were built (BuildRatePoints) for the grid
+//   `velocity` is bound to. The two spans are empty: with no material face and no free solid in the rate points
+//   there is no velocity to give.
+// Fails: kBadInput          material_face_velocity or free_solid_motion is not empty
+//        kRunOnCallFailed   `buffers` or `velocity` is not on the CPU
+//        kWrongStageOrder   the rate point mark of `buffers` is 0
+//        kWrongGridVersion  `velocity` is not bound to the grid version and block count of the rate points
+//        kNotFinite         a partial or the total is not finite (magnitude the value)
+//        On failure no total is returned; nothing changes.
+std::expected<double, ViscosityFailure> ComputePowerLostToViscosity(
+    const ViscosityBuffers& buffers,
+    const grid::FaceValues<double>& velocity,
+    std::span<const double> material_face_velocity = {},
+    std::span<const double> free_solid_motion = {}
+);
+
+}  // namespace fluidity::viscosity

@@ -715,6 +715,65 @@ TEST(ReadRatePoints, PointOfWeightZero_ReadsCoefficientsZeroNotNotANumber) {
   EXPECT_EQ(snapshot.coefficients[0].coefficient, 0.0);
 }
 
+// The block of the cell of every point of `snapshot`, in the order of the points.
+std::vector<std::uint32_t> FindBlockOfEachPoint(const RatePointFixture& fixture, const RatePointsSnapshot& snapshot) {
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  std::vector<std::uint32_t> blocks;
+  blocks.reserve(snapshot.points.size());
+  for (const DeformationRatePoint& point : snapshot.points) {
+    blocks.push_back(grid::ToCellBlockIndex(grid::FindCellPlace(tables, point.cell)).value);
+  }
+  return blocks;
+}
+
+TEST(BuildRatePoints, FirstPointOfBlock_BoundsTheRunOfEachBlock) {
+  // A channel of 2 x 2 x 8 cells is 2 blocks, one of the lower and one of the upper four layers. The points come by
+  // block, so the run of block b is [first[b], first[b + 1]) and the blocks of the points never go down.
+  const std::unique_ptr<RatePointFixture> fixture =
+      BuildRatePointFixture(testing::ShearChannelSettings{.n = 8, .profile = nullptr});
+  ASSERT_NE(fixture, nullptr);
+  const std::optional<RatePointsSnapshot> snapshot = BuildSnapshot(*fixture);
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_EQ(snapshot->first_point_of_block.size(), 3U);
+  EXPECT_EQ(snapshot->first_point_of_block[0], 0U);
+  EXPECT_EQ(snapshot->first_point_of_block[2], snapshot->points.size());
+  const std::vector<std::uint32_t> blocks = FindBlockOfEachPoint(*fixture, *snapshot);
+  for (std::uint32_t block = 0; block < 2; ++block) {
+    EXPECT_LT(snapshot->first_point_of_block[block], snapshot->first_point_of_block[block + 1]) << "block " << block;
+    for (std::uint32_t point = snapshot->first_point_of_block[block]; point < snapshot->first_point_of_block[block + 1];
+         ++point) {
+      EXPECT_EQ(blocks[point], block) << "point " << point;
+    }
+  }
+}
+
+TEST(BuildRatePoints, FirstPointOfBlockOfARange_IsZeroBeforeAndTheTotalAfter) {
+  // Block 1 alone: no point before it, its run, then the total. Block 0 alone: its run, then the total from block 1.
+  const std::unique_ptr<RatePointFixture> fixture =
+      BuildRatePointFixture(testing::ShearChannelSettings{.n = 8, .profile = nullptr});
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(BuildRatePoints(fixture->inputs({.first_block = 1, .block_count = 1}), fixture->buffers()).has_value());
+  const RatePointsSnapshot upper = ReadRatePoints(fixture->buffers());
+  ASSERT_EQ(upper.first_point_of_block.size(), 3U);
+  EXPECT_EQ(upper.first_point_of_block[0], 0U);
+  EXPECT_EQ(upper.first_point_of_block[1], 0U);
+  EXPECT_EQ(upper.first_point_of_block[2], upper.points.size());
+  EXPECT_GT(upper.points.size(), 0U);
+  for (const std::uint32_t block : FindBlockOfEachPoint(*fixture, upper)) {
+    EXPECT_EQ(block, 1U);
+  }
+
+  ASSERT_TRUE(BuildRatePoints(fixture->inputs({.first_block = 0, .block_count = 1}), fixture->buffers()).has_value());
+  const RatePointsSnapshot lower = ReadRatePoints(fixture->buffers());
+  EXPECT_EQ(lower.first_point_of_block[0], 0U);
+  EXPECT_EQ(lower.first_point_of_block[1], lower.points.size());
+  EXPECT_EQ(lower.first_point_of_block[2], lower.points.size());
+  EXPECT_GT(lower.points.size(), 0U);
+  for (const std::uint32_t block : FindBlockOfEachPoint(*fixture, lower)) {
+    EXPECT_EQ(block, 0U);
+  }
+}
+
 // NOLINTEND(readability-function-cognitive-complexity)
 
 }  // namespace

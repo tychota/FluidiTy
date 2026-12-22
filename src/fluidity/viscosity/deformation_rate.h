@@ -18,7 +18,7 @@
 //   Precision: the plain formulas are used, with no check that a product is representable.
 //
 // Owns:    kMaxFacesPerRatePoint, kMaxRatePointsPerCell, kSolidPlaneTolerance, RatePointKind, FaceCoefficient,
-//          DeformationRatePoint, ComputeStretchWeight, ComputeShearWeight, ComputeMixtureViscosity,
+//          RatePointUse, DeformationRatePoint, ComputeStretchWeight, ComputeShearWeight, ComputeMixtureViscosity,
 //          ComputeViscousEffectPerStep
 // Uses:    Axis (base/axis.h), CellId, FacePlaceIndex (grid/grid_ids.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h)
 // Used by: the rate point builder, the viscous operator and the step's planner
@@ -59,6 +59,14 @@ struct FaceCoefficient {
   grid::FacePlaceIndex face_piece_index{};  // Valid for one grid version only.
   double coefficient = 0;  // 1/m. Multiplies the face velocity.
 };
+
+// One use of a rate point by a face, an entry of the list by face: the index of the rate point and the stored
+// coefficient it holds on that face. 16 bytes, as FaceCoefficient, so the list keeps its memory.
+struct RatePointUse {
+  std::uint32_t point_index = 0;  // Index into the rate point array.
+  double coefficient = 0;  // Stored (scaled) coefficient, in 1/m times sqrt(step duration x point weight).
+};
+static_assert(sizeof(RatePointUse) == sizeof(FaceCoefficient), "the list by face keeps the memory of the coefficients");
 
 // One entry of the deformation rate measured at one place. Papers: one matrix row of the strain operator. 40 bytes.
 struct DeformationRatePoint {

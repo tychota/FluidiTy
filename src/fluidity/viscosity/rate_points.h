@@ -103,7 +103,9 @@ struct RatePointInputs {
 //   cell with filled_volume above 0, kAir surface cells with liquid included, whether or not it has an equation. A
 //   point's coefficients are by ascending face place, `sign x open_area / open_volume` with sign +1 on the high side,
 //   and its rate_from_solids is the sum of `sign x solid_volume_rate / open_volume`. The weight is 2 x viscosity x
-//   filled_volume. Points are written compactly from index 0.
+//   filled_volume. Points are written compactly from index 0. first_point_of_block is written for every block of the
+//   grid: 0 up to the first block of the range, the index of the block's first point for each block of the range, and
+//   the number of points from the end of the range on.
 //   Step 4 also writes the edge shear points. Each same-size edge is built once, by the lowest CellId among its cells
 //   (liquid or not), as the half sum of the derivatives along its two axes with coefficients -/+ 0.5 / h on a face
 //   pair. The weight is the shear weight of the four quarters (ComputeShearWeight), and no point is made at zero
@@ -186,13 +188,15 @@ struct RatePointsSnapshot {
   };
   std::vector<std::uint32_t> first_use_of_face;  // face places + 1 entries: the first use of each face.
   std::vector<PointUse> point_uses;
+  // Cell blocks + 1 entries: the points of block b are [first_point_of_block[b], first_point_of_block[b + 1]).
+  std::vector<std::uint32_t> first_point_of_block;
 };
 
 // Copies the rate points, their coefficients, the cell viscosity and the list by face out of `buffers`.
 //
 // Method: the first rate_point_count() points and the first rate_coefficient_count() coefficients, with the scale
-//   divided out of each, and cell_viscosity, first_use_of_face and point_uses for all places of the blocks the
-//   cell_viscosity array is bound to. While the buffers' rate point mark is 0 the snapshot is empty.
+//   divided out of each, and cell_viscosity, first_use_of_face, point_uses and first_point_of_block for all places
+//   of the blocks the cell_viscosity array is bound to. While the buffers' rate point mark is 0 the snapshot is empty.
 // Requires: `buffers` are on the CPU; a snapshot of buffers on the GPU is empty.
 // Read: docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
 RatePointsSnapshot ReadRatePoints(const ViscosityBuffers& buffers);

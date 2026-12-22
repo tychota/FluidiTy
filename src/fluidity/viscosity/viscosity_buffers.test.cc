@@ -90,6 +90,7 @@ std::vector<std::uint64_t> BuildArrayBytes(const ViscosityArrays& arrays) {
       ComputeBufferByteCount(arrays.grouping_destination),
       ComputeBufferByteCount(arrays.grouping_item_order),
       ComputeBufferByteCount(arrays.point_rate),
+      ComputeBufferByteCount(arrays.first_point_of_block),
       ComputeBufferByteCount(arrays.face_inertia),
       face_vector_bytes,
       ComputeBufferByteCount(arrays.sealed_gas_blob_vectors),
