@@ -1,0 +1,25 @@
+src/fluidity/viscosity/rate_points_gpu.h
+  s_3c9d154010e85d::t_17801944f294ca 24-27,51-54
+src/fluidity/viscosity/viscosity_memory_estimate.test.cc
+  s_3c9d154010e85d::t_c518f26e498ac6 343-346,355
+src/fluidity/viscosity/viscosity_passes_gpu.h
+  s_3c9d154010e85d::t_36e4b7d25249d4 20-21,44-46
+tests/viscosity/viscosity_passes_on_gpu.test.cc
+  s_3c9d154010e85d::t_62c05b6132a853 139-143,184-191,193,216,250,309,325,331,361,414,432,516-517
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3aa5453ed6e0e5c7d284d0d746281cfdea11d72f",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
