@@ -3,6 +3,7 @@ fluidity_add_headers(
   failure_mapping.h
   fitted_change.h
   viscosity_advice.h
+  viscosity_capability.h
   viscosity_error.h
   viscosity_error_message.h
 )
@@ -11,6 +12,7 @@ target_sources(
   fluidity
   PRIVATE
     viscosity_advice.cc
+    viscosity_capability.cc
     viscosity_error_message.cc
 )
 
@@ -34,6 +36,7 @@ fluidity_add_test(
   LABEL no_gpu
 )
 fluidity_add_test(viscosity_advice_test SOURCES viscosity_advice.test.cc LABEL cpu)
+fluidity_add_test(viscosity_capability_test SOURCES viscosity_capability.test.cc LABEL cpu)
 
 # Test-only: the references and scenes that the tests of this module share. Never linked by the library.
 fluidity_add_test_library(
