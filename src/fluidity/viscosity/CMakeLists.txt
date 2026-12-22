@@ -7,6 +7,7 @@ fluidity_add_headers(
   rate_point_steps.h
   rate_points.h
   rate_points_gpu.h
+  solve_viscosity_and_pressure.h
   velocity_solve.h
   velocity_solve_steps.h
   viscosity_advice.h
@@ -26,6 +27,7 @@ target_sources(
   fluidity
   PRIVATE
     rate_points_cpu.cc
+    solve_viscosity_and_pressure_cpu.cc
     velocity_solve_cpu.cc
     viscosity_advice.cc
     viscosity_buffers.cc
@@ -192,6 +194,13 @@ fluidity_add_test(
 fluidity_add_test(
   viscosity_velocity_solve_test
   SOURCES velocity_solve.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  viscosity_solve_viscosity_and_pressure_test
+  SOURCES solve_viscosity_and_pressure.test.cc
   LABEL cpu
   LINKS fluidity_viscosity_test_support
 )

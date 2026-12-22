@@ -1,0 +1,691 @@
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+
+#include "fluidity/base/run_on.h"
+#include "fluidity/base/scalar_math.h"
+#include "fluidity/base/tree_sum.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
+#include "fluidity/pressure/coupled_solve_pieces.h"
+#include "fluidity/pressure/flow_imbalance.h"
+#include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/solve_pieces_steps.h"
+#include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/pressure_failure_mapping.h"
+#include "fluidity/viscosity/rate_points.h"
+#include "fluidity/viscosity/solve_viscosity_and_pressure.h"
+#include "fluidity/viscosity/velocity_solve.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
+#include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscosity_passes.h"
+
+namespace fluidity::viscosity {
+namespace {
+
+// What one call works on: the equations and the buffers of both modules, the grid and the place counts. The call owns
+// none of them.
+struct SolveContext {
+  const pressure::PressureEquations* equations = nullptr;
+  pressure::PressureBuffers* pressure_buffers = nullptr;
+  ViscosityBuffers* buffers = nullptr;
+  const grid::StaggeredGrid* grid = nullptr;
+  std::uint32_t block_count = 0;
+  std::uint32_t face_place_count = 0;
+  std::uint32_t cell_place_count = 0;
+};
+
+// A failure of kind `error` with nothing to point at.
+ViscosityFailure BuildFailure(ViscosityError error) {
+  return {.error = error};
+}
+
+// A failure of kind `error` with the first failing cell place and a measured number.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the cell place and the magnitude are different quantities that the call sites name.
+ViscosityFailure BuildCellFailure(ViscosityError error, std::uint32_t cell_place, double magnitude) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  ViscosityFailure failure;
+  failure.error = error;
+  failure.cell_index.value = cell_place;
+  failure.magnitude = magnitude;
+  return failure;
+}
+
+// Turns the result of a pressure piece into the result of a joint step: a failure maps through ToViscosityFailure.
+std::expected<void, ViscosityFailure> MapPressureResult(const std::expected<void, pressure::PressureFailure>& result) {
+  if (result.has_value()) {
+    return {};
+  }
+  return std::unexpected(ToViscosityFailure(result.error()));
+}
+
+// Whether `values` is bound to the grid version and block count of `grid`.
+template <typename Values>
+bool IsBoundToGrid(const Values& values, const grid::StaggeredGrid& grid) {
+  return values.grid_version().value == grid.version().value && values.block_count() == grid.counts().cell_blocks;
+}
+
+// Whether two grid arrays are one array. An array that holds no memory is none.
+template <typename FirstValues, typename SecondValues>
+bool IsSameArray(const FirstValues* first, const SecondValues* second) {
+  return first->data() != nullptr
+      && static_cast<const void*>(first->data()) == static_cast<const void*>(second->data());
+}
+
+// Whether the equations hold a term that the rate points do not hold yet: a blocking-material face, a sealed gas blob
+// or a free solid.
+bool IsAnyCoupledTermHeld(const pressure::PressureEquations& equations) {
+  return equations.blocking_material_face_count != 0 || equations.sealed_gas_blob_count != 0
+      || !equations.free_solid_pushes.empty() || !equations.free_solid_motion_before_pressure.empty();
+}
+
+// Whether an output array is one of the arrays of the viscosity buffers.
+bool IsOutputAmongTheBufferArrays(const pressure::SolvedArrays& outputs, const ViscosityArrays& arrays) {
+  const std::array<const grid::FaceValues<double>*, 9> face_arrays = {
+      &arrays.face_inertia,
+      &arrays.velocity_diagonal,
+      &arrays.base_momentum,
+      &arrays.momentum,
+      &arrays.candidate_velocity,
+      &arrays.error,
+      &arrays.scaled_error,
+      &arrays.direction,
+      &arrays.operator_output,
+  };
+  for (const grid::FaceValues<double>* face_array : face_arrays) {
+    if (IsSameArray(outputs.velocity_after_pressure, face_array)) {
+      return true;
+    }
+  }
+  const std::array<const grid::CellValues<double>*, 4> cell_arrays = {
+      &arrays.cell_viscosity,
+      &arrays.pressure_candidate,
+      &arrays.imbalance,
+      &arrays.pressure_diagonal,
+  };
+  for (const grid::CellValues<double>* cell_array : cell_arrays) {
+    if (IsSameArray(outputs.pressure, cell_array)) {
+      return true;
+    }
+  }
+  for (const grid::CellValues<double>& kept : arrays.kept_directions) {
+    if (IsSameArray(outputs.pressure, &kept)) {
+      return true;
+    }
+  }
+  for (const grid::CellValues<double>& kept : arrays.kept_responses) {
+    if (IsSameArray(outputs.pressure, &kept)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The first problem with the inputs that kBadInput names, else kNone: a missing pointer, a setting out of range, a
+// partial block range, a span of the wrong size, an input that is not the one source, the output array that is an
+// input.
+ViscosityFailure FindBadInput(
+    const ViscosityInputs& inputs,
+    const ViscositySettings& settings,
+    const ViscosityBuffers& buffers,
+    const pressure::SolvedArrays& outputs,
+    const ViscousCouplingArrays& extra
+) {
+  const RatePointInputs& liquid = inputs.rate_point_inputs;
+  const bool is_pointer_missing = inputs.pressure_equations == nullptr || inputs.pressure_buffers == nullptr
+      || liquid.grid == nullptr || liquid.geometry == nullptr || liquid.velocity_before_pressure == nullptr
+      || outputs.pressure == nullptr || outputs.velocity_after_pressure == nullptr;
+  if (is_pointer_missing) {
+    return BuildFailure(ViscosityError::kBadInput);
+  }
+  const pressure::PressureEquations& equations = *inputs.pressure_equations;
+  const bool is_setting_out_of_range = settings.max_pressure_iterations < 1 || settings.kept_response_count < 1
+      || settings.kept_response_count > kKeptDirectionCount;
+  const bool is_block_range_partial =
+      liquid.block_range.first_block != 0 || liquid.block_range.block_count != liquid.grid->counts().cell_blocks;
+  const bool is_span_wrong = inputs.blocking_material_faces.size() != equations.blocking_material_face_count
+      || !outputs.blocking_material_velocity_after_pressure.empty() || !outputs.sealed_gas_pressure.empty()
+      || !extra.material_face_velocity_after_solve.empty() || !extra.free_solid_motion.empty();
+  const bool is_velocity_before_pressure_other = liquid.velocity_before_pressure != equations.velocity_before_pressure;
+  const bool is_output_an_input = outputs.velocity_after_pressure == liquid.velocity_before_pressure
+      || IsSameArray(outputs.velocity_after_pressure, liquid.velocity_before_pressure)
+      || IsOutputAmongTheBufferArrays(outputs, buffers.arrays());
+  const bool is_bad = liquid.face_inertia != nullptr || is_setting_out_of_range || is_block_range_partial
+      || is_span_wrong || is_velocity_before_pressure_other || IsAnyCoupledTermHeld(equations) || is_output_an_input;
+  return is_bad ? BuildFailure(ViscosityError::kBadInput) : ViscosityFailure{};
+}
+
+// The first problem with the inputs, in the order of Fails (step 1), else kNone.
+ViscosityFailure CheckInputs(
+    const ViscosityInputs& inputs,
+    const ViscositySettings& settings,
+    const ViscosityBuffers& buffers,
+    const pressure::SolvedArrays& outputs,
+    const ViscousCouplingArrays& extra
+) {
+  const ViscosityFailure bad_input = FindBadInput(inputs, settings, buffers, outputs, extra);
+  if (bad_input.error != ViscosityError::kNone) {
+    return bad_input;
+  }
+  const RatePointInputs& liquid = inputs.rate_point_inputs;
+  const grid::StaggeredGrid& grid = *liquid.grid;
+  const bool is_every_part_on_the_cpu = grid.run_on() == RunOn::kCpu && buffers.run_on() == RunOn::kCpu
+      && inputs.pressure_buffers->run_on() == RunOn::kCpu && outputs.pressure->run_on() == RunOn::kCpu
+      && outputs.velocity_after_pressure->run_on() == RunOn::kCpu
+      && liquid.velocity_before_pressure->run_on() == RunOn::kCpu;
+  if (!is_every_part_on_the_cpu) {
+    return BuildFailure(ViscosityError::kRunOnCallFailed);
+  }
+  const bool is_every_part_bound = inputs.pressure_equations->grid_version.value == grid.version().value
+      && IsBoundToGrid(*outputs.pressure, grid) && IsBoundToGrid(*outputs.velocity_after_pressure, grid);
+  if (!is_every_part_bound) {
+    return BuildFailure(ViscosityError::kWrongGridVersion);
+  }
+  if (liquid.geometry->step_try != inputs.pressure_equations->step_try) {
+    return BuildFailure(ViscosityError::kWrongStageOrder);
+  }
+  return {};
+}
+
+// Binds every face array and cell array that the call writes to the grid, so no stage reads another grid's values.
+// Fails kBuffersTooSmall when the buffers hold fewer cell blocks than the grid.
+std::expected<void, ViscosityFailure> BindWorkArrays(ViscosityBuffers& buffers, const grid::StaggeredGrid& grid) {
+  ViscosityArrays& arrays = buffers.arrays();
+  const std::array<grid::FaceValues<double>*, 9> face_arrays = {
+      &arrays.face_inertia,
+      &arrays.velocity_diagonal,
+      &arrays.base_momentum,
+      &arrays.momentum,
+      &arrays.candidate_velocity,
+      &arrays.error,
+      &arrays.scaled_error,
+      &arrays.direction,
+      &arrays.operator_output,
+  };
+  bool is_every_array_bound = true;
+  for (grid::FaceValues<double>* face_array : face_arrays) {
+    is_every_array_bound = is_every_array_bound && grid::ApplyGridVersion(*face_array, grid).has_value();
+  }
+  const std::array<grid::CellValues<double>*, 3> cell_arrays = {
+      &arrays.pressure_candidate,
+      &arrays.imbalance,
+      &arrays.pressure_diagonal,
+  };
+  for (grid::CellValues<double>* cell_array : cell_arrays) {
+    is_every_array_bound = is_every_array_bound && grid::ApplyGridVersion(*cell_array, grid).has_value();
+  }
+  for (grid::CellValues<double>& kept_direction : arrays.kept_directions) {
+    is_every_array_bound = is_every_array_bound && grid::ApplyGridVersion(kept_direction, grid).has_value();
+  }
+  for (grid::CellValues<double>& kept_response : arrays.kept_responses) {
+    is_every_array_bound = is_every_array_bound && grid::ApplyGridVersion(kept_response, grid).has_value();
+  }
+  if (!is_every_array_bound) {
+    return std::unexpected(BuildFailure(ViscosityError::kBuffersTooSmall));
+  }
+  return {};
+}
+
+// The partial of the dot product of two cell arrays over one cell block: the products of the block's cell places, in
+// place order, one running sum from +0.0.
+struct CellDotPartialOfBlock {
+  const double* first = nullptr;
+  const double* second = nullptr;
+
+  double operator()(std::size_t block) const {
+    const std::size_t first_place = block * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+    const std::size_t end_place = first_place + static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+    double block_dot = 0.0;
+    for (std::size_t place = first_place; place < end_place; ++place) {
+      block_dot += first[place] * second[place];
+    }
+    return block_dot;
+  }
+};
+
+// The dot product of two cell arrays: one partial for each cell block, then math::TreeSumOf over the blocks in block
+// order (decision 9).
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a dot product is symmetric, so the two arrays may be given in either order.
+double ComputeCellDot(const double* first, const double* second, std::uint32_t block_count) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  CellDotPartialOfBlock partial_of_block;
+  partial_of_block.first = first;
+  partial_of_block.second = second;
+  return math::TreeSumOf(block_count, partial_of_block);
+}
+
+// Step 3: the velocity diagonal and the pressure diagonal. The connection scale of a solved face is its face inertia
+// over its velocity diagonal (0 at a given face, whose diagonal is 0); the buffers' scaled_error holds it for the one
+// call of pressure::ComputeOwnWeight, which no later stage reads.
+std::expected<void, ViscosityFailure> ApplyDiagonals(const SolveContext& context) {
+  ViscosityArrays& arrays = context.buffers->arrays();
+  const std::expected<void, ViscosityFailure> diagonal_written = ComputeVelocityDiagonal(*context.buffers);
+  if (!diagonal_written.has_value()) {
+    return diagonal_written;
+  }
+  for (std::uint32_t place = 0; place < context.face_place_count; ++place) {
+    const double face_inertia = arrays.face_inertia.data()[place];
+    arrays.scaled_error.data()[place] =
+        face_inertia == 0.0 ? 0.0 : face_inertia / arrays.velocity_diagonal.data()[place];
+  }
+  return MapPressureResult(
+      pressure::ComputeOwnWeight(*context.equations, &arrays.scaled_error, arrays.pressure_diagonal)
+  );
+}
+
+// Step 4: the base momentum of every face place. A solved face: face inertia x velocity before pressure, plus the push
+// of zero pressure with the given terms included, less, for each rate point of the face in rate point order, the stored
+// coefficient x sqrt(step duration x weight) x rate_from_solids. A given face: 0 (its momentum is not read). The
+// buffers' pressure_candidate holds the zero pressure and is overwritten by step 5.
+std::expected<void, ViscosityFailure> ApplyBaseMomentum(const SolveContext& context) {
+  ViscosityArrays& arrays = context.buffers->arrays();
+  for (std::uint32_t place = 0; place < context.cell_place_count; ++place) {
+    arrays.pressure_candidate.data()[place] = 0.0;
+  }
+  const std::expected<void, ViscosityFailure> push_written = MapPressureResult(
+      pressure::ComputePressurePush(
+          *context.equations,
+          arrays.pressure_candidate,
+          pressure::GivenTerms::kIncluded,
+          arrays.base_momentum
+      )
+  );
+  if (!push_written.has_value()) {
+    return push_written;
+  }
+  const double* velocity_before_pressure = context.equations->velocity_before_pressure->data();
+  const double step_duration = context.buffers->rate_point_step_duration();
+  for (std::uint32_t place = 0; place < context.face_place_count; ++place) {
+    const double face_inertia = arrays.face_inertia.data()[place];
+    if (face_inertia == 0.0) {
+      arrays.base_momentum.data()[place] = 0.0;
+      continue;
+    }
+    double base_momentum = (face_inertia * velocity_before_pressure[place]) + arrays.base_momentum.data()[place];
+    const std::uint32_t first_use = arrays.first_use_of_face.data()[place];
+    const std::uint32_t end_use = arrays.first_use_of_face.data()[place + 1];
+    for (std::uint32_t use = first_use; use < end_use; ++use) {
+      const RatePointUse& point_use = arrays.point_uses.data()[use];
+      const DeformationRatePoint& point = arrays.points.data()[point_use.point_index];
+      const double scale = std::sqrt(step_duration * point.point_weight);
+      base_momentum -= point_use.coefficient * (scale * point.rate_from_solids);
+    }
+    arrays.base_momentum.data()[place] = base_momentum;
+  }
+  return {};
+}
+
+// What the inner solves of one call add up to.
+struct SolveCounts {
+  int velocity_solve_count = 0;
+  int velocity_iteration_count = 0;
+};
+
+// Solves the velocity of the momentum in the buffers' momentum array into candidate_velocity, and counts the solve.
+// Reads the cancel flag first.
+std::expected<VelocitySolveReport, ViscosityFailure> ApplyInnerSolve(
+    const SolveContext& context,
+    const ViscositySettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    SolveCounts& counts
+) {
+  if (cancel_requested != nullptr && cancel_requested->load()) {
+    return std::unexpected(BuildFailure(ViscosityError::kCancelled));
+  }
+  ViscosityArrays& arrays = context.buffers->arrays();
+  const std::expected<VelocitySolveReport, ViscosityFailure> report = SolveVelocity(
+      *context.buffers,
+      settings.velocity_solve,
+      arrays.momentum,
+      nullptr,
+      nullptr,
+      arrays.candidate_velocity,
+      nullptr,
+      nullptr
+  );
+  if (!report.has_value()) {
+    return report;
+  }
+  ++counts.velocity_solve_count;
+  counts.velocity_iteration_count += report->iteration_count;
+  return report;
+}
+
+// Whether a momentum includes the base momentum.
+enum class BaseMomentum : std::uint8_t {
+  kIncluded,
+  kLeftOut,
+};
+
+// The momentum for the pressure `pressure`: the push of the pressure with the given terms left out, plus the base
+// momentum when `base_momentum` is kIncluded, into the buffers' momentum.
+std::expected<void, ViscosityFailure>
+ApplyMomentum(const SolveContext& context, const grid::CellValues<double>& pressure, BaseMomentum base_momentum) {
+  ViscosityArrays& arrays = context.buffers->arrays();
+  const std::expected<void, ViscosityFailure> push_written = MapPressureResult(
+      pressure::ComputePressurePush(*context.equations, pressure, pressure::GivenTerms::kLeftOut, arrays.momentum)
+  );
+  if (!push_written.has_value() || base_momentum == BaseMomentum::kLeftOut) {
+    return push_written;
+  }
+  for (std::uint32_t place = 0; place < context.face_place_count; ++place) {
+    arrays.momentum.data()[place] += arrays.base_momentum.data()[place];
+  }
+  return {};
+}
+
+// Step 7: the direction of one outer iteration into `direction`: the volume error over the pressure diagonal in a cell
+// with an equation, 0 elsewhere. A cell whose diagonal is not above 0 and whose volume error is not 0 has no usable
+// direction: kPressureSolveDidNotConverge there.
+std::expected<void, ViscosityFailure> ApplyDirection(const SolveContext& context, grid::CellValues<double>& direction) {
+  const ViscosityArrays& arrays = context.buffers->arrays();
+  for (std::uint32_t place = 0; place < context.cell_place_count; ++place) {
+    const double volume_error = arrays.imbalance.data()[place];
+    const double diagonal = arrays.pressure_diagonal.data()[place];
+    if (diagonal > 0.0) {
+      direction.data()[place] = volume_error / diagonal;
+    } else if (volume_error == 0.0) {
+      direction.data()[place] = 0.0;
+    } else {
+      return std::unexpected(BuildCellFailure(ViscosityError::kPressureSolveDidNotConverge, place, volume_error));
+    }
+    if (!math::IsFinite(direction.data()[place])) {
+      return std::unexpected(BuildCellFailure(ViscosityError::kNotFinite, place, direction.data()[place]));
+    }
+  }
+  return {};
+}
+
+// Makes the pair (direction, response) at kept index `kept_index` orthogonal to the pairs before it, in the order they
+// were kept: response -= overlap x kept response and direction -= overlap x kept direction, with overlap = response .
+// kept response; then divides both by the norm of the response. Fails kPressureSolveDidNotConverge when the norm is 0
+// or not finite (magnitude the norm).
+std::expected<void, ViscosityFailure> ApplyOrthonormalPair(const SolveContext& context, int kept_index_of_pair) {
+  ViscosityArrays& arrays = context.buffers->arrays();
+  const auto kept_index = static_cast<std::size_t>(kept_index_of_pair);
+  grid::CellValues<double>& direction = arrays.kept_directions[kept_index];
+  grid::CellValues<double>& response = arrays.kept_responses[kept_index];
+  for (std::size_t previous = 0; previous < kept_index; ++previous) {
+    const grid::CellValues<double>& previous_response = arrays.kept_responses[previous];
+    const grid::CellValues<double>& previous_direction = arrays.kept_directions[previous];
+    const double overlap = ComputeCellDot(response.data(), previous_response.data(), context.block_count);
+    for (std::uint32_t place = 0; place < context.cell_place_count; ++place) {
+      response.data()[place] -= overlap * previous_response.data()[place];
+      direction.data()[place] -= overlap * previous_direction.data()[place];
+    }
+  }
+  const double norm = std::sqrt(ComputeCellDot(response.data(), response.data(), context.block_count));
+  if (!math::IsFinite(norm) || norm <= 0.0) {
+    return std::unexpected(BuildCellFailure(ViscosityError::kPressureSolveDidNotConverge, grid::kNoIndex, norm));
+  }
+  for (std::uint32_t place = 0; place < context.cell_place_count; ++place) {
+    response.data()[place] /= norm;
+    direction.data()[place] /= norm;
+  }
+  return {};
+}
+
+// Steps 6 and 7 for one outer iteration that was not accepted: the direction, its inner solve, its response, the
+// orthonormal pair and the move of the pressure. `kept_count` is the number of pairs held and gives the kept index.
+std::expected<void, ViscosityFailure> ApplyPressureCorrection(
+    const SolveContext& context,
+    const ViscositySettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    int& kept_count,
+    SolveCounts& counts
+) {
+  ViscosityArrays& arrays = context.buffers->arrays();
+  if (kept_count == settings.kept_response_count) {
+    kept_count = 0;
+  }
+  const auto kept_index = static_cast<std::size_t>(kept_count);
+  grid::CellValues<double>& direction = arrays.kept_directions[kept_index];
+  grid::CellValues<double>& response = arrays.kept_responses[kept_index];
+  const std::expected<void, ViscosityFailure> direction_found = ApplyDirection(context, direction);
+  if (!direction_found.has_value()) {
+    return direction_found;
+  }
+  const std::expected<void, ViscosityFailure> mean_removed =
+      MapPressureResult(pressure::ApplyZeroMeanToSealedBlobs(*context.equations, direction, *context.pressure_buffers));
+  if (!mean_removed.has_value()) {
+    return mean_removed;
+  }
+  const std::expected<void, ViscosityFailure> momentum_found =
+      ApplyMomentum(context, direction, BaseMomentum::kLeftOut);
+  if (!momentum_found.has_value()) {
+    return momentum_found;
+  }
+  const std::expected<VelocitySolveReport, ViscosityFailure> solved =
+      ApplyInnerSolve(context, settings, cancel_requested, counts);
+  if (!solved.has_value()) {
+    return std::unexpected(solved.error());
+  }
+  const std::expected<void, ViscosityFailure> response_found = MapPressureResult(
+      pressure::ComputeVolumeError(
+          *context.equations,
+          direction,
+          arrays.candidate_velocity,
+          pressure::GivenTerms::kLeftOut,
+          response
+      )
+  );
+  if (!response_found.has_value()) {
+    return response_found;
+  }
+  const std::expected<void, ViscosityFailure> pair_made = ApplyOrthonormalPair(context, kept_count);
+  if (!pair_made.has_value()) {
+    return pair_made;
+  }
+  const double step = ComputeCellDot(arrays.imbalance.data(), response.data(), context.block_count);
+  for (std::uint32_t place = 0; place < context.cell_place_count; ++place) {
+    const double moved_pressure = arrays.pressure_candidate.data()[place] - (step * direction.data()[place]);
+    if (!math::IsFinite(moved_pressure)) {
+      return std::unexpected(BuildCellFailure(ViscosityError::kNotFinite, place, moved_pressure));
+    }
+    arrays.pressure_candidate.data()[place] = moved_pressure;
+  }
+  ++kept_count;
+  return {};
+}
+
+// What the outer loop found: the accepted check's report and the true error of the accepted velocity.
+struct OuterResult {
+  pressure::FlowImbalanceReport flow_imbalance;
+  int pressure_iteration_count = 0;
+  double largest_momentum_error = 0;
+};
+
+// Steps 5 to 7: the outer loop. Starts the pressure and the candidate velocity, then for each outer iteration solves
+// the candidate velocity, measures its volume error and asks pressure's check; an iteration that the check does not
+// accept corrects the pressure. Gives the report of the accepted check, or the failure.
+std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
+    const SolveContext& context,
+    const ViscositySettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    SolveCounts& counts
+) {
+  ViscosityArrays& arrays = context.buffers->arrays();
+  // Step 5: the start pressure, and the candidate velocity from the velocity before pressure (a given face keeps it).
+  const std::expected<void, ViscosityFailure> started =
+      MapPressureResult(pressure::ComputeStartPressure(*context.equations, arrays.pressure_candidate));
+  if (!started.has_value()) {
+    return std::unexpected(started.error());
+  }
+  const double* velocity_before_pressure = context.equations->velocity_before_pressure->data();
+  for (std::uint32_t place = 0; place < context.face_place_count; ++place) {
+    arrays.candidate_velocity.data()[place] = velocity_before_pressure[place];
+  }
+  int kept_count = 0;
+  for (int outer_iteration = 0;; ++outer_iteration) {
+    // Step 6: the candidate.
+    const std::expected<void, ViscosityFailure> momentum_found =
+        ApplyMomentum(context, arrays.pressure_candidate, BaseMomentum::kIncluded);
+    if (!momentum_found.has_value()) {
+      return std::unexpected(momentum_found.error());
+    }
+    const std::expected<VelocitySolveReport, ViscosityFailure> solved =
+        ApplyInnerSolve(context, settings, cancel_requested, counts);
+    if (!solved.has_value()) {
+      return std::unexpected(solved.error());
+    }
+    const std::expected<void, ViscosityFailure> measured = MapPressureResult(
+        pressure::ComputeVolumeError(
+            *context.equations,
+            arrays.pressure_candidate,
+            arrays.candidate_velocity,
+            pressure::GivenTerms::kIncluded,
+            arrays.imbalance
+        )
+    );
+    if (!measured.has_value()) {
+      return std::unexpected(measured.error());
+    }
+    const std::expected<pressure::FlowImbalanceReport, pressure::PressureFailure> checked =
+        pressure::CheckFlowImbalance(
+            *context.equations,
+            arrays.pressure_candidate,
+            arrays.candidate_velocity,
+            settings.pressure_acceptance,
+            *context.pressure_buffers
+        );
+    if (checked.has_value()) {
+      return OuterResult{
+          .flow_imbalance = *checked,
+          .pressure_iteration_count = outer_iteration,
+          .largest_momentum_error = solved->largest_momentum_error,
+      };
+    }
+    const bool is_not_yet = checked.error().error == pressure::PressureError::kNotConverged;
+    if (!is_not_yet || outer_iteration == settings.max_pressure_iterations) {
+      return std::unexpected(ToViscosityFailure(checked.error()));
+    }
+    // Step 7: the correction.
+    const std::expected<void, ViscosityFailure> corrected =
+        ApplyPressureCorrection(context, settings, cancel_requested, kept_count, counts);
+    if (!corrected.has_value()) {
+      return std::unexpected(corrected.error());
+    }
+  }
+}
+
+}  // namespace
+
+std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReportingWrites(
+    const ViscosityInputs& inputs,
+    const ViscositySettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    ViscosityBuffers& buffers,
+    pressure::SolvedArrays& outputs,
+    ViscousCouplingArrays extra,
+    const OnOutputArrayWritten& on_output_array_written
+) {
+  // Step 1: the mark is 0 from the start, then the checks in the order of Fails.
+  outputs.step_try = 0;
+  const ViscosityFailure problem = CheckInputs(inputs, settings, buffers, outputs, extra);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+  SolveContext context;
+  context.equations = inputs.pressure_equations;
+  context.pressure_buffers = inputs.pressure_buffers;
+  context.buffers = &buffers;
+  context.grid = inputs.rate_point_inputs.grid;
+  context.block_count = context.grid->counts().cell_blocks;
+  context.face_place_count = context.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  context.cell_place_count = context.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+
+  // Step 2: the arrays, the face inertia (the first pressure piece) and the rate points built with that face inertia.
+  const std::expected<void, ViscosityFailure> bound = BindWorkArrays(buffers, *context.grid);
+  if (!bound.has_value()) {
+    return std::unexpected(bound.error());
+  }
+  ViscosityArrays& arrays = buffers.arrays();
+  const std::expected<void, ViscosityFailure> inertia_found =
+      MapPressureResult(pressure::ComputeFaceInertia(*context.equations, arrays.face_inertia));
+  if (!inertia_found.has_value()) {
+    return std::unexpected(inertia_found.error());
+  }
+  RatePointInputs rate_point_inputs = inputs.rate_point_inputs;
+  rate_point_inputs.face_inertia = &arrays.face_inertia;
+  const std::expected<void, ViscosityFailure> built = BuildRatePoints(rate_point_inputs, buffers);
+  if (!built.has_value()) {
+    return std::unexpected(built.error());
+  }
+
+  // Steps 3 and 4: the diagonals and the base momentum.
+  const std::expected<void, ViscosityFailure> diagonals_found = ApplyDiagonals(context);
+  if (!diagonals_found.has_value()) {
+    return std::unexpected(diagonals_found.error());
+  }
+  const std::expected<void, ViscosityFailure> base_found = ApplyBaseMomentum(context);
+  if (!base_found.has_value()) {
+    return std::unexpected(base_found.error());
+  }
+
+  // Steps 5 to 7: the outer loop.
+  SolveCounts counts;
+  const std::expected<OuterResult, ViscosityFailure> outcome =
+      RunOuterLoop(context, settings, cancel_requested, counts);
+  if (!outcome.has_value()) {
+    return std::unexpected(outcome.error());
+  }
+
+  // Step 8: the power lost at the accepted velocity, and the offset of the accepted pressure. Both can fail, so both
+  // come before the first output is written.
+  const std::expected<double, ViscosityFailure> power_lost =
+      ComputePowerLostToViscosity(buffers, arrays.candidate_velocity);
+  if (!power_lost.has_value()) {
+    return std::unexpected(power_lost.error());
+  }
+  const std::expected<void, ViscosityFailure> offset_applied = MapPressureResult(
+      pressure::ApplyPressureOffset(*context.equations, arrays.pressure_candidate, *context.pressure_buffers)
+  );
+  if (!offset_applied.has_value()) {
+    return std::unexpected(offset_applied.error());
+  }
+
+  // Step 9: the outputs, the mark last. Nothing can fail from here on.
+  for (std::uint32_t place = 0; place < context.cell_place_count; ++place) {
+    outputs.pressure->data()[place] = arrays.pressure_candidate.data()[place];
+  }
+  if (on_output_array_written) {
+    on_output_array_written(1);
+  }
+  for (std::uint32_t place = 0; place < context.face_place_count; ++place) {
+    outputs.velocity_after_pressure->data()[place] = arrays.candidate_velocity.data()[place];
+  }
+  if (on_output_array_written) {
+    on_output_array_written(2);
+  }
+  outputs.step_try = context.equations->step_try;
+  ViscosityResult result;
+  result.flow_imbalance = outcome->flow_imbalance;
+  result.pressure_iteration_count = outcome->pressure_iteration_count;
+  result.velocity_solve_count = counts.velocity_solve_count;
+  result.velocity_iteration_count = counts.velocity_iteration_count;
+  result.largest_momentum_error = outcome->largest_momentum_error;
+  result.power_lost_to_viscosity = *power_lost;
+  return result;
+}
+
+std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressure(
+    const ViscosityInputs& inputs,
+    const ViscositySettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    ViscosityBuffers& buffers,
+    pressure::SolvedArrays& outputs,
+    ViscousCouplingArrays extra
+) {
+  return SolveViscosityAndPressureReportingWrites(inputs, settings, cancel_requested, buffers, outputs, extra, {});
+}
+
+}  // namespace fluidity::viscosity

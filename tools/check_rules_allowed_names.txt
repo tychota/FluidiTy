@@ -26,3 +26,5 @@ CompareBatchedWithOnePiece  # name given by the plan (Task 77): solves a scene i
 IsSizeChangeAllowed  # private predicate of the viscosity test scenes: true when the cell count n lets the size change lie on a cell plane of both sizes
 SnapSolidDistance  # decided name (design 06 D5): snaps a solid distance within the plane tolerance of zero to zero, read as a phrase
 IsPiece  # test predicate of the viscosity scene tests: true when a face place holds a face piece
+RunViscousSceneSteps  # name given by the task brief: runs several steps of a held viscous scene, each one ApplyStepStart then the joint solve
+IsEveryOutputTheSentinel  # test predicate of the joint solve tests: true when every value of both output arrays is still the sentinel

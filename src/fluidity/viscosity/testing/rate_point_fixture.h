@@ -12,12 +12,13 @@
 //   Example: BuildRatePointFixture(ClosedBoxSettings{.n = 4}) is 4^3 cells of 0.01 m full of liquid at rest.
 //
 // Owns:    HeldAmounts, HeldBuffers, HeldBufferLimits, FindCoefficientOfPoint, RatePointFixture, BuildHeldAmounts,
-//          BuildHeldBuffers, BuildRatePointFixture, ApplyRatePointsAndWorkArrays
+//          BuildHeldBuffers, BuildRatePointFixture, ApplyRatePointsAndWorkArrays, HeldSolvedArrays,
+//          BuildHeldSolvedArrays, ApplyLiquidViscosity, ApplyStepStart, RunViscousSceneSteps
 // Uses:    CPU-only guard (base/cpu_only.h), ViscousScene and the settings structs
 //          (viscosity/testing/viscosity_scenes.h), RatePointInputs (viscosity/rate_points.h), EdgeShearInputs
 //          (viscosity/rate_point_steps.h), ViscosityBuffers (viscosity/viscosity_buffers.h), HeldFaceValues
 //          (pressure/testing/held_values.h)
-// Used by: the tests of the fitted rate points, never the library itself
+// Used by: the tests of the fitted rate points and of the joint solve, never the library itself
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
 
 #pragma once
@@ -39,12 +40,15 @@
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/flow_imbalance.h"
 #include "fluidity/pressure/geometry_snapshot.h"
+#include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/transfer/cells_from_particles.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/rate_point_steps.h"
 #include "fluidity/viscosity/rate_points.h"
+#include "fluidity/viscosity/solve_viscosity_and_pressure.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
@@ -114,6 +118,33 @@ struct RatePointFixture {
     return scene->pressure_scene->arrays.velocity_before_pressure;
   }
 
+  // The face inertia of the fixture's values, null when it holds none.
+  [[nodiscard]] const grid::FaceValues<double>* face_inertia_values() const {
+    return face_inertia.has_value() ? &face_inertia->values : nullptr;
+  }
+
+  // The data of the face inertia, null when it holds none.
+  [[nodiscard]] const double* face_inertia_data() const {
+    return face_inertia.has_value() ? face_inertia->values.data() : nullptr;
+  }
+
+  // The pressure buffers that built the scene's equations.
+  [[nodiscard]] pressure::PressureBuffers& pressure_buffers() const {
+    return *scene->pressure_scene->held.buffers;
+  }
+
+  // The inputs of the joint solve over the whole grid: the rate point inputs with no face inertia (the solve computes
+  // it), the scene's equations and the buffers that built them, and the scene's blocking-material faces.
+  [[nodiscard]] ViscosityInputs ToViscosityInputs() const {
+    ViscosityInputs viscosity_inputs;
+    viscosity_inputs.rate_point_inputs = inputs();
+    viscosity_inputs.rate_point_inputs.face_inertia = nullptr;
+    viscosity_inputs.pressure_equations = &scene->equations;
+    viscosity_inputs.pressure_buffers = &pressure_buffers();
+    viscosity_inputs.blocking_material_faces = scene->blocking_faces;
+    return viscosity_inputs;
+  }
+
   // The inputs of a call over the blocks of `block_range`.
   [[nodiscard]] RatePointInputs inputs(grid::CellBlockRange block_range) const {
     return {
@@ -148,6 +179,41 @@ struct RatePointFixture {
 //
 // Fails: the failure of BuildRatePoints; kBadInput when the fixture holds no face inertia or an array does not bind.
 std::expected<void, ViscosityFailure> ApplyRatePointsAndWorkArrays(RatePointFixture& fixture);
+
+// The arrays one joint solve writes, with the memory they live in. Held by a unique_ptr: `arrays` points into it.
+struct HeldSolvedArrays {
+  std::optional<pressure::HeldCellValues<double>> pressure;
+  std::optional<pressure::HeldFaceValues<double>> velocity_after_pressure;
+  pressure::SolvedArrays arrays;
+};
+
+// Builds the arrays of one joint solve for `staggered_grid`, every value 0 and the mark 0. Null when a piece does not
+// build.
+std::unique_ptr<HeldSolvedArrays> BuildHeldSolvedArrays(const grid::StaggeredGrid& staggered_grid);
+
+// Gives the liquid of `fixture` the viscosity `viscosity` (Pa s): its one ingredient, and the scene's viscosity of
+// every cell that holds liquid. For the scenes of one liquid; BuildRatePointFixture gives 1 Pa s.
+void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity);
+
+// Starts one step of the held scene, which keeps the pose and the geometry it was built with: the velocity before
+// pressure of each solved face (face inertia above 0) becomes `last_velocity` there (null: its own value) plus gravity
+// x step duration along -z on a z face; a given face keeps its value. Then rebuilds the scene's equations from the held
+// geometry and the new velocity before pressure.
+//
+// Requires: `last_velocity`, when given, is bound to the fixture's grid.
+// Fails: the failure of BuildPressureEquations, as a ViscosityFailure.
+std::expected<void, ViscosityFailure>
+ApplyStepStart(RatePointFixture& fixture, const grid::FaceValues<double>* last_velocity);
+
+// Runs `step_count` steps of the held scene: ApplyStepStart (with the velocity after pressure of the step before, none
+// at the first), then SolveViscosityAndPressure into `solved`. The velocity after pressure of the last step stays in
+// `solved`. Gives the result of each step, or the failure of the first step that fails.
+std::expected<std::vector<ViscosityResult>, ViscosityFailure> RunViscousSceneSteps(
+    RatePointFixture& fixture,
+    HeldSolvedArrays& solved,
+    int step_count,
+    const ViscositySettings& settings
+);
 
 // Builds a fixture for `settings`: one ingredient of 1 Pa s, a particle volume equal to the filled volume in every
 // cell, and the face inertia of the scene's equations. Gives null when a piece does not build.

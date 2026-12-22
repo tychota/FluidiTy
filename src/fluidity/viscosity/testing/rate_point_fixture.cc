@@ -7,23 +7,35 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/axis.h"
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/memory_count.h"
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/geometry_snapshot.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/testing/held_values.h"
+#include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/transfer/cells_from_particles.h"
 #include "fluidity/transfer/transfer_arrays.h"
 #include "fluidity/transfer/transfer_error.h"
 #include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/pressure_failure_mapping.h"
 #include "fluidity/viscosity/rate_point_steps.h"
 #include "fluidity/viscosity/rate_points.h"
+#include "fluidity/viscosity/solve_viscosity_and_pressure.h"
+#include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 
@@ -123,6 +135,77 @@ std::expected<void, ViscosityFailure> ApplyRatePointsAndWorkArrays(RatePointFixt
     arrays.operator_output.data()[place] = 0.0;
   }
   return {};
+}
+
+std::unique_ptr<HeldSolvedArrays> BuildHeldSolvedArrays(const grid::StaggeredGrid& staggered_grid) {
+  auto held = std::make_unique<HeldSolvedArrays>();
+  held->pressure = pressure::BuildHeldCellValues<double>(staggered_grid, 0.0);
+  held->velocity_after_pressure = pressure::BuildHeldFaceValues<double>(staggered_grid, 0.0);
+  if (!held->pressure.has_value() || !held->velocity_after_pressure.has_value()) {
+    return nullptr;
+  }
+  held->arrays.pressure = &held->pressure->values;
+  held->arrays.velocity_after_pressure = &held->velocity_after_pressure->values;
+  return held;
+}
+
+void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity) {
+  fixture.ingredient_viscosity = {viscosity};
+  for (double& cell_viscosity : fixture.scene->cell_viscosity) {
+    cell_viscosity = cell_viscosity > 0.0 ? viscosity : 0.0;
+  }
+}
+
+std::expected<void, ViscosityFailure>
+ApplyStepStart(RatePointFixture& fixture, const grid::FaceValues<double>* last_velocity) {
+  ViscousScene& scene = *fixture.scene;
+  grid::FaceValues<double>& velocity_before_pressure = fixture.velocity_before_pressure();
+  const std::size_t face_place_count =
+      std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
+  const double gravity_change = -scene.gravity * scene.step_duration;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    if (!(fixture.face_inertia_data()[place] > 0.0)) {
+      continue;
+    }
+    double velocity = last_velocity != nullptr ? last_velocity->data()[place] : velocity_before_pressure.data()[place];
+    if (grid::ToAxis(grid::FacePlaceIndex{static_cast<std::uint32_t>(place)}) == Axis::kZ) {
+      velocity += gravity_change;
+    }
+    velocity_before_pressure.data()[place] = velocity;
+  }
+  pressure::EquationInputs inputs = scene.pressure_scene->inputs();
+  inputs.blocking_material_faces = std::span<const pressure::BlockingMaterialFace>(scene.blocking_faces);
+  const std::expected<pressure::PressureEquations, pressure::PressureFailure> equations =
+      pressure::BuildPressureEquations(inputs, *scene.pressure_scene->held.buffers);
+  if (!equations.has_value()) {
+    return std::unexpected(ToViscosityFailure(equations.error()));
+  }
+  scene.equations = *equations;
+  return {};
+}
+
+std::expected<std::vector<ViscosityResult>, ViscosityFailure> RunViscousSceneSteps(
+    RatePointFixture& fixture,
+    HeldSolvedArrays& solved,
+    int step_count,
+    const ViscositySettings& settings
+) {
+  std::vector<ViscosityResult> results;
+  const grid::FaceValues<double>* last_velocity = nullptr;
+  for (int step = 0; step < step_count; ++step) {
+    const std::expected<void, ViscosityFailure> started = ApplyStepStart(fixture, last_velocity);
+    if (!started.has_value()) {
+      return std::unexpected(started.error());
+    }
+    const std::expected<ViscosityResult, ViscosityFailure> result =
+        SolveViscosityAndPressure(fixture.ToViscosityInputs(), settings, nullptr, fixture.buffers(), solved.arrays);
+    if (!result.has_value()) {
+      return std::unexpected(result.error());
+    }
+    results.push_back(*result);
+    last_velocity = solved.arrays.velocity_after_pressure;
+  }
+  return results;
 }
 
 EdgeShearInputs RatePointFixture::ToStepInputs(std::vector<double>& cell_viscosity) const {
