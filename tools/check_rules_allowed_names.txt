@@ -31,3 +31,4 @@ IsEveryOutputTheSentinel  # test predicate of the joint solve tests: true when e
 IsDataFileToBeWritten  # test predicate of the joint solve tests: true when FLUIDITY_WRITE_VISCOSITY_DATA is 1
 IsSameOutputBits  # test predicate of the joint solve tests: true when two runs hold the same output digests
 PrintProbe  # test output of the joint solve probe: prints the counts and the seconds of one probe to standard output
+PrintCounts  # test output of the joint solve scenes: prints the outer and inner counts of a run of steps to standard output

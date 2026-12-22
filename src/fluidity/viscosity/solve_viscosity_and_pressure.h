@@ -171,9 +171,10 @@ struct ViscosityResult {
 //        kWrongGridVersion  the equations or an array of `outputs` is bound to another grid version or block count than
 //                           the grid
 //        kWrongStageOrder   the geometry and the equations do not carry one step try (the cell amounts are checked by
-//                           BuildRatePoints); the equations are not the build `pressure_buffers` hold (found by
-//                           ComputeFaceInertia)
+//                           BuildRatePoints)
 //        kBuffersTooSmall   the viscosity buffers hold fewer cells or face places than the grid
+//        kWrongStageOrder   the equations are not the build `pressure_buffers` hold (found by ComputeFaceInertia, which
+//                           runs after the buffers' arrays are bound)
 //        (the failures of BuildRatePoints, ComputeVelocityDiagonal and of the pressure pieces, as
 //        ToViscosityFailure maps them), kVelocitySolveDidNotConverge (an inner solve used its iterations),
 //        kPressureSolveDidNotConverge (max_pressure_iterations outer iterations without acceptance, or a response of

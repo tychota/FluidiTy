@@ -74,7 +74,8 @@ enum class SceneLayout : std::uint8_t {
 // A channel of liquid between a fixed base and a driven plate, sheared along X.
 //
 // Grid: kSameSize 2 x 2 x n cells of 1/n m over [0, 2/n]^2 x [0, 1]; kSizeChange the cells of SceneLayout over
-//   [0, 4/n]^2 x [0, 1]. Liquid: 1000 kg/m3, viscosity 1 Pa s below z 0.5 and `ratio` Pa s above, no gravity.
+//   [0, 4/n]^2 x [0, 1]; `x_cell_count` lengthens x. Liquid: 1000 kg/m3, viscosity 1 Pa s below z 0.5 and `ratio` Pa s
+//   above, no gravity.
 // Solids: 1 the domain box, its x and y sides closed, bottom and top open, slip length +infinity; 2 the base, a fixed
 //   contact::Box that fills z in [-0.25, 0] and runs past the domain in x and y, slip length `base_slip_length`; 3 the
 //   plate, a driven contact::FlatSolid at z 1 (normal -z) that moves +x at `top_speed`, slip length
@@ -91,6 +92,13 @@ struct ShearChannelSettings {
   std::function<double(double height)> profile;
   double base_slip_length = 0;  // m.
   double plate_slip_length = 0;  // m.
+  // False: the domain box closes the x and y sides at slip length +infinity. True: the domain box closes only its x
+  // sides, at slip length 0 (the liquid sticks at the ends, where the X faces are given at `profile`), and the y sides
+  // are two fixed boxes of slip length +infinity (solids 3 and 4, past the domain in x and z; the plate is solid 5).
+  bool ends_stick = false;
+  // Cells of 1/n m along x; 0 keeps the default across count (2, or 4 for kSizeChange). Even for kSizeChange. A longer
+  // channel has cells far from both x ends.
+  int x_cell_count = 0;
 };
 
 // A box of liquid stretched in X and Z.

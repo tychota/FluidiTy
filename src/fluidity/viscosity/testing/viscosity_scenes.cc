@@ -384,12 +384,16 @@ int ComputeWholeCellCount(double length, double cell_width) {
 SceneResult BuildViscousScene(const ShearChannelSettings& settings) {
   const bool is_valid =
       settings.n >= 2 && IsSizeChangeAllowed(settings.layout, settings.n) && settings.ratio > 0.0 && settings.dt > 0.0;
-  if (!is_valid) {
+  if (!is_valid || settings.x_cell_count < 0) {
     return BuildBadInput();
   }
   const double small_width = 1.0 / settings.n;
   const int across_cells = settings.layout == SceneLayout::kSameSize ? 2 : 4;
-  const GridCells cells = {.x = across_cells, .y = across_cells, .z = settings.n};
+  const GridCells cells = {
+      .x = settings.x_cell_count > 0 ? settings.x_cell_count : across_cells,
+      .y = across_cells,
+      .z = settings.n,
+  };
   const Vec3 high_corner = ToBoxCorner(cells, small_width);
   // The size change lies at z 0.5: big cells above, small cells below.
   const contact::DomainBox split_box = {
@@ -402,12 +406,14 @@ SceneResult BuildViscousScene(const ShearChannelSettings& settings) {
     return std::unexpected(test_grid.error());
   }
 
-  // Solids: the domain box (x and y sides closed), the fixed base below z 0, the driven plate at the top.
-  const contact::ClosedSides sides_across = {
+  // Solids: the domain box, the fixed base below z 0 and the driven plate at the top. By default the domain box closes
+  // its x and y sides, slip length +infinity. With sticking ends it closes its x sides only, at slip length 0, and the
+  // y sides are two fixed boxes of slip length +infinity (solid ids 3 and 4, the plate then has id 5).
+  const contact::ClosedSides sides_closed = {
       .left = true,
       .right = true,
-      .front = true,
-      .back = true,
+      .front = !settings.ends_stick,
+      .back = !settings.ends_stick,
       .bottom = false,
       .top = false,
   };
@@ -416,13 +422,36 @@ SceneResult BuildViscousScene(const ShearChannelSettings& settings) {
       .axes = kIdentity,
       .half_size = {.x = high_corner.x, .y = high_corner.y, .z = 0.5 * kBaseThickness},
   };
+  // A fixed wall on the y side whose liquid face is the plane y = `face_y`, `kBaseThickness` thick away from the
+  // liquid, past the domain in x and in z.
+  const auto build_side_wall = [&high_corner](double face_y, double outward) {
+    return contact::Box{
+        .center = {.x = 0.5 * high_corner.x, .y = face_y + (outward * 0.5 * kBaseThickness), .z = 0.5 * high_corner.z},
+        .axes = kIdentity,
+        .half_size = {.x = high_corner.x, .y = 0.5 * kBaseThickness, .z = high_corner.z},
+    };
+  };
+  const std::uint32_t plate_id = settings.ends_stick ? 5 : 3;
   const contact::FlatSolid plate = {
       .point_on_surface = {.x = 0.5 * high_corner.x, .y = 0.5 * high_corner.y, .z = high_corner.z},
       .normal_out_of_solid = {.x = 0.0, .y = 0.0, .z = -1.0},
   };
   const contact::SolidMotion plate_motion = {.linear_velocity = {.x = settings.top_speed, .y = 0.0, .z = 0.0}};
-  contact::Solid plate_solid = contact::ToSolid(plate, plate_motion, 3);
+  contact::Solid plate_solid = contact::ToSolid(plate, plate_motion, plate_id);
   plate_solid.reports_reaction = true;
+  std::vector<contact::Solid> solids = {
+      BuildDomainSolid(high_corner, sides_closed),
+      contact::ToSolid(base, kNoMotion, 2),
+  };
+  std::vector<double> solid_slip_length = {settings.ends_stick ? 0.0 : kInfinity, settings.base_slip_length};
+  if (settings.ends_stick) {
+    solids.push_back(contact::ToSolid(build_side_wall(0.0, -1.0), kNoMotion, 3));
+    solids.push_back(contact::ToSolid(build_side_wall(high_corner.y, 1.0), kNoMotion, 4));
+    solid_slip_length.push_back(kInfinity);
+    solid_slip_length.push_back(kInfinity);
+  }
+  solids.push_back(plate_solid);
+  solid_slip_length.push_back(settings.plate_slip_length);
 
   const ShearEnds ends = {
       .profile = &settings.profile,
@@ -433,8 +462,8 @@ SceneResult BuildViscousScene(const ShearChannelSettings& settings) {
   const double viscosity_above = settings.ratio;
   SceneParts parts = {
       .test_grid = std::move(*test_grid),
-      .solids = {BuildDomainSolid(high_corner, sides_across), contact::ToSolid(base, kNoMotion, 2), plate_solid},
-      .solid_slip_length = {kInfinity, settings.base_slip_length, settings.plate_slip_length},
+      .solids = std::move(solids),
+      .solid_slip_length = std::move(solid_slip_length),
       .free_solids = {},
       .distance_to_surface = ComputeDistanceInsideLiquid,
       .surface_context = nullptr,

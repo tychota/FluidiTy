@@ -158,8 +158,10 @@ ViscosityFailure FindBadInput(
   const bool is_output_an_input = outputs.velocity_after_pressure == liquid.velocity_before_pressure
       || IsSameArray(outputs.velocity_after_pressure, liquid.velocity_before_pressure)
       || IsOutputAmongTheBufferArrays(outputs, buffers.arrays());
+  const bool is_pressure_the_velocity = IsSameArray(outputs.pressure, outputs.velocity_after_pressure);
   const bool is_bad = liquid.face_inertia != nullptr || is_setting_out_of_range || is_block_range_partial
-      || is_span_wrong || is_velocity_before_pressure_other || IsAnyCoupledTermHeld(equations) || is_output_an_input;
+      || is_span_wrong || is_velocity_before_pressure_other || IsAnyCoupledTermHeld(equations) || is_output_an_input
+      || is_pressure_the_velocity;
   return is_bad ? BuildFailure(ViscosityError::kBadInput) : ViscosityFailure{};
 }
 

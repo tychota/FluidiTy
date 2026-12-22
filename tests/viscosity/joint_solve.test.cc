@@ -34,6 +34,10 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
@@ -56,12 +60,7 @@ using testing::SceneLayout;
 constexpr double kTopSpeed = 1.0;  // m/s, the plate of the shear channel.
 constexpr double kShearStepDuration = 0.005;  // s.
 constexpr int kShearStepCount = 10;
-// The bound of the drift of the linear shear, relative to the plate speed. The profile is a fixed point of the viscous
-// operator everywhere but at the two x ends of the channel: those sides are closed with slip length +infinity, so the
-// shear stress that the profile carries has no opposite side on the vertical faces of the first column, and they feel
-// a force of about 2e-5 N. The drift measured is 8e-4 (same size) and 2.2e-3 (size change) after 10 steps; the bound
-// is twice the larger.
-constexpr double kShearProfileBound = 5e-3;
+constexpr int kShearCellCount = 16;  // Cells across the height of the shear channel.
 const ViscositySettings kDefaultSettings;
 
 // The scene, its fixture and the arrays of the joint solve. Held by a unique_ptr: the arrays point into it.
@@ -96,16 +95,25 @@ std::size_t ComputeCellPlaceCount(const RatePointFixture& fixture) {
   return std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kCellPlacesPerBlock;
 }
 
-// The shear channel of `layout`: n 16, ratio 1, the plate at kTopSpeed, the profile `profile` of the height.
-std::unique_ptr<JointRun> BuildShearRun(SceneLayout layout, std::function<double(double)> profile) {
+// The shear channel of `layout`: n 16, ratio 1, the plate at kTopSpeed, the profile `profile` of the height. With
+// `ends_stick` the liquid sticks at the x ends (see ShearChannelSettings); `x_cell_count` lengthens the channel in x
+// (0: the default).
+std::unique_ptr<JointRun> BuildShearRun(
+    SceneLayout layout,
+    std::function<double(double)> profile,
+    bool ends_stick = false,
+    int x_cell_count = 0
+) {
   return BuildRunOfFixture(BuildRatePointFixture(
       testing::ShearChannelSettings{
           .layout = layout,
-          .n = 16,
+          .n = kShearCellCount,
           .ratio = 1.0,
           .top_speed = kTopSpeed,
           .dt = kShearStepDuration,
           .profile = std::move(profile),
+          .ends_stick = ends_stick,
+          .x_cell_count = x_cell_count,
       }
   ));
 }
@@ -169,7 +177,8 @@ std::string ToHex(std::uint64_t digest) {
 void WriteWordsFile(const std::map<std::string, std::string>& digests) {
   std::ofstream file(FLUIDITY_JOINT_SOLVE_WORDS_PATH);
   file << "# FNV-1a 64 digests of the words (the bit patterns of the values, in place order) of the outputs of\n"
-       << "# the linear shear channel (JointSolve.LinearShear*): n 16, ratio 1, plate 1 m/s, dt 0.005 s, 10 steps.\n"
+       << "# the linear shear channel with sticking x ends (JointSolve.LinearShear*): n 16, ratio 1, plate 1 m/s,\n"
+       << "# dt 0.005 s, 10 steps.\n"
        << "# Written by FLUIDITY_WRITE_VISCOSITY_DATA=1 and checked on every other run. Line: name digest\n";
   for (const auto& [name, digest] : digests) {
     file << name << " " << digest << "\n";
@@ -182,9 +191,10 @@ bool IsDataFileToBeWritten() {
   return value != nullptr && std::string(value) == "1";
 }
 
-// The largest |velocity - expected| over the solved faces (face inertia above 0), with `expected` given the face place.
-template <typename Expected>
-double ComputeLargestVelocityError(const JointRun& run, Expected expected) {
+// The largest |velocity - expected| over the solved faces (face inertia above 0) whose position `is_kept` accepts, with
+// `expected` given the face place's position and axis.
+template <typename Expected, typename IsKept>
+double ComputeLargestVelocityErrorOver(const JointRun& run, Expected expected, IsKept is_kept) {
   const grid::GridTables tables = run.fixture->staggered_grid().tables(RunOn::kCpu);
   double largest_error = 0.0;
   for (std::size_t place = 0; place < ComputeFacePlaceCount(*run.fixture); ++place) {
@@ -192,11 +202,23 @@ double ComputeLargestVelocityError(const JointRun& run, Expected expected) {
       continue;
     }
     const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
-    const double wanted = expected(grid::ComputeFacePosition(tables, face), grid::ToAxis(face));
+    const Vec3 position = grid::ComputeFacePosition(tables, face);
+    if (!is_kept(position)) {
+      continue;
+    }
+    const double wanted = expected(position, grid::ToAxis(face));
     largest_error =
         std::max(largest_error, std::abs(run.solved->arrays.velocity_after_pressure->data()[place] - wanted));
   }
   return largest_error;
+}
+
+// The same over every solved face.
+template <typename Expected>
+double ComputeLargestVelocityError(const JointRun& run, Expected expected) {
+  return ComputeLargestVelocityErrorOver(run, expected, [](Vec3) {
+    return true;
+  });
 }
 
 // Writes `field(position, axis)` into the velocity before pressure at every face piece of the run's scene.
@@ -234,21 +256,61 @@ double ComputeLinearShearVelocity(Vec3 position, Axis axis) {
   return axis == Axis::kX ? ComputeLinearProfile(position.z) : 0.0;
 }
 
-// Runs the linear shear channel of `layout` for kShearStepCount steps. Returns the run, null with a test failure when a
-// step fails.
-std::unique_ptr<JointRun> SolveLinearShearSteps(SceneLayout layout) {
-  std::unique_ptr<JointRun> run = BuildShearRun(layout, ComputeLinearProfile);
+// The counts of a run of steps, summed over the steps; the outer count also by its largest step.
+struct StepCounts {
+  int step_count = 0;
+  int outer_iteration_count = 0;
+  int largest_outer_iteration_count = 0;
+  int velocity_solve_count = 0;
+  int velocity_iteration_count = 0;
+};
+
+// The counts of `results`.
+StepCounts ToStepCounts(std::span<const ViscosityResult> results) {
+  StepCounts counts;
+  for (const ViscosityResult& result : results) {
+    counts.step_count += 1;
+    counts.outer_iteration_count += result.pressure_iteration_count;
+    counts.largest_outer_iteration_count =
+        std::max(counts.largest_outer_iteration_count, result.pressure_iteration_count);
+    counts.velocity_solve_count += result.velocity_solve_count;
+    counts.velocity_iteration_count += result.velocity_iteration_count;
+  }
+  return counts;
+}
+
+// Prints the counts of a run of steps (decision 36: the owner chooses the outer direction on them).
+void PrintCounts(const std::string& name, std::span<const ViscosityResult> results) {
+  const StepCounts counts = ToStepCounts(results);
+  std::cout << name << ": " << counts.step_count << " steps, " << counts.outer_iteration_count
+            << " outer iterations (at most " << counts.largest_outer_iteration_count << " in a step), "
+            << counts.velocity_solve_count << " inner solves, " << counts.velocity_iteration_count
+            << " inner iterations\n";
+}
+
+// A run that has been stepped, with the result of each step.
+struct SteppedRun {
+  std::unique_ptr<JointRun> run;
+  std::vector<ViscosityResult> results;
+};
+
+// Runs the linear shear channel of `layout` for kShearStepCount steps from u = z, with sticking x ends or not and
+// `x_cell_count` cells along x (0: the default), and prints its counts under `name`. A null run, with a test failure,
+// when a step fails.
+SteppedRun SolveLinearShearSteps(SceneLayout layout, bool ends_stick, int x_cell_count, const std::string& name) {
+  std::unique_ptr<JointRun> run = BuildShearRun(layout, ComputeLinearProfile, ends_stick, x_cell_count);
   if (run == nullptr) {
-    return nullptr;
+    return {};
   }
   ApplyVelocityBeforePressure(*run, ComputeLinearShearVelocity);
-  const std::expected<std::vector<ViscosityResult>, ViscosityFailure> results =
+  std::expected<std::vector<ViscosityResult>, ViscosityFailure> results =
       testing::RunViscousSceneSteps(*run->fixture, *run->solved, kShearStepCount, kDefaultSettings);
   if (!results.has_value()) {
     ADD_FAILURE() << "a step failed: error " << static_cast<int>(results.error().error);
-    return nullptr;
+    return {};
   }
-  return run;
+  PrintCounts(name, *results);
+  return {.run = std::move(run), .results = std::move(*results)};
 }
 
 // Checks the digests of the two outputs of the linear shear `name` against the file, or collects them for writing.
@@ -267,32 +329,18 @@ void CheckLinearShearDigests(const std::string& name, const JointRun& run) {
   EXPECT_EQ(stored.at(name + "_velocity"), ToHex(digests[1]));
 }
 
-// What the probe prints: the counts and the seconds of a run of steps.
-struct StepCounts {
-  int outer_iteration_count = 0;
-  int velocity_solve_count = 0;
-  int velocity_iteration_count = 0;
-};
-
-// The counts of one step.
-StepCounts ToStepCounts(const ViscosityResult& result) {
-  StepCounts counts;
-  counts.outer_iteration_count = result.pressure_iteration_count;
-  counts.velocity_solve_count = result.velocity_solve_count;
-  counts.velocity_iteration_count = result.velocity_iteration_count;
-  return counts;
-}
-
 // Prints the counts of one probe and the seconds for each outer iteration, each inner iteration (one use of the
-// operator) and each inner iteration and liquid cell.
-void PrintProbe(const std::string& name, const StepCounts& counts, double seconds, std::size_t liquid_cell_count) {
-  const double outer_rounds = counts.outer_iteration_count + 1;
-  const double operator_uses = std::max(counts.velocity_iteration_count, 1);
-  std::cout << name << ": " << counts.outer_iteration_count << " outer iterations, " << counts.velocity_solve_count
-            << " inner solves, " << counts.velocity_iteration_count << " inner iterations, " << seconds << " s; "
+// operator) and each inner iteration and liquid cell. The seconds are those of RunViscousSceneSteps, which also
+// rebuilds the equations and the rate points, so each rate is an upper bound of the solve's.
+void PrintProbe(const std::string& name, const ViscosityResult& result, double seconds, std::size_t liquid_cell_count) {
+  const double outer_rounds = result.pressure_iteration_count + 1;
+  const double operator_uses = std::max(result.velocity_iteration_count, 1);
+  std::cout << name << ": " << result.pressure_iteration_count << " outer iterations, " << result.velocity_solve_count
+            << " inner solves, " << result.velocity_iteration_count << " inner iterations, " << seconds << " s; "
             << seconds / outer_rounds << " s per outer round, " << seconds / operator_uses << " s per operator use, "
             << seconds / operator_uses / static_cast<double>(liquid_cell_count) << " s per operator use and cell ("
-            << liquid_cell_count << " liquid cells)\n";
+            << liquid_cell_count
+            << " liquid cells; the seconds include the rebuild of the equations and the rate points)\n";
 }
 
 // The number of cells that hold liquid.
@@ -309,21 +357,78 @@ bool IsSameOutputBits(const JointRun& first, const JointRun& second) {
   return ComputeOutputDigests(first) == ComputeOutputDigests(second);
 }
 
+// The start of a step, written out here and not by ApplyStepStart: each solved face (face inertia above 0) takes the
+// last solved velocity (null: its own value) plus gravity x step duration along -z on a z face, and the equations are
+// built again from the scene's geometry. A given face is not touched.
+bool ApplyStepStartByHand(JointRun& run, const grid::FaceValues<double>* last_velocity) {
+  testing::ViscousScene& scene = *run.fixture->scene;
+  double* velocity_before_pressure = run.fixture->velocity_before_pressure().data();
+  for (std::size_t place = 0; place < ComputeFacePlaceCount(*run.fixture); ++place) {
+    if (!(run.fixture->face_inertia_data()[place] > 0.0)) {
+      continue;
+    }
+    const double last = last_velocity != nullptr ? last_velocity->data()[place] : velocity_before_pressure[place];
+    const bool is_vertical = grid::ToAxis(grid::FacePlaceIndex{.value = static_cast<std::uint32_t>(place)}) == Axis::kZ;
+    velocity_before_pressure[place] = is_vertical ? last - (scene.gravity * scene.step_duration) : last;
+  }
+  pressure::EquationInputs inputs = scene.pressure_scene->inputs();
+  inputs.blocking_material_faces = std::span<const pressure::BlockingMaterialFace>(scene.blocking_faces);
+  const std::expected<pressure::PressureEquations, pressure::PressureFailure> equations =
+      pressure::BuildPressureEquations(inputs, *scene.pressure_scene->held.buffers);
+  if (!equations.has_value()) {
+    return false;
+  }
+  scene.equations = *equations;
+  return true;
+}
+
+// The bit patterns of the velocity before pressure at every face piece that is not solved (face inertia 0): the given
+// faces and the faces of the solids.
+std::vector<std::uint64_t> ToUnsolvedFaceWords(const JointRun& run) {
+  const grid::GridTables tables = run.fixture->staggered_grid().tables(RunOn::kCpu);
+  std::vector<std::uint64_t> words;
+  for (std::size_t place = 0; place < ComputeFacePlaceCount(*run.fixture); ++place) {
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece
+        || run.fixture->face_inertia_data()[place] > 0.0) {
+      continue;
+    }
+    words.push_back(std::bit_cast<std::uint64_t>(run.fixture->velocity_before_pressure().data()[place]));
+  }
+  return words;
+}
+
 TEST(RunViscousSceneSteps, TwoSteps_EqualTwoChainedCalls) {
-  std::unique_ptr<JointRun> steps = BuildRunOfFixture(BuildRatePointFixture(testing::ClosedBoxSettings{.n = 4}));
-  std::unique_ptr<JointRun> chained = BuildRunOfFixture(BuildRatePointFixture(testing::ClosedBoxSettings{.n = 4}));
+  // The channel n 4 (2 x 2 x 4 cells) under gravity, from the linear profile: its x ends hold given faces at the
+  // profile, and the plate and the base hold given z faces, which a step start must leave alone.
+  const auto build_channel = [] {
+    std::unique_ptr<JointRun> run = BuildRunOfFixture(BuildRatePointFixture(
+        testing::ShearChannelSettings{
+            .n = 4,
+            .top_speed = kTopSpeed,
+            .dt = kShearStepDuration,
+            .profile = ComputeLinearProfile,
+        }
+    ));
+    if (run != nullptr) {
+      run->fixture->scene->gravity = 9.81;
+      ApplyVelocityBeforePressure(*run, ComputeLinearShearVelocity);
+    }
+    return run;
+  };
+  std::unique_ptr<JointRun> steps = build_channel();
+  std::unique_ptr<JointRun> chained = build_channel();
   ASSERT_NE(steps, nullptr);
   ASSERT_NE(chained, nullptr);
-  // Gravity from rest gives the closed box a flow to solve in each step.
-  steps->fixture->scene->gravity = 9.81;
-  chained->fixture->scene->gravity = 9.81;
+  const std::vector<std::uint64_t> unsolved_words_before = ToUnsolvedFaceWords(*steps);
+  ASSERT_FALSE(unsolved_words_before.empty());
   const std::expected<std::vector<ViscosityResult>, ViscosityFailure> results =
       testing::RunViscousSceneSteps(*steps->fixture, *steps->solved, 2, kDefaultSettings);
   ASSERT_TRUE(results.has_value());
   ASSERT_EQ(results->size(), 2U);
+  PrintCounts("two steps of the channel n 4", *results);
   // The same two steps by hand: the start of a step, the solve, the start of the next step from the velocity just
   // solved, the solve.
-  ASSERT_TRUE(testing::ApplyStepStart(*chained->fixture, nullptr).has_value());
+  ASSERT_TRUE(ApplyStepStartByHand(*chained, nullptr));
   const std::expected<ViscosityResult, ViscosityFailure> first = SolveViscosityAndPressure(
       chained->fixture->ToViscosityInputs(),
       kDefaultSettings,
@@ -332,7 +437,7 @@ TEST(RunViscousSceneSteps, TwoSteps_EqualTwoChainedCalls) {
       chained->solved->arrays
   );
   ASSERT_TRUE(first.has_value());
-  ASSERT_TRUE(testing::ApplyStepStart(*chained->fixture, chained->solved->arrays.velocity_after_pressure).has_value());
+  ASSERT_TRUE(ApplyStepStartByHand(*chained, chained->solved->arrays.velocity_after_pressure));
   const std::expected<ViscosityResult, ViscosityFailure> second = SolveViscosityAndPressure(
       chained->fixture->ToViscosityInputs(),
       kDefaultSettings,
@@ -345,49 +450,152 @@ TEST(RunViscousSceneSteps, TwoSteps_EqualTwoChainedCalls) {
   EXPECT_EQ((*results)[1].pressure_iteration_count, second->pressure_iteration_count);
   EXPECT_EQ((*results)[1].velocity_iteration_count, second->velocity_iteration_count);
   EXPECT_TRUE(IsSameOutputBits(*steps, *chained));
-  // Gravity on a liquid at rest in a closed box needs a pressure: the first step is not solved by the start pressure.
+  // The given faces keep their bytes through the two steps.
+  EXPECT_EQ(ToUnsolvedFaceWords(*steps), unsolved_words_before);
+  // Gravity on the channel needs a pressure: the first step is not solved by the start pressure.
   EXPECT_GT((*results)[0].pressure_iteration_count, 0);
 }
 
-TEST(JointSolve, LinearShearSameSize_StaysNearTheProfile) {
-  const std::unique_ptr<JointRun> run = SolveLinearShearSteps(SceneLayout::kSameSize);
-  ASSERT_NE(run, nullptr);
-  const double largest_error = ComputeLargestVelocityError(*run, ComputeLinearShearVelocity);
+// The linear shear u_x = z between a fixed base and the plate at 1 m/s, n 16, ratio 1, dt 0.005, 10 steps, the liquid
+// sticking at the x ends (ShearChannelSettings::ends_stick; the free-slip ends of the default scene leave the shear
+// stress of the first column of z faces with no opposite side, a drift of 8e-4).
+//
+// Same size: the profile is a fixed point to the solve's tolerance. The largest error is 1.5e-10 m/s (measured); the
+// bound is 1e-9 relative to the plate speed, the round-off of 10 steps (the design's 1e-10 is one step's words). A
+// 1e-3 relative error in one rate point coefficient moves it to 7.6e-7 (a run with the first stored coefficient of the
+// first rate point times 1.001, in the report of fix round 1), 760 times the bound.
+constexpr double kSameSizeShearBound = 1e-9;  // Relative to the plate speed.
+
+TEST(JointSolve, LinearShearSameSize_StaysAtTheProfile) {
+  const SteppedRun stepped = SolveLinearShearSteps(SceneLayout::kSameSize, true, 0, "linear shear, same size");
+  ASSERT_NE(stepped.run, nullptr);
+  const double largest_error = ComputeLargestVelocityError(*stepped.run, ComputeLinearShearVelocity);
   std::cout << "linear shear, same size: largest velocity error " << largest_error << " m/s\n";
-  EXPECT_LT(largest_error, kShearProfileBound * kTopSpeed);
-  CheckLinearShearDigests("linear_shear_same_size", *run);
+  EXPECT_LT(largest_error, kSameSizeShearBound * kTopSpeed);
+  CheckLinearShearDigests("linear_shear_same_size", *stepped.run);
 }
+
+// The same channel with two size levels: the change at z 0.5. It is weaker than the same-size check, because the fitted
+// point meets a resting wall with flow given through it: beside the x ends the fit of a point at a size change takes
+// the solid point of the wall (slip length 0, so u = 0 there), while the face given at the end says u = z. The
+// whole-field error is the largest of the field, which sits beside the ends: 1.16e-2 m/s measured; the bound is 2e-2
+// relative to the plate speed. It pins the field, not the physics; the digest pins the bits. The cells beyond the
+// reach of the fit from either x end are checked on a longer channel, below.
+constexpr double kSizeChangeShearBound = 2e-2;  // Relative to the plate speed.
 
 TEST(JointSolve, LinearShearSizeChange_StaysNearTheProfile) {
-  const std::unique_ptr<JointRun> run = SolveLinearShearSteps(SceneLayout::kSizeChange);
-  ASSERT_NE(run, nullptr);
-  const double largest_error = ComputeLargestVelocityError(*run, ComputeLinearShearVelocity);
+  const SteppedRun stepped = SolveLinearShearSteps(SceneLayout::kSizeChange, true, 0, "linear shear, size change");
+  ASSERT_NE(stepped.run, nullptr);
+  const double largest_error = ComputeLargestVelocityError(*stepped.run, ComputeLinearShearVelocity);
   std::cout << "linear shear, size change: largest velocity error " << largest_error << " m/s\n";
-  EXPECT_LT(largest_error, kShearProfileBound * kTopSpeed);
-  CheckLinearShearDigests("linear_shear_size_change", *run);
+  EXPECT_LT(largest_error, kSizeChangeShearBound * kTopSpeed);
+  CheckLinearShearDigests("linear_shear_size_change", *stepped.run);
 }
 
-TEST(JointSolve, NearlyInviscidLiquid_KeepsItsVelocityBeforePressure) {
-  // A profile that is not linear: u = z^2. A liquid of 1e-6 Pa s changes it by about 1e-10 m/s in 10 steps; a solve
-  // that smoothed it as a thick liquid would change it by 1e-2.
+// The longer channel of the size change layout, 16 cells along x (1 m): the faces farther than kFitReach from both x
+// ends. The fit of a rate point reads the faces within 1.5 cell widths, and the widest cell is 2/16 m, so the wall
+// reaches 3/16 m; the face sits on the cell edge of a point, one more cell width of 2/16 m: kFitReach is 5/16 m.
+constexpr int kLongChannelCellCount = 16;
+constexpr double kFitReach = 5.0 / kShearCellCount;  // m.
+// The error there is 1.7e-3 m/s (measured) and it is not an end effect: it is a checkerboard of the z faces on the size
+// change at z 0.5 (alternating sign from cell to cell, the same at every x between the ends), where the fit meets cells
+// of two widths. The bound is 2.5e-3 relative to the plate speed; the same-size channel has no such error.
+constexpr double kSizeChangeInteriorBound = 2.5e-3;
+
+TEST(JointSolve, LinearShearSizeChange_InteriorStaysAtTheProfile) {
+  const SteppedRun stepped =
+      SolveLinearShearSteps(SceneLayout::kSizeChange, true, kLongChannelCellCount, "linear shear, size change, long");
+  ASSERT_NE(stepped.run, nullptr);
+  const double length = static_cast<double>(kLongChannelCellCount) / kShearCellCount;
+  const auto is_interior = [length](Vec3 position) {
+    return position.x > kFitReach && position.x < length - kFitReach;
+  };
+  const double interior_error = ComputeLargestVelocityErrorOver(*stepped.run, ComputeLinearShearVelocity, is_interior);
+  const double whole_error = ComputeLargestVelocityError(*stepped.run, ComputeLinearShearVelocity);
+  std::cout << "linear shear, size change, long: largest velocity error " << whole_error << " m/s over the field, "
+            << interior_error << " m/s beyond " << kFitReach << " m of both x ends\n";
+  EXPECT_LT(interior_error, kSizeChangeInteriorBound * kTopSpeed);
+  EXPECT_LT(whole_error, kSizeChangeShearBound * kTopSpeed);
+}
+
+// Sets the velocity before pressure of every solved face of `run` to a fixed pseudo-random value of at most 0.005 m/s
+// in magnitude: a velocity with flow imbalance in most cells, so the outer loop runs.
+void ApplyDivergentStart(JointRun& run) {
+  for (std::size_t place = 0; place < ComputeFacePlaceCount(*run.fixture); ++place) {
+    if (run.fixture->face_inertia_data()[place] > 0.0) {
+      const auto hash = static_cast<std::uint32_t>((place + 1) * 2654435761U);
+      run.fixture->velocity_before_pressure().data()[place] =
+          ((static_cast<double>(hash % 1000U) / 1000.0) - 0.5) * 0.01;
+    }
+  }
+}
+
+// The design's "Nearly inviscid" test: a liquid of 1e-12 Pa s gives the same velocity and pressure as SolvePressure on
+// the same scene, to the pressure stop rule. The rule (SolveSettings::max_volume_error_rate, 2e-5 1/s) accepts any
+// velocity whose volume error in each cell is at most 2e-5 times the cell's volume per second, so two accepted
+// solutions differ by a field of volume error at most 4e-5 1/s in each cell: its velocity by at most 4e-5 times the
+// height of the channel (1 m) per second, and its pressure by at most density / dt times that velocity times the
+// height. The start velocity has flow imbalance, so the outer loop runs; both layouts. The reference starts from the
+// same velocity before pressure and the same equations (a second scene of the same build).
+TEST(JointSolve, NearlyInviscidLiquid_MatchesSolvePressure) {
+  const pressure::SolveSettings stop_rule;
+  const double accepted_difference_rate = 2.0 * stop_rule.max_volume_error_rate;  // 1/s.
+  const double velocity_bound = accepted_difference_rate * 1.0;  // m/s, times the height 1 m.
+  const double pressure_bound = 1000.0 / kShearStepDuration * velocity_bound * 1.0;  // Pa.
   for (const SceneLayout layout : {SceneLayout::kSameSize, SceneLayout::kSizeChange}) {
-    std::unique_ptr<JointRun> run = BuildShearRun(layout, [](double height) {
-      return kTopSpeed * height * height;
-    });
-    ASSERT_NE(run, nullptr);
-    testing::ApplyLiquidViscosity(*run->fixture, 1e-6);
-    ApplyVelocityBeforePressure(*run, [](Vec3 position, Axis axis) {
-      return axis == Axis::kX ? kTopSpeed * position.z * position.z : 0.0;
-    });
-    const std::expected<std::vector<ViscosityResult>, ViscosityFailure> results =
-        testing::RunViscousSceneSteps(*run->fixture, *run->solved, kShearStepCount, kDefaultSettings);
-    ASSERT_TRUE(results.has_value());
-    const double largest_error = ComputeLargestVelocityError(*run, [](Vec3 position, Axis axis) {
-      return axis == Axis::kX ? kTopSpeed * position.z * position.z : 0.0;
-    });
-    std::cout << "nearly inviscid, layout " << static_cast<int>(layout) << ": largest velocity error " << largest_error
-              << " m/s\n";
-    EXPECT_LT(largest_error, 1e-6 * kTopSpeed);
+    std::unique_ptr<JointRun> joint = BuildShearRun(layout, ComputeLinearProfile);
+    std::unique_ptr<JointRun> reference = BuildShearRun(layout, ComputeLinearProfile);
+    ASSERT_NE(joint, nullptr);
+    ASSERT_NE(reference, nullptr);
+    testing::ApplyLiquidViscosity(*joint->fixture, 1e-12);
+    for (JointRun* run : {joint.get(), reference.get()}) {
+      ApplyDivergentStart(*run);
+      ASSERT_TRUE(testing::ApplyStepStart(*run->fixture, nullptr).has_value());
+    }
+    const std::expected<ViscosityResult, ViscosityFailure> joint_result = SolveViscosityAndPressure(
+        joint->fixture->ToViscosityInputs(),
+        kDefaultSettings,
+        nullptr,
+        joint->fixture->buffers(),
+        joint->solved->arrays
+    );
+    ASSERT_TRUE(joint_result.has_value()) << "error " << static_cast<int>(joint_result.error().error);
+    const std::expected<pressure::SolveResult, pressure::PressureFailure> reference_result = pressure::SolvePressure(
+        reference->fixture->scene->equations,
+        stop_rule,
+        nullptr,
+        reference->solved->arrays,
+        reference->fixture->pressure_buffers()
+    );
+    ASSERT_TRUE(reference_result.has_value()) << "error " << static_cast<int>(reference_result.error().error);
+    double largest_velocity_difference = 0.0;
+    for (std::size_t place = 0; place < ComputeFacePlaceCount(*joint->fixture); ++place) {
+      largest_velocity_difference = std::max(
+          largest_velocity_difference,
+          std::abs(
+              joint->solved->arrays.velocity_after_pressure->data()[place]
+              - reference->solved->arrays.velocity_after_pressure->data()[place]
+          )
+      );
+    }
+    double largest_pressure_difference = 0.0;
+    for (std::size_t place = 0; place < ComputeCellPlaceCount(*joint->fixture); ++place) {
+      largest_pressure_difference = std::max(
+          largest_pressure_difference,
+          std::abs(joint->solved->arrays.pressure->data()[place] - reference->solved->arrays.pressure->data()[place])
+      );
+    }
+    std::cout << "nearly inviscid, layout " << static_cast<int>(layout) << ": "
+              << joint_result->pressure_iteration_count << " outer iterations, " << joint_result->velocity_solve_count
+              << " inner solves, " << joint_result->velocity_iteration_count << " inner iterations (SolvePressure "
+              << reference_result->iteration_count << " iterations); largest difference " << largest_velocity_difference
+              << " m/s (bound " << velocity_bound << "), " << largest_pressure_difference << " Pa (bound "
+              << pressure_bound << ")\n";
+    EXPECT_GT(joint_result->pressure_iteration_count, 0);
+    EXPECT_LE(joint_result->flow_imbalance.max_volume_error_rate, stop_rule.max_volume_error_rate);
+    EXPECT_LE(reference_result->report.max_volume_error_rate, stop_rule.max_volume_error_rate);
+    EXPECT_LT(largest_velocity_difference, velocity_bound);
+    EXPECT_LT(largest_pressure_difference, pressure_bound);
   }
 }
 
@@ -432,7 +640,8 @@ void CheckRigidRotationIsKept(SceneLayout layout, Vec3 axis) {
   }
   ASSERT_GT(largest_speed, 0.1);
   std::cout << "rigid rotation, layout " << static_cast<int>(layout) << ": largest velocity error " << largest_error
-            << " m/s of " << largest_speed << " m/s, " << (*results)[0].pressure_iteration_count << " outer\n";
+            << " m/s of " << largest_speed << " m/s\n";
+  PrintCounts("rigid rotation", *results);
   EXPECT_LT(largest_error, 1e-9 * largest_speed);
 }
 
@@ -460,12 +669,7 @@ TEST(JointSolve, OuterCountProbe) {
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
     ASSERT_TRUE(results.has_value()) << "error " << static_cast<int>(results.error().error);
     const ViscosityResult& result = (*results)[0];
-    PrintProbe(
-        "syrup column n 8 x 8 x 16",
-        ToStepCounts(result),
-        elapsed.count(),
-        ComputeLiquidCellCount(*run->fixture)
-    );
+    PrintProbe("syrup column n 8 x 8 x 16", result, elapsed.count(), ComputeLiquidCellCount(*run->fixture));
     EXPECT_LT(result.pressure_iteration_count, kDefaultSettings.max_pressure_iterations);
   }
   {
@@ -481,7 +685,7 @@ TEST(JointSolve, OuterCountProbe) {
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
     ASSERT_TRUE(results.has_value()) << "error " << static_cast<int>(results.error().error);
     const ViscosityResult& result = (*results)[0];
-    PrintProbe("closed box n 20 w 0.005", ToStepCounts(result), elapsed.count(), ComputeLiquidCellCount(*run->fixture));
+    PrintProbe("closed box n 20 w 0.005", result, elapsed.count(), ComputeLiquidCellCount(*run->fixture));
     EXPECT_LT(result.pressure_iteration_count, kDefaultSettings.max_pressure_iterations);
   }
 }

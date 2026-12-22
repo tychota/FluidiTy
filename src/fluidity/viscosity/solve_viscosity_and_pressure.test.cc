@@ -227,6 +227,32 @@ TEST(SolveViscosityAndPressure, BlockingFacesSpanWrongSize_IsBadInput) {
   EXPECT_TRUE(IsEveryOutputTheSentinel(*run));
 }
 
+TEST(SolveViscosityAndPressure, EquationsWithACoupledTerm_AreBadInput) {
+  const std::unique_ptr<JointRun> run = BuildChannelRun();
+  ASSERT_NE(run, nullptr);
+  // Copies of the channel's equations that hold one coupled term the rate points do not hold yet: a sealed gas blob, a
+  // free solid push, the motion of a free solid before pressure.
+  const std::array<pressure::FreeSolidPush, 1> one_push{};
+  const std::array<double, 1> one_motion{};
+  pressure::PressureEquations with_blob = run->fixture->scene->equations;
+  with_blob.sealed_gas_blob_count = 1;
+  pressure::PressureEquations with_push = run->fixture->scene->equations;
+  with_push.free_solid_pushes = std::span<const pressure::FreeSolidPush>(one_push);
+  pressure::PressureEquations with_motion = run->fixture->scene->equations;
+  with_motion.free_solid_motion_before_pressure = std::span<const double>(one_motion);
+  for (const pressure::PressureEquations* equations : {&with_blob, &with_push, &with_motion}) {
+    ViscosityInputs inputs = run->fixture->ToViscosityInputs();
+    inputs.pressure_equations = equations;
+    ApplySentinels(*run);
+    const std::expected<ViscosityResult, ViscosityFailure> result =
+        SolveViscosityAndPressure(inputs, kDefaultSettings, nullptr, run->fixture->buffers(), run->solved->arrays);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().error, ViscosityError::kBadInput);
+    EXPECT_EQ(run->solved->arrays.step_try, 0U);
+    EXPECT_TRUE(IsEveryOutputTheSentinel(*run));
+  }
+}
+
 TEST(SolveViscosityAndPressure, FaceInertiaInTheInputs_IsBadInput) {
   const std::unique_ptr<JointRun> run = BuildChannelRun();
   ASSERT_NE(run, nullptr);
