@@ -10,7 +10,11 @@
 //   or missing (rule M). One missing face is replaced by the solid that lies on the plane between the two faces (rule
 //   (a), or the material stick); two missing faces, and a missing face with no solid, go to rule (b): another pair of
 //   faces, both read, takes its place (see Rule (b) below), and the result holds no solid. When rule (b) finds no pair
-//   the derivative contributes nothing: coefficient 0, no solid, no replacement pair, and no failure.
+//   the derivative has no face pair: the result is flagged has_no_face_pair, with no coefficient, no solid and no
+//   replacement pair, and it is no failure. An edge with such a derivative, either one, makes no rate point at all
+//   (half of the shear would read as the whole, and a rigid rotation would show a rate): the reference
+//   reports it as the flag, and ComputeIsEdgeWithoutRatePoint and BuildRatePointSetsReferenceOfScene give the edge and
+//   the list that drops it.
 //   Rule M gives each face one class, the first test that holds, in this order: no face place (beyond the grid), a near
 //   material face, in or on a free solid, then the read test (solved, or a solid-flow face), then not read. A face is
 //   solved when the pressure connection of its place has inertia (a liquid end and a not closed piece) and the piece is
@@ -75,10 +79,11 @@
 //   and high. The squared offset is the sum of the squares of the three differences, in cells, between the cell of the
 //   pair's lower face and the cell of the nominal pair's lower face (main 1033-1036). The smallest wins (main 1037,
 //   strictly smaller). No pair: main fails (1169-1174, reached for a positive weight); the rebuild does not. The
-//   derivative then contributes nothing, as the stress-free condition at a free surface, a grid end with no solid, a
-//   size change one cell away and a layer of liquid one cell thick on a solid: no coefficient, no solid, no replacement
-//   pair, and no failure. The coefficient of each face of a pair that is found is -/+ 0.5 / h (main 1093, applied at
-//   1184), minus on the lower face.
+//   derivative then has no face pair, at a free surface, a grid end with no solid, a size change one cell away and a
+//   layer of liquid one cell thick on a solid: the result is flagged has_no_face_pair, with no coefficient, no solid,
+//   no replacement pair, and no failure, and the edge makes no rate point (main makes none there either: its owner
+//   loop, 1123-1128, skips it). The coefficient of each face of a pair that is found is -/+ 0.5 / h (main 1093, applied
+//   at 1184), minus on the lower face.
 //
 // Words:
 //   pair           the two faces of axis a, one cell width apart along b, that an edge derivative reads; the lower
@@ -90,7 +95,8 @@
 //   corner number  0 to 3, the quarter of the edge's lowest cell: bit 0 is the high side of the first axis of the
 //                  plane of the edge, bit 1 the high side of the second axis (x before y before z)
 // Owns:    EdgeRuleSolid, EdgeRuleScene, EdgeRuleSceneData, FaceClass, EdgeRuleResult, RateEdge, EdgeRuleVariant,
-//          EdgePair, FindEdgePair, ComputeFaceClass, ComputeEdgeRuleResult, ComputeReadFaces, CheckEdgeRules,
+//          EdgePair, FindEdgePair, ComputeFaceClass, ComputeEdgeRuleResult, ComputeIsEdgeWithoutRatePoint,
+//          BuildRatePointSetsReferenceOfScene, ComputeReadFaces, CheckEdgeRules,
 //          ComputeAreSolidPlanesOffCellPlanes, ComputeIsAnyCellCrossedBySolid, FindNearFacesInLayer,
 //          BuildEdgeRuleScene, RandomGridBox, BuildRandomGridEdgeRuleScene, HandSceneSettings, BuildHandEdgeRuleScene,
 //          EdgeRuleCase, ReadEdgeRuleCases, BuildNamedEdgeRuleScene, ComputeOffTableCaseCount
@@ -175,7 +181,8 @@ enum class FaceClass : std::uint8_t {
 // smaller coordinate along the axis the pair differentiates along), the faces of the differentiated velocity; kNoIndex
 // both when the result is not rule (b). Rule (b) leaves solid_index -1, stick_distance 0, coefficient 0 and velocity
 // zero; the faces carry -/+ 0.5 / h (minus on the lower face), which is not stored. A derivative with no usable pair of
-// rule (b) is the same with replacement_faces both kNoIndex: it contributes nothing and is not a failure.
+// rule (b) is the same with replacement_faces both kNoIndex and has_no_face_pair true: the edge makes no rate point (a
+// result flag, not a FaceClass: the classes stay those of the nominal pair) and it is not a failure.
 struct EdgeRuleResult {
   std::array<FaceClass, 2> face_class = {FaceClass::kSolved, FaceClass::kSolved};  // Lower face, upper face.
   int solid_index = -1;
@@ -186,6 +193,7 @@ struct EdgeRuleResult {
       grid::FacePlaceIndex{.value = grid::kNoIndex},
       grid::FacePlaceIndex{.value = grid::kNoIndex},
   };
+  bool has_no_face_pair = false;  // Rule (b) found no pair: this derivative, and so the edge, makes no rate point.
 };
 
 // An edge as the build makes it once: the lowest touching same-size cell (liquid or not, design 06 D5 step 3), the axis
@@ -203,7 +211,7 @@ struct EdgeRuleVariant {
   bool cylinder_cap_slides = false;  // The flat ends of a cylinder are no candidates, as for a free-slip solid.
   bool nearest_solid_from_q = false;  // The solid nearest Q, whatever its faces (decision 46 rejects it).
   bool extent_without_tolerance = false;  // Q must lie inside the exact extent, with no widening.
-  bool fail_on_no_pair = false;  // A derivative with no pair fails with kNoFacePairForShear instead of contributing 0.
+  bool fail_on_no_pair = false;  // A derivative with no pair fails with kNoFacePairForShear instead of the flag.
 };
 
 // The two faces of one edge derivative, where they meet and how far apart they are.
@@ -246,10 +254,18 @@ FaceClass ComputeFaceClass(
 //   missing, or one missing with no solid) searches the replacement pair.
 // Fails: kBadInput as FindEdgePair says (the edge is no edge point);
 //   kLiquidAtEdgeNotConnected when the wet quarters around the edge do not connect through open connections.
-//   Never kNoFacePairForShear: when rule (b) applies and no candidate pair exists the result is a success that
-//   contributes nothing (the header's Rule (b)), unless `variant.fail_on_no_pair`.
+//   Never kNoFacePairForShear: when rule (b) applies and no candidate pair exists the result is a success with
+//   has_no_face_pair true (the header's Rule (b)), unless `variant.fail_on_no_pair`.
 std::expected<EdgeRuleResult, ViscosityFailure>
 ComputeEdgeRuleResult(const EdgeRuleScene& scene, const RateEdge& edge, Axis derivative, EdgeRuleVariant variant = {});
+
+// Whether `edge` makes no rate point: either of its two derivatives has no face pair (has_no_face_pair). An edge whose
+// derivative fails (kBadInput, kLiquidAtEdgeNotConnected) is not dropped: the build fails there. Reads the scene only.
+bool ComputeIsEdgeWithoutRatePoint(const EdgeRuleScene& scene, const RateEdge& edge);
+
+// The rate points of the scene's geometry (BuildRatePointSetsReference), without the edge points of the edges for which
+// ComputeIsEdgeWithoutRatePoint is true: the set a builder must make.
+std::vector<RatePointReference> BuildRatePointSetsReferenceOfScene(const EdgeRuleScene& scene);
 
 // Lists the faces of `axis` that a fitted point of `cell` may read: the candidates of the cell's centre
 // (BuildNearbyFacePositionsReference, in its order) that rule M reads, solved faces and solid-flow faces. A missing
@@ -258,10 +274,11 @@ ComputeEdgeRuleResult(const EdgeRuleScene& scene, const RateEdge& edge, Axis der
 std::vector<grid::FacePlaceIndex> ComputeReadFaces(const EdgeRuleScene& scene, grid::CellId cell, Axis axis);
 
 // Calls `build_result_of` for both derivatives of every same-size edge that has an edge shear point (the edges of
-// BuildRatePointSetsReference) and compares it with ComputeEdgeRuleResult: both give the same status (the same
-// ViscosityError), or both give a result with equal face classes, solid index, stick distance and replacement faces and
-// a coefficient and velocity within 1e-14 relative (and 1e-300 absolute). Returns the first disagreement as text with
-// the edge (size level and cell coordinates), the derivative and both answers. Void when every edge agrees.
+// BuildRatePointSetsReference, none dropped: the derivatives with no pair are compared too) and compares it with
+// ComputeEdgeRuleResult: both give the same status (the same ViscosityError), or both give a result with equal face
+// classes, solid index, stick distance, replacement faces and has_no_face_pair, and a coefficient and velocity within
+// 1e-14 relative (and 1e-300 absolute). Returns the first disagreement as text with the edge (size level and cell
+// coordinates), the derivative and both answers. Void when every edge agrees.
 std::expected<void, std::string> CheckEdgeRules(
     const EdgeRuleScene& scene,
     const std::function<std::expected<EdgeRuleResult, ViscosityFailure>(RateEdge, Axis)>& build_result_of
@@ -373,7 +390,8 @@ struct EdgeRuleCase {
 //   name scene size_level x y z edge_axis corner derivative class_low class_high solid d coefficient vx vy vz status
 //   pair
 // with the axes and the classes as words (X Y Z; solved, solid_flow, no_place, near_material, in_free_solid,
-// not_read), `status` one of ok, not_connected (kLiquidAtEdgeNotConnected), and `pair`
+// not_read), `status` one of ok, not_connected (kLiquidAtEdgeNotConnected), no_pair (a result with has_no_face_pair:
+// the edge makes no rate point; the classes and numbers are compared), and `pair`
 // the cell of the replacement pair's lower face as x,y,z (no spaces) or `-` for none. For a status the classes and the
 // numbers are ignored. Fails with the line number and the problem.
 std::expected<std::vector<EdgeRuleCase>, std::string> ReadEdgeRuleCases(const std::string& path);

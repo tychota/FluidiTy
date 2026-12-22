@@ -18,7 +18,9 @@
 //   coefficients -/+ 0.5 / cell width. Each face of the pair is read or missing (rule M). A pair with one missing face
 //   takes the solid whose face lies on the plane between the two faces (rule (a), the liquid sticks or slips by
 //   Navier's condition); a pair with two missing faces, or with no solid there, takes the nearest pair of read faces
-//   that shares an open connection with the edge (rule (b)), or nothing. A read face that is closed, a solid-flow
+//   that shares an open connection with the edge (rule (b)). When rule (b) finds none for either derivative, the edge
+//   makes no rate point at all: half a shear is no shear, and a rigid rotation would read half of du_z/dx there. A
+//   read face that is closed, a solid-flow
 //   face, is given: its velocity is the solid's flow through it, so it adds to rate_from_solids and its stored
 //   coefficient is 0.
 //   The weight of an edge point reads the viscosity of its four cells. A cell of the range has it in cell_viscosity; a
@@ -36,16 +38,16 @@
 // Owns:    RatePointItemResult, CellViscosityResult, ComputeViscosityOfIngredients, ComputeCellViscosity,
 //          ComputeStretchCoefficientCount, StretchPieceValues, ComputeStretchPieceValues, StretchPointOutputs,
 //          BuildStretchPointsOfCell, EdgeShearInputs, EdgeFaceClass, ComputeEdgeFaceClass, EdgeFrame, FindEdgeFrame,
-//          ComputeIsEdgeConnected, EdgeDerivativeResult, ComputeEdgeDerivative, EdgeShearPoint, BuildEdgeShearPoint,
-//          kMaxEdgeShearPointsPerCell, CellShearPoints, BuildShearPointsOfCell, CellAmountsOnProcessor,
-//          kEdgeAxisAlignmentTolerance, WorldAxisOfColumn, FindWorldAxisOfColumn, SolidFacePlane, ReadAxesColumn,
-//          ReadHalfSize, ComputeSolidFacePlaneCount, FindAxisAlignedFacePlane, FindBoxFacePlane,
-//          FindDomainBoxFacePlane, FindSolidFacePlane, ComputeIsInsideSolidFaceExtent, FindStickSolid, FindEdgeAxis,
-//          FindEdgeCellViscosity, ComputeIsEdgeFaceClosed, ComputeIsEdgeFaceRead, ComputeWithCoordAlongAxis,
-//          ReadCoordAlongAxis, ComputeMovedCoord, FindActiveCellAtCoord, FindFaceAtCoord, ToEdgeCellCoord,
-//          ComputeQuarterVolume, ComputeIsEdgeCellCrossed, ComputeIsOpenConnection, ComputeSquaredCellOffset,
-//          ReplacementPairSearch, ApplyBetterReplacementPair, FindReplacementPair, kMaxEdgeShearCoefficients,
-//          EdgeShearTerms, ApplyFaceTerm, ApplyDerivativeTerms
+//          ComputeIsEdgeConnected, EdgeDerivativeResult, ComputeHasNoFacePair, ComputeEdgeDerivative, EdgeShearPoint,
+//          BuildEdgeShearPoint, kMaxEdgeShearPointsPerCell, CellShearPoints, BuildShearPointsOfCell,
+//          CellAmountsOnProcessor, kEdgeAxisAlignmentTolerance, WorldAxisOfColumn, FindWorldAxisOfColumn,
+//          SolidFacePlane, ReadAxesColumn, ReadHalfSize, ComputeSolidFacePlaneCount, FindAxisAlignedFacePlane,
+//          FindBoxFacePlane, FindDomainBoxFacePlane, FindSolidFacePlane, ComputeIsInsideSolidFaceExtent,
+//          FindStickSolid, FindEdgeAxis, FindEdgeCellViscosity, ComputeIsEdgeFaceClosed, ComputeIsEdgeFaceRead,
+//          ComputeWithCoordAlongAxis, ReadCoordAlongAxis, ComputeMovedCoord, FindActiveCellAtCoord, FindFaceAtCoord,
+//          ToEdgeCellCoord, ComputeQuarterVolume, ComputeIsEdgeCellCrossed, ComputeIsOpenConnection,
+//          ComputeSquaredCellOffset, ReplacementPairSearch, ApplyBetterReplacementPair, FindReplacementPair,
+//          kMaxEdgeShearCoefficients, EdgeShearTerms, ApplyFaceTerm, ApplyDerivativeTerms
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h),
 //          GridTables, FindCellLow, ToCellId, ToAxis, FindCellPlace, FindFacePlace, ComputeFaceArea,
 //          ComputeFacePosition, ComputeCellCenter, ComputeCellWidth (grid/grid_tables.h), FindFacePieces,
@@ -1035,6 +1037,14 @@ FLUIDITY_CPU_AND_GPU inline bool FindReplacementPair(
   return search.is_found;
 }
 
+// Whether `result` is a derivative with no usable pair of faces: some face of the nominal pair is missing, no solid
+// of rule (a) stands in for it and rule (b) found no replacement pair.
+FLUIDITY_CPU_AND_GPU inline bool ComputeHasNoFacePair(const EdgeDerivativeResult& result) {
+  const bool is_nominal_pair_read =
+      ComputeIsEdgeFaceRead(result.face_class[0]) && ComputeIsEdgeFaceRead(result.face_class[1]);
+  return !is_nominal_pair_read && result.solid_index < 0 && result.replacement_faces[0].value == grid::kNoIndex;
+}
+
 // Computes the class of each face of the pair, and the solid, distance, coefficient and velocity of rule (a) or the
 // replacement pair of rule (b), for the derivative of the velocity component along `derivative_axis` at `frame`.
 //
@@ -1042,8 +1052,9 @@ FLUIDITY_CPU_AND_GPU inline bool FindReplacementPair(
 //   along the other axis of the plane of the edge, `along_axis`; its midpoint Q is on the plane between them, at the
 //   owner's centre along the edge. Both faces read: the nominal pair stands. Both missing: rule (b). One missing: rule
 //   (a) with the solid that has a face on the plane through Q whose normal points from the missing face to the read
-//   one, at d = h / 2; with no such solid, rule (b). A derivative with no pair of rule (b) contributes nothing: the
-//   result keeps its classes, solid_index -1 and kNoIndex replacement faces.
+//   one, at d = h / 2; with no such solid, rule (b). A derivative with no pair of rule (b) keeps its classes,
+//   solid_index -1 and kNoIndex replacement faces (ComputeHasNoFacePair), and BuildEdgeShearPoint then makes no point
+//   for the edge.
 // Requires: `frame` is an edge point (FindEdgeFrame) whose wet quarters connect (ComputeIsEdgeConnected);
 //   `derivative_axis` is one of the two axes of the plane of the edge.
 FLUIDITY_CPU_AND_GPU inline EdgeDerivativeResult
@@ -1141,7 +1152,8 @@ FLUIDITY_CPU_AND_GPU inline void ApplyFaceTerm(
 // Adds what one derivative reads to `terms`, in the order lower face, upper face, then the solid's term: both read, the
 // nominal pair with -/+ 0.5 / h; one read and a solid, the read face with the rule (a) coefficient and, in
 // rate_from_solids, minus that coefficient times the solid's velocity along `derivative_axis` at Q; else the
-// replacement pair of rule (b) with -/+ 0.5 / h, when there is one.
+// replacement pair of rule (b) with -/+ 0.5 / h. A derivative with no pair (ComputeHasNoFacePair) adds nothing; the
+// caller makes no edge point of it.
 FLUIDITY_CPU_AND_GPU inline void ApplyDerivativeTerms(
     const EdgeShearInputs& inputs,
     double cell_width,
@@ -1175,8 +1187,9 @@ FLUIDITY_CPU_AND_GPU inline void ApplyDerivativeTerms(
 // Method: FindEdgeFrame says whether the edge is an edge point built by this cell. Then the wet quarters must connect
 //   (ComputeIsEdgeConnected), else the item is kLiquidAtEdgeNotConnected. The derivative of the velocity along the
 //   first axis, then the one along the second axis, is ComputeEdgeDerivative, and ApplyDerivativeTerms gathers its
-//   coefficients and its part of rate_from_solids. The coefficients are by ascending face place. A point with no
-//   coefficient (both derivatives found no pair) is no rate point. The weight is the edge frame's.
+//   coefficients and its part of rate_from_solids. The coefficients are by ascending face place. When either
+//   derivative has no pair (ComputeHasNoFacePair) the edge is no rate point, is_made false and no failure. The weight
+//   is the edge frame's.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, the weight in kg m2/s.
 // Fails: kLiquidAtEdgeNotConnected  the wet quarters do not connect through open connections (is_made false)
 //        kBadInput, kNotFinite      the viscosity of a border cell fails (FindEdgeCellViscosity; item.cell_place the
@@ -1202,14 +1215,14 @@ FLUIDITY_CPU_AND_GPU inline EdgeShearPoint BuildEdgeShearPoint(
     result.item.error = ViscosityError::kLiquidAtEdgeNotConnected;
     return result;
   }
-  EdgeShearTerms terms;
   const EdgeDerivativeResult first_result = ComputeEdgeDerivative(inputs, frame, first_axis);
-  ApplyDerivativeTerms(inputs, frame.cell_width, first_axis, first_result, terms);
   const EdgeDerivativeResult second_result = ComputeEdgeDerivative(inputs, frame, second_axis);
-  ApplyDerivativeTerms(inputs, frame.cell_width, second_axis, second_result, terms);
-  if (terms.entry_count == 0) {
+  if (ComputeHasNoFacePair(first_result) || ComputeHasNoFacePair(second_result)) {
     return result;
   }
+  EdgeShearTerms terms;
+  ApplyDerivativeTerms(inputs, frame.cell_width, first_axis, first_result, terms);
+  ApplyDerivativeTerms(inputs, frame.cell_width, second_axis, second_result, terms);
   double nonfinite_value = frame.weight;
   bool is_every_value_finite = math::IsFinite(frame.weight) && math::IsFinite(terms.rate_from_solids);
   if (!math::IsFinite(terms.rate_from_solids)) {

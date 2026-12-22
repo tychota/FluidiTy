@@ -25,6 +25,7 @@
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/testing/nearby_face_positions_reference.h"
+#include "fluidity/viscosity/testing/rate_point_sets_reference.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_error.h"
 
@@ -38,13 +39,15 @@ namespace {
 // A solid that stays where it is.
 constexpr contact::SolidMotion kNoMotion = {};
 
-// Whether two results are the same: the same classes, solid, distance, coefficient, velocity and replacement pair.
+// Whether two results are the same: the same classes, solid, distance, coefficient, velocity, replacement pair and
+// has_no_face_pair.
 bool ComputeAreSameResult(const EdgeRuleResult& first, const EdgeRuleResult& second) {
   return first.face_class == second.face_class && first.solid_index == second.solid_index
       && first.stick_distance == second.stick_distance && first.coefficient == second.coefficient
       && first.velocity.x == second.velocity.x && first.velocity.y == second.velocity.y
       && first.velocity.z == second.velocity.z && first.replacement_faces[0].value == second.replacement_faces[0].value
-      && first.replacement_faces[1].value == second.replacement_faces[1].value;
+      && first.replacement_faces[1].value == second.replacement_faces[1].value
+      && first.has_no_face_pair == second.has_no_face_pair;
 }
 
 // How many cases of `scene_names` give another answer than the table when the reference follows `variant`.
@@ -112,21 +115,21 @@ TEST(EdgeRulesReference, AirFaceWithTwoPairsAtTheSameOffset_TakesTheLowerFacePla
   EXPECT_EQ(ComputeCaseCountOffTable({"air_face_tie"}, {}), 0);
 }
 
-// The four derivatives with no usable pair: each is a result with no coefficient, no solid and no replacement pair,
-// not a failure (the table gives them as `ok` with solid -1, d 0, coefficient 0).
-TEST(EdgeRulesReference, LayerOneCellThickOnABox_ContributesNothing) {
+// The four derivatives with no usable pair: each is a result flagged has_no_face_pair, with no coefficient, no solid
+// and no replacement pair, not a failure (the table gives them as `no_pair` with solid -1, d 0, coefficient 0).
+TEST(EdgeRulesReference, LayerOneCellThickOnABox_MakesNoRatePoint) {
   EXPECT_EQ(ComputeCaseCountOffTable({"air_face_on_box"}, {}), 0);
 }
 
-TEST(EdgeRulesReference, EdgeWetOnlyInCellsWhoseCentreIsInAir_ContributesNothing) {
+TEST(EdgeRulesReference, EdgeWetOnlyInCellsWhoseCentreIsInAir_MakesNoRatePoint) {
   EXPECT_EQ(ComputeCaseCountOffTable({"air_film"}, {}), 0);
 }
 
-TEST(EdgeRulesReference, GridEndWithNoSolid_ContributesNothing) {
+TEST(EdgeRulesReference, GridEndWithNoSolid_MakesNoRatePoint) {
   EXPECT_EQ(ComputeCaseCountOffTable({"one_layer_open"}, {}), 0);
 }
 
-TEST(EdgeRulesReference, SizeChangeOneCellAway_ContributesNothing) {
+TEST(EdgeRulesReference, SizeChangeOneCellAway_MakesNoRatePoint) {
   EXPECT_EQ(ComputeCaseCountOffTable({"block_size_change"}, {}), 0);
 }
 
@@ -139,6 +142,66 @@ TEST(EdgeRulesReference, FailOnNoPair_FailsEachOfTheFourCases) {
   EXPECT_EQ(ComputeCaseCountOffTable({"air_film"}, variant), 1);
   EXPECT_EQ(ComputeCaseCountOffTable({"one_layer_open"}, variant), 1);
   EXPECT_EQ(ComputeCaseCountOffTable({"block_size_change"}, variant), 1);
+}
+
+// The edge shear points of a list.
+std::size_t ComputeEdgePointCount(const std::vector<RatePointReference>& points) {
+  return static_cast<std::size_t>(std::ranges::count_if(points, [](const RatePointReference& point) {
+    return point.kind == RatePointKind::kEdgeShear;
+  }));
+}
+
+// The XY shear points of a list: the edges along Z.
+std::size_t ComputeAlongZEdgePointCount(const std::vector<RatePointReference>& points) {
+  return static_cast<std::size_t>(std::ranges::count_if(points, [](const RatePointReference& point) {
+    return point.kind == RatePointKind::kEdgeShear && point.first_axis == Axis::kX && point.second_axis == Axis::kY;
+  }));
+}
+
+// The edge of the table's case `open_layer_u_x`: along Y at x 0.2, z 0 of cell {1,1,0}, corner 1. Its derivative of u_x
+// has no face pair; its derivative of u_z reads both nominal faces.
+constexpr RateEdge kOpenLayerEdge = {
+    .lowest_cell = grid::ToCellId(grid::SizeLevel{0}, {.x = 1, .y = 1, .z = 0}),
+    .edge_axis = Axis::kY,
+    .corner_number = 1,
+};
+
+TEST(EdgeRulesReference, EdgeWithOneDerivativeThatHasNoPair_MakesNoRatePoint) {
+  const std::unique_ptr<EdgeRuleSceneData> data = BuildNamedEdgeRuleScene("one_layer_open");
+  ASSERT_NE(data, nullptr);
+  const EdgeRuleScene scene = data->Scene();
+  const std::expected<EdgeRuleResult, ViscosityFailure> of_x = ComputeEdgeRuleResult(scene, kOpenLayerEdge, Axis::kX);
+  const std::expected<EdgeRuleResult, ViscosityFailure> of_z = ComputeEdgeRuleResult(scene, kOpenLayerEdge, Axis::kZ);
+  ASSERT_TRUE(of_x.has_value());
+  ASSERT_TRUE(of_z.has_value());
+  EXPECT_TRUE(of_x->has_no_face_pair);
+  EXPECT_FALSE(of_z->has_no_face_pair);
+  EXPECT_TRUE(ComputeIsEdgeWithoutRatePoint(scene, kOpenLayerEdge));
+}
+
+TEST(EdgeRulesReference, EdgeWithAPairForBothDerivatives_MakesARatePoint) {
+  const std::unique_ptr<EdgeRuleSceneData> data = BuildNamedEdgeRuleScene("channel_n4");
+  ASSERT_NE(data, nullptr);
+  const grid::CellId interior_cell = grid::ToCellId(grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 0});
+  EXPECT_FALSE(ComputeIsEdgeWithoutRatePoint(
+      data->Scene(),
+      {.lowest_cell = interior_cell, .edge_axis = Axis::kY, .corner_number = 1}
+  ));
+}
+
+TEST(EdgeRulesReference, SetsOfALayerOfOneCell_DropTheEdgesWithoutAPair) {
+  // The layer of 4 x 4 x 1 cells open above and below has 105 edges that are edge points: 40 along X, 40 along Y and 25
+  // along Z. Along X and Y, the derivative of the component across the plane of the edge has one missing face and no
+  // solid, and no cell beyond the layer to give a pair: those 80 edges make no rate point. The 25 edges along Z
+  // differentiate within the layer and keep theirs.
+  const std::unique_ptr<EdgeRuleSceneData> data = BuildNamedEdgeRuleScene("one_layer_open");
+  ASSERT_NE(data, nullptr);
+  const EdgeRuleScene scene = data->Scene();
+  const std::vector<RatePointReference> from_geometry = BuildRatePointSetsReference(scene.rate_point_geometry);
+  const std::vector<RatePointReference> of_scene = BuildRatePointSetsReferenceOfScene(scene);
+  EXPECT_EQ(ComputeEdgePointCount(from_geometry), 105U) << "edge points from geometry alone";
+  EXPECT_EQ(ComputeEdgePointCount(of_scene), 25U) << "edge points of the scene";
+  EXPECT_EQ(ComputeAlongZEdgePointCount(of_scene), 25U) << "edge points along Z of the scene";
 }
 
 TEST(EdgeRulesReference, WetQuartersThatMeetOnlyAtTheEdge_AreNotConnected) {
@@ -324,6 +387,17 @@ TEST(EdgeRulesReference, CheckEdgeRules_RejectsAPairThatIsNotTheReferences) {
   });
   EXPECT_NE(disagreement.find("replacement faces"), std::string::npos) << disagreement;
   EXPECT_NE(disagreement.find("size level"), std::string::npos) << disagreement;
+}
+
+TEST(EdgeRulesReference, CheckEdgeRules_RejectsAFlagThatIsNotTheReferences) {
+  const std::string cleared = FindDisagreementWithChange("one_layer_open", [](auto answer) {
+    if (answer.has_value()) {
+      answer->has_no_face_pair = false;
+    }
+    return answer;
+  });
+  EXPECT_NE(cleared.find("reference gives"), std::string::npos) << cleared;
+  EXPECT_NE(cleared.find("no face pair"), std::string::npos) << cleared;
 }
 
 TEST(EdgeRulesReference, CheckEdgeRules_RejectsAMissingStatus) {

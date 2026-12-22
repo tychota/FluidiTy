@@ -211,6 +211,33 @@ TEST(BuildRatePointSetsReference, FullBoxOfOneSize_HasStretchPointsAndEveryEdgeO
   EXPECT_EQ(last_cell_edge[0].quarters, 0b1000);
 }
 
+// Whether a point is an XY shear point: an edge along Z.
+bool ComputeIsAlongZEdge(const RatePointReference& point) {
+  return point.kind == RatePointKind::kEdgeShear && point.first_axis == Axis::kX && point.second_axis == Axis::kY;
+}
+
+// The edge-rule reference's answer for an edge with a derivative that has no face pair comes in as a
+// function: the edge points it names are left out, asked once each, and no other point changes. Here it names the 18
+// edges along Z of the 2 x 2 x 2 box (the XY axis pair).
+TEST(BuildRatePointSetsReference, EdgesNamedByTheGivenAnswer_AreLeftOut) {
+  const std::unique_ptr<HandScene> scene = BuildBox(2);
+  ASSERT_NE(scene, nullptr);
+  const std::vector<RatePointReference> all = BuildRatePointSetsReference(scene->Geometry());
+  std::size_t asked_count = 0;
+  const auto ask_is_along_z = [&asked_count](const RatePointReference& point) {
+    ++asked_count;
+    return ComputeIsAlongZEdge(point);
+  };
+  const RatePointRule rule;
+  const std::vector<RatePointReference> kept =
+      BuildRatePointSetsReferenceWithoutEdges(scene->Geometry(), rule, ask_is_along_z);
+  EXPECT_EQ(asked_count, 54U);
+  EXPECT_EQ(ComputeKindCount(kept, RatePointKind::kEdgeShear), 54U - 18U);
+  EXPECT_EQ(ComputeKindCount(kept, RatePointKind::kStretch), ComputeKindCount(all, RatePointKind::kStretch));
+  EXPECT_EQ(ComputeKindCount(kept, RatePointKind::kFittedShear), 0U);
+  EXPECT_TRUE(std::ranges::none_of(kept, ComputeIsAlongZEdge));
+}
+
 TEST(BuildRatePointSetsReference, EmptyCell_HasNoStretchPointButStillOwnsItsEdges) {
   const std::unique_ptr<HandScene> scene = BuildBox(2);
   ASSERT_NE(scene, nullptr);

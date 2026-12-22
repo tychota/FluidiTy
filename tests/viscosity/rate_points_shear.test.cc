@@ -21,6 +21,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <string>
@@ -54,6 +55,7 @@
 #include "fluidity/viscosity/rate_point_steps.h"
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/testing/edge_rules_reference.h"
+#include "fluidity/viscosity/testing/rate_point_sets_reference.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
@@ -150,6 +152,7 @@ ComputeStepsResult(const StepsOfScene& steps, const EdgeRuleScene& scene, RateEd
   result.coefficient = derivative_result.coefficient;
   result.velocity = derivative_result.velocity;
   result.replacement_faces = {derivative_result.replacement_faces[0], derivative_result.replacement_faces[1]};
+  result.has_no_face_pair = ComputeHasNoFacePair(derivative_result);
   return result;
 }
 
@@ -686,6 +689,123 @@ TEST(RatePointsShear, LiquidBlockEveryOneBlockRange_GivesTheEdgePointsOfTheWhole
     }
     EXPECT_EQ(compared_point_count, 882U) << "empty cells " << has_empty_cells;
   }
+}
+
+// The velocity of a rigid rotation of 1 rad/s about the Z axis through the origin: omega x r.
+Vec3 ComputeRotationAboutZ(Vec3 position) {
+  return {.x = -position.y, .y = position.x, .z = 0.0};
+}
+
+// The velocity of a rigid rotation of 1 rad/s about the axis (1, 1, 1) / sqrt(3) through the origin: omega x r.
+Vec3 ComputeRotationAboutDiagonal(Vec3 position) {
+  constexpr double kInverseRootThree = std::numbers::inv_sqrt3;
+  return {
+      .x = kInverseRootThree * (position.z - position.y),
+      .y = kInverseRootThree * (position.x - position.z),
+      .z = kInverseRootThree * (position.y - position.x),
+  };
+}
+
+// Builds the rate points of the liquid block in air n 8 of `layout`, gives its face velocity the rigid rotation
+// `rotation`, and checks that every edge shear point reads rate 0 (1e-12 1/s). Returns the edge shear points checked.
+int CheckEdgePointsOfRotation(testing::SceneLayout layout, VelocityFunction rotation, const std::string& label) {
+  testing::LiquidBlockInAirSettings settings;
+  settings.layout = layout;
+  settings.n = 8;
+  const std::unique_ptr<Fixture> fixture = BuildFixture(settings);
+  if (fixture == nullptr) {
+    return -1;
+  }
+  const std::optional<RatePointsSnapshot> snapshot = BuildSnapshot(*fixture);
+  const std::optional<pressure::HeldFaceValues<double>> velocity =
+      BuildVelocityOfFunction(fixture->staggered_grid(), rotation);
+  if (!snapshot.has_value() || !velocity.has_value()) {
+    ADD_FAILURE() << label << ": the points or the velocity did not build";
+    return -1;
+  }
+  int edge_point_count = 0;
+  for (const DeformationRatePoint& point : snapshot->points) {
+    if (point.kind != RatePointKind::kEdgeShear) {
+      continue;
+    }
+    ++edge_point_count;
+    EXPECT_NEAR(ComputeRateOfPoint(*snapshot, point, velocity->values), 0.0, 1e-12)
+        << label << ": cell " << point.cell.value << " axes " << static_cast<int>(point.first_axis) << " "
+        << static_cast<int>(point.second_axis);
+  }
+  return edge_point_count;
+}
+
+TEST(RatePointsShear, LiquidBlockRigidRotation_GivesEveryEdgePointTheRateZero) {
+  // A rigid rotation has no deformation: every edge shear point built reads 0, on the one-size block and on the block
+  // with a size change, where an edge at the liquid surface across the change has a derivative with no face pair and
+  // makes no point (a point that read only the other derivative would read half of du_z/dx).
+  const std::array<std::pair<testing::SceneLayout, std::string>, 2> layouts = {
+      std::pair{testing::SceneLayout::kSameSize, std::string("same size")},
+      std::pair{testing::SceneLayout::kSizeChange, std::string("size change")},
+  };
+  for (const auto& [layout, layout_name] : layouts) {
+    const int about_z = CheckEdgePointsOfRotation(layout, ComputeRotationAboutZ, layout_name + " about Z");
+    const int about_diagonal =
+        CheckEdgePointsOfRotation(layout, ComputeRotationAboutDiagonal, layout_name + " about (1,1,1)");
+    EXPECT_GT(about_z, 0) << layout_name;
+    EXPECT_EQ(about_diagonal, about_z) << layout_name;
+  }
+}
+
+// The edge shear points of a list of rate points as sorted keys (cell id, first axis, second axis): an owner cell that
+// builds several edges of one axis pair repeats its key.
+std::vector<std::array<std::uint64_t, 3>> FindEdgePointKeys(const std::vector<DeformationRatePoint>& points) {
+  std::vector<std::array<std::uint64_t, 3>> keys;
+  for (const DeformationRatePoint& point : points) {
+    if (point.kind == RatePointKind::kEdgeShear) {
+      keys.push_back({
+          point.cell.value,
+          static_cast<std::uint64_t>(point.first_axis),
+          static_cast<std::uint64_t>(point.second_axis),
+      });
+    }
+  }
+  std::ranges::sort(keys);
+  return keys;
+}
+
+// The same keys for the points of the reference.
+std::vector<std::array<std::uint64_t, 3>> FindEdgePointKeys(const std::vector<RatePointReference>& points) {
+  std::vector<std::array<std::uint64_t, 3>> keys;
+  for (const RatePointReference& point : points) {
+    if (point.kind == RatePointKind::kEdgeShear) {
+      keys.push_back({
+          point.cell.value,
+          static_cast<std::uint64_t>(point.first_axis),
+          static_cast<std::uint64_t>(point.second_axis),
+      });
+    }
+  }
+  std::ranges::sort(keys);
+  return keys;
+}
+
+TEST(RatePointsShear, LiquidBlockWithASizeChange_MakesTheEdgePointsOfTheReferenceThatDropsNoPairEdges) {
+  // The edge points built are those of the reference that leaves out the edges with a derivative that has no face
+  // pair (BuildRatePointSetsReferenceOfScene), and fewer than the reference from geometry alone lists.
+  testing::LiquidBlockInAirSettings settings;
+  settings.layout = testing::SceneLayout::kSizeChange;
+  settings.n = 8;
+  const std::unique_ptr<Fixture> fixture = BuildFixture(settings);
+  ASSERT_NE(fixture, nullptr);
+  const std::optional<RatePointsSnapshot> snapshot = BuildSnapshot(*fixture);
+  ASSERT_TRUE(snapshot.has_value());
+  const std::unique_ptr<EdgeRuleSceneData> data = BuildEdgeRuleScene(*fixture->scene);
+  const std::vector<std::array<std::uint64_t, 3>> built = FindEdgePointKeys(snapshot->points);
+  const std::vector<std::array<std::uint64_t, 3>> expected =
+      FindEdgePointKeys(BuildRatePointSetsReferenceOfScene(data->Scene()));
+  const std::vector<std::array<std::uint64_t, 3>> from_geometry =
+      FindEdgePointKeys(BuildRatePointSetsReference(data->Scene().rate_point_geometry));
+  EXPECT_EQ(built, expected);
+  std::cout << "liquid block n 8 size change: " << built.size() << " edge points built, " << from_geometry.size()
+            << " from geometry alone\n";
+  EXPECT_LT(built.size(), from_geometry.size());
 }
 
 TEST(RatePointsShear, SpinningDrivenBox_EveryEdgeFollowsTheReference) {

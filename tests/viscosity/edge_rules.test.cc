@@ -5,8 +5,9 @@
 // Checks: every edge's two faces get one class, the same for a face seen from every edge that holds it; every rule (a)
 //   solid has a face through Q with d = h / 2 and exactly one read face; and the crossed-cell test of the rate points
 //   and the solid-plane test (design 06 5.7) agree at the box.
-//   A derivative with no usable pair of rule (b) contributes nothing and is no failure: the only status an edge gives
-//   is kLiquidAtEdgeNotConnected, and the output counts the derivatives with no pair.
+//   A derivative with no usable pair of rule (b) is flagged has_no_face_pair and is no failure: the only status an edge
+//   gives is kLiquidAtEdgeNotConnected. An edge with such a derivative, either one, makes no rate point;
+//   the output counts the derivatives with no pair and the edges that make no point.
 //   The hand cases of the table whose scenes build slowly (the cylinder scenes and the stretched closed-side layer, 46
 //   to 50 ms in debug) run here, not in the unit file (the 50 ms limit of a unit test).
 // Uses:    ComputeOffTableCaseCount, ComputeEdgeRuleResult, FindEdgePair, ComputeFaceClass, CheckEdgeRules,
@@ -64,7 +65,8 @@ struct Totals {
   std::size_t rule_a_count = 0;  // One face missing, a solid found.
   std::size_t no_solid_count = 0;  // One face missing, no solid: rule (b).
   std::size_t not_connected_count = 0;  // The edge answers kLiquidAtEdgeNotConnected.
-  std::size_t no_pair_count = 0;  // Rule (b) finds no pair: the derivative contributes nothing and is no failure.
+  std::size_t no_pair_count = 0;  // Rule (b) finds no pair: the derivative is flagged has_no_face_pair, no failure.
+  std::size_t no_point_edge_count = 0;  // Edges with a derivative that has no pair: they make no rate point.
   std::size_t solid_flow_face_count = 0;
   std::size_t no_place_count = 0;
 };
@@ -105,7 +107,7 @@ void CheckRuleASolid(
 }
 
 // Checks a rule (b) result: no solid, distance or coefficient, and a replacement pair of two faces that are read, or
-// no pair at all (the derivative contributes nothing).
+// no pair at all (the derivative is flagged has_no_face_pair).
 void CheckRuleBPair(
     const EdgeRuleScene& scene,
     const EdgePair& pair,
@@ -123,6 +125,13 @@ void CheckRuleBPair(
   EXPECT_TRUE(is_pair_read) << label << ": a replacement pair of two faces that are read";
 }
 
+// Checks that has_no_face_pair is set exactly for a rule (b) result with no replacement pair.
+void CheckFlagOfNoPair(const EdgeRuleResult& result, bool is_rule_b, const std::string& label) {
+  const bool is_pair_replaced = result.replacement_faces[0].value != grid::kNoIndex;
+  EXPECT_EQ(result.has_no_face_pair, is_rule_b && !is_pair_replaced)
+      << label << ": the flag of a derivative with no pair";
+}
+
 // What the classes of one pair say about the rule that gives its solid, coefficient and distance.
 void CheckSolidOfPair(
     const EdgeRuleScene& scene,
@@ -137,6 +146,7 @@ void CheckSolidOfPair(
   const bool is_both_missing = !is_lower_read && !is_upper_read;
   const bool is_rule_b = is_both_missing || (result.solid_index < 0 && is_lower_read != is_upper_read);
   EXPECT_TRUE(is_rule_b || !is_pair_replaced) << label << ": a pair replaced outside rule (b)";
+  CheckFlagOfNoPair(result, is_rule_b, label);
   totals.both_read_count += is_lower_read && is_upper_read ? 1 : 0;
   totals.both_missing_count += is_both_missing ? 1 : 0;
   totals.no_solid_count += is_rule_b && !is_both_missing ? 1 : 0;
@@ -190,7 +200,8 @@ void CheckDerivative(
     Axis derivative,
     const std::string& label,
     std::unordered_map<std::uint32_t, FaceClass>& class_of_face,
-    Totals& totals
+    Totals& totals,
+    bool& is_edge_without_point
 ) {
   const std::expected<EdgePair, ViscosityFailure> pair = FindEdgePair(scene, edge, derivative);
   const std::expected<EdgeRuleResult, ViscosityFailure> result = ComputeEdgeRuleResult(scene, edge, derivative);
@@ -205,6 +216,7 @@ void CheckDerivative(
     totals.no_place_count += result->face_class[face_number] == FaceClass::kMissingNoPlace ? 1 : 0;
   }
   CheckSolidOfPair(scene, *pair, *result, label, totals);
+  is_edge_without_point = is_edge_without_point || result->has_no_face_pair;
 }
 
 // Checks every derivative of every edge shear point of `scene` and adds to `totals`.
@@ -215,10 +227,12 @@ void CheckEveryEdge(const EdgeRuleScene& scene, const std::string& label, Totals
       continue;
     }
     ++totals.edge_count;
+    bool is_edge_without_point = false;
     for (const Axis derivative : {point.first_axis, point.second_axis}) {
       ++totals.derivative_count;
-      CheckDerivative(scene, ToRateEdge(point), derivative, label, class_of_face, totals);
+      CheckDerivative(scene, ToRateEdge(point), derivative, label, class_of_face, totals, is_edge_without_point);
     }
+    totals.no_point_edge_count += is_edge_without_point ? 1 : 0;
   }
 }
 
@@ -236,7 +250,8 @@ void WriteTotals(const std::string& label, const Totals& totals) {
             << " derivatives: " << totals.both_read_count << " both read, " << totals.rule_a_count << " rule (a), "
             << totals.no_solid_count << " one missing and no solid (rule (b)), " << totals.both_missing_count
             << " both missing (rule (b)); " << totals.not_connected_count << " not connected; " << totals.no_pair_count
-            << " derivatives with no pair (no failure); " << totals.solid_flow_face_count << " solid-flow faces, "
+            << " derivatives with no pair (no failure) on " << totals.no_point_edge_count
+            << " edges that make no rate point; " << totals.solid_flow_face_count << " solid-flow faces, "
             << totals.no_place_count << " faces with no place\n";
 }
 
@@ -310,6 +325,8 @@ TEST(EdgeRules, LiquidBlockWithAFixedBox_EveryEdgeFollowsTheRules) {
   CheckAgainstItself(data->Scene(), "liquid block n 8");
   WriteTotals("liquid block n 8", totals);
   EXPECT_GT(totals.rule_a_count, 0U);
+  EXPECT_EQ(totals.no_pair_count, 24U);
+  EXPECT_EQ(totals.no_point_edge_count, 24U);  // Each edge has one derivative with no pair: 294 - 24 points are made.
   EXPECT_FALSE(ComputeIsAnyCellCrossedBySolid(data->Scene()));
   const grid::GridFrame frame = (**built).pressure_scene->test_grid.grid.tables(RunOn::kCpu).frame;
   EXPECT_FALSE(ComputeAreSolidPlanesOffCellPlanes(frame, data->solids[1].shape));
@@ -326,10 +343,12 @@ RandomGridBox BuildShiftedBox(double shift) {
   };
 }
 
-// Checks that no edge failed and that some derivatives had no pair (the totals of the random grids hold some).
-void CheckNoFailureAndSomeWithNoPair(const Totals& totals) {
+// Checks that no edge failed and that the edges that make no rate point are the expected number (the random grids
+// hold some: a derivative with no pair, counted once for an edge whose two derivatives both have none).
+void CheckNoFailureAndNoPointEdges(const Totals& totals, std::size_t expected_no_point_edge_count) {
   EXPECT_EQ(totals.not_connected_count, 0U);
   EXPECT_GT(totals.no_pair_count, 0U);
+  EXPECT_EQ(totals.no_point_edge_count, expected_no_point_edge_count);
 }
 
 // Builds random grid `grid_number` with the box shifted by `shift`, checks every edge and the two plane tests, and
@@ -367,7 +386,8 @@ TEST(EdgeRules, RandomGridsWithABoxOnLatticePlanes_FollowTheRulesAndCrossNoCell)
   EXPECT_EQ(crossed_grid_count, 0U);
   EXPECT_GT(totals.rule_a_count, 0U);
   EXPECT_GT(totals.no_place_count, 0U);
-  CheckNoFailureAndSomeWithNoPair(totals);
+  // 181,838 edge shear points in the geometry alone, 170,119 of them made.
+  CheckNoFailureAndNoPointEdges(totals, 11719);
   const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
   std::cout << "random grids on planes: " << elapsed.count() << " s\n";
 }
@@ -384,7 +404,8 @@ TEST(EdgeRules, RandomGridsWithABoxOffTheLatticePlanes_FollowTheRulesAndCrossACe
   }
   WriteTotals("random grids, box 0.3 w off the planes", totals);
   EXPECT_EQ(crossed_grid_count, kCheckedGridCount);
-  CheckNoFailureAndSomeWithNoPair(totals);
+  // 169,194 edge shear points in the geometry alone, 159,008 of them made.
+  CheckNoFailureAndNoPointEdges(totals, 10186);
   const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
   std::cout << "random grids off planes: " << elapsed.count() << " s\n";
 }

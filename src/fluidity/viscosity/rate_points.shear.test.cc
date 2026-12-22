@@ -574,12 +574,10 @@ TEST(BuildRatePoints, WetQuartersTouchingOnlyThroughAClosedFace_IsNotConnected) 
   EXPECT_EQ(result.item.error, ViscosityError::kLiquidAtEdgeNotConnected);
 }
 
-TEST(BuildRatePoints, MissingFaceWithNoReplacementPairOpenToTheEdge_ContributesNothing) {
+TEST(BuildRatePoints, MissingFaceWithNoReplacementPairOpenToTheEdge_MakesNoEdgePoint) {
   const std::unique_ptr<HandSteps> steps = BuildHandSteps("air_face_on_box");
   ASSERT_NE(steps, nullptr);
   const grid::CellPlaceIndex cell = FindTableEdgeCell(*steps);
-  const EdgeShearPoint result = BuildEdgeShearPoint(steps->inputs, cell, Axis::kX, Axis::kZ, 3);
-  EXPECT_EQ(result.item.error, ViscosityError::kNone);
   const EdgeFrame frame = FindEdgeFrame(steps->inputs, cell, Axis::kX, Axis::kZ, 3);
   ASSERT_TRUE(frame.is_edge_point);
   const EdgeDerivativeResult derivative = ComputeEdgeDerivative(steps->inputs, frame, Axis::kX);
@@ -589,13 +587,14 @@ TEST(BuildRatePoints, MissingFaceWithNoReplacementPairOpenToTheEdge_ContributesN
   EXPECT_EQ(derivative.coefficient, 0.0);
   EXPECT_EQ(derivative.replacement_faces[0].value, grid::kNoIndex);
   EXPECT_EQ(derivative.replacement_faces[1].value, grid::kNoIndex);
-  // The point has only the coefficients of the derivative of u_z.
-  ASSERT_TRUE(result.is_made);
-  for (const FaceCoefficient& coefficient : result.coefficients) {
-    if (coefficient.face_piece_index.value != 0 || coefficient.coefficient != 0.0) {
-      EXPECT_EQ(grid::ToAxis(coefficient.face_piece_index), Axis::kZ);
-    }
-  }
+  EXPECT_TRUE(ComputeHasNoFacePair(derivative));
+  // The other derivative, of u_z, reads both nominal faces: it has a pair, yet the edge makes no point, not half of
+  // one.
+  const EdgeDerivativeResult other_derivative = ComputeEdgeDerivative(steps->inputs, frame, Axis::kZ);
+  EXPECT_FALSE(ComputeHasNoFacePair(other_derivative));
+  const EdgeShearPoint result = BuildEdgeShearPoint(steps->inputs, cell, Axis::kX, Axis::kZ, 3);
+  EXPECT_EQ(result.item.error, ViscosityError::kNone);
+  EXPECT_FALSE(result.is_made);
 }
 
 // The face place of the face of `axis` whose centre is within 1e-9 m of `centre`, or kNoIndex.

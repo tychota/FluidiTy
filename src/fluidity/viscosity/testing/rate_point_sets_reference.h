@@ -15,17 +15,20 @@
 //   size that touch the edge, whatever those cells hold: its quarter at the edge may be dry. Otherwise the quarter
 //   joins the fitted shear point of its cell for the axis pair. A stretch point is one per axis for each cell that
 //   holds liquid.
-//   A shear point of zero weight is no rate point, edge point or fitted point alike: the weight of an edge point is
-//   ComputeShearWeight of its four quarters (0 when a wet quarter has viscosity 0, or when none is wet), that of a
-//   fitted point 4 x viscosity x the joined volume. A stretch point has no such rule: it exists for every cell that
-//   holds liquid.
-//   A cell is crossed by a solid when its open volume share, or the open area share of one of its face pieces, lies
-//   strictly between kSolidPlaneTolerance and 1 - kSolidPlaneTolerance. ComputeIsCellCrossedBySolid is that test, one
-//   function: the reference and the tests of the rate point builder both call it.
-//   A RatePointRule names the five wrong choices a rate point builder could make instead, so a test shows that a check
-//   against the reference rejects each of them.
-//   Example: a 2 x 2 x 2 box of one size, full of liquid of viscosity 1, has 24 stretch points, 54 edge shear points
-//   (the edges of the 3 x 3 x 3 lattice points) and no fitted point.
+//   Exception to "from geometry alone": an edge with a derivative that has no usable face pair makes no rate point
+//   (the rate point builder makes none there), and whether a derivative has a pair depends on solids, rule M and rule
+//   (b), which are the edge-rule reference's (viscosity/testing/edge_rules_reference.h). The caller that has a scene
+//   passes that reference's answer to BuildRatePointSetsReferenceWithoutEdges; BuildRatePointSetsReference drops no
+//   edge and is from geometry alone. A shear point of zero weight is no rate point, edge point or fitted point alike:
+//   the weight of an edge point is ComputeShearWeight of its four quarters (0 when a wet quarter has viscosity 0, or
+//   when none is wet), that of a fitted point 4 x viscosity x the joined volume. A stretch point has no such rule: it
+//   exists for every cell that holds liquid. A cell is crossed by a solid when its open volume share, or the open area
+//   share of one of its face pieces, lies strictly between kSolidPlaneTolerance and 1 - kSolidPlaneTolerance.
+//   ComputeIsCellCrossedBySolid is that test, one function: the reference and the tests of the rate point builder both
+//   call it. A RatePointRule names the five wrong choices a rate point builder could make instead, so a test shows that
+//   a check against the reference rejects each of them. Example: a 2 x 2 x 2 box of one size, full of liquid of
+//   viscosity 1, has 24 stretch points, 54 edge shear points (the edges of the 3 x 3 x 3 lattice points) and no fitted
+//   point.
 //
 // Words:
 //   quarter        the liquid of one cell at one of its four edges of an axis pair: two cell eighths. Its index is
@@ -34,7 +37,8 @@
 //   edge owner     of an edge shear point, the cell with the lowest CellId among the cells of the edge's size that
 //                  touch the edge, wet or not; its quarter at the edge is the point's quarter
 // Owns:    RatePointGeometry, BuildRatePointGeometry, ComputeIsCellCrossedBySolid, RatePointReference, RatePointRule,
-//          BuildRatePointSetsReference, FindRatePointSetDifference
+//          EdgeWithoutPairAnswer, BuildRatePointSetsReference, BuildRatePointSetsReferenceWithoutEdges,
+//          FindRatePointSetDifference
 // Uses:    CPU-only guard (base/cpu_only.h), Axis, GeometricGrid, GridTables, CellId (grid/grid_ids.h), CellGeometry,
 //          FacePieceGeometry, CellEighthGeometry (pressure/geometry_types.h), RatePointKind, kSolidPlaneTolerance,
 //          ComputeShearWeight (viscosity/deformation_rate.h)
@@ -49,6 +53,7 @@
 #include "fluidity/base/cpu_only.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -140,6 +145,9 @@ struct RatePointRule {
   bool point_of_zero_weight = false;  // A shear point whose weight is 0 (ComputeShearWeight, or the fitted weight).
 };
 
+// The edge-rule reference's answer for an edge shear point: whether its edge has a derivative with no usable face pair.
+using EdgeWithoutPairAnswer = std::function<bool(const RatePointReference&)>;
+
 // Lists the rate points of the grid, sorted by cell id, kind, first axis, second axis, quarters.
 //
 // Method: for each active cell. Stretch: one per axis when filled_volume > 0. Shear: for each axis pair (XY, XZ, YZ)
@@ -155,6 +163,17 @@ struct RatePointRule {
 // Requires: `geometry` as BuildRatePointGeometry says.
 // Fails: a cell of the list with no place in the tables fails the calling test and is left out.
 std::vector<RatePointReference> BuildRatePointSetsReference(const RatePointGeometry& geometry, RatePointRule rule = {});
+
+// BuildRatePointSetsReference with the edge points left out for which `is_edge_without_pair` answers true: the edges
+// with a derivative that has no usable face pair make no rate point, and only the edge-rule reference knows them. The
+// answer is asked after the weight test, for an edge point only, at most once for each, in the order of the cells; an
+// edge left out does not join a fitted point. An empty answer leaves nothing out. Requires and fails as
+// BuildRatePointSetsReference.
+std::vector<RatePointReference> BuildRatePointSetsReferenceWithoutEdges(
+    const RatePointGeometry& geometry,
+    RatePointRule rule,
+    const EdgeWithoutPairAnswer& is_edge_without_pair
+);
 
 // Compares the rate points of a builder with a reference as sets and describes the differences.
 //

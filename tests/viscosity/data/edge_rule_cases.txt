@@ -11,9 +11,10 @@
 #   solid       the index in the scene's solids of the solid of rule (a), or -1 (rule (b), both faces read, or the
 #               material stick of a near material face); d = h / 2; coefficient on the read face P, minus when P is
 #               the low face: -/+ 0.5 / sqrt(d (d + lambda)), or -/+ 1 / h for the material stick; velocity at Q
-#   status      ok (a result) or not_connected (kLiquidAtEdgeNotConnected: the wet quarters around the edge do not join
-#               through open faces); for a status the classes and numbers are not compared. A derivative with no usable
-#               pair is `ok` with solid -1, d 0, coefficient 0 and no pair: it contributes nothing and is no failure.
+#   status      ok (a result), no_pair or not_connected (kLiquidAtEdgeNotConnected: the wet quarters around the edge do
+#               not join through open faces); for not_connected the classes and numbers are not compared. no_pair is a
+#               result for a derivative with no usable pair: the classes, solid -1, d 0, coefficient 0 and no pair are
+#               compared, and the flag says the edge makes no rate point (it is no failure).
 #   pair        rule (b): the cell x,y,z of the lower face of the pair that takes the place of the nominal pair (faces
 #               of the same axis as the derivative; the upper face is the next cell along the axis the pair
 #               differentiates along), or - when the result is not rule (b). The pair has -/+ 0.5 / h on its faces.
@@ -111,8 +112,8 @@ air_tie_u_x           air_face_tie   0 1 1 4  Y 3  X  solved not_read  -1  0  0 
 # No candidate: upward is air, downward the neighbours are solid (the z faces at {1,1,4} and {2,1,4} are closed: no open
 # connection). A pair of read faces does exist on x 0.1 (a solid-flow face on the box side at z cell 3, a solved face
 # at z cell 4), but no wet cell opens a connection to it, so the derivative has no pair: it contributes nothing
-# (solid -1, d 0, coefficient 0, no pair) and is no failure.
-air_on_box_u_x        air_face_on_box  0 1 1 4  Y 3  X  solved not_read  -1  0  0  0 0 0  ok -
+# (solid -1, d 0, coefficient 0, no pair), is no failure, and the edge makes no rate point.
+air_on_box_u_x        air_face_on_box  0 1 1 4  Y 3  X  solved not_read  -1  0  0  0 0 0  no_pair -
 # Liquid in two cells that touch only along the edge line. A closed box of 4 x 4 x 8 cells of 0.1 m full of liquid; a
 # fixed box fills the cell {2,*,4} and another the cell {1,*,5}. Around the edge x 0.2, z 0.5 of cell {1,1,4} (corner 3)
 # only q 0 ({1,1,4}) and q 3 ({2,1,5}) are wet: they are not neighbours along an axis, so no open face joins them:
@@ -132,18 +133,19 @@ closed_side_u_z       closed_side_layer  0 0 0 7  Y 2  Z  no_place solved  0  0.
 # (the eighths from z 0 to 0.05 hold liquid up to 0.03), joined by the open x face between them: connected. The faces
 # of u_x are on the plane x 0.2 at the z cells -1 (no place) and 0 (both its ends are cells with no equation, so
 # no end is liquid: class 4). Both are missing: rule (b). The wet cells' neighbours along z are beyond the grid
-# below, and {1,1,1}, {2,1,1} above, which hold no liquid: no open connection. No pair: no entry.
-air_film_u_x          air_film         0 1 1 0  Y 1  X  no_place not_read  -1  0  0  0 0 0  ok -
+# below, and {1,1,1}, {2,1,1} above, which hold no liquid: no open connection. No pair: the edge makes no rate point.
+air_film_u_x          air_film         0 1 1 0  Y 1  X  no_place not_read  -1  0  0  0 0 0  no_pair -
 # A grid end with no solid. A box of 4 x 4 x 1 cells of 0.1 m full of liquid, closed on the left only and open above and
 # below, so no solid has a face on the plane z 0. Edge along Y at x 0.2, z 0 of cell {1,1,0} (corner 1): the faces of
 # u_x are at the z cells -1 (no place) and 0 (liquid on both sides, open: solved). One is missing and no solid lies on
 # the plane z 0 (the domain box has only its left side): rule (b). The wet cells {1,1,0} and {2,1,0} have no neighbour
-# along z: the grid is one cell thick. No pair: no entry.
-open_layer_u_x        one_layer_open   0 1 1 0  Y 1  X  no_place solved    -1  0  0  0 0 0  ok -
+# along z: the grid is one cell thick. No pair: the edge makes no rate point.
+open_layer_u_x        one_layer_open   0 1 1 0  Y 1  X  no_place solved    -1  0  0  0 0 0  no_pair -
 # A size change one cell away. The liquid block of the size change scene (n 8: cells of 1/8 m below z 1/2, of 1/4 m
 # above, the liquid cube from 1/4 to 3/4 on every axis). Edge along Y at x 1/2, z 3/4 of the 1/4 m cell {1,1,2}
 # (corner 3): the wet cells are {1,1,2} and {2,1,2}, the top layer of the cube, joined by their open x face. The faces
 # of u_x on x 1/2 are at z cells 2 (liquid on both sides: solved) and 3 (air: class 4); no solid lies on z 3/4. Rule
 # (b): the wet cells' neighbours along z are {1,1,3} and {2,1,3} above, which hold no liquid, and below them the cells
-# of the size level 0 at z cell 1, which do not exist (the cells there are 1/8 m cells): no candidate. No pair: no entry.
-block_size_u_x        block_size_change 0 1 1 2  Y 3  X  solved not_read    -1  0  0  0 0 0  ok -
+# of the size level 0 at z cell 1, which do not exist (the cells there are 1/8 m cells): no candidate. No pair: the edge
+# makes no rate point.
+block_size_u_x        block_size_change 0 1 1 2  Y 3  X  solved not_read    -1  0  0  0 0 0  no_pair -

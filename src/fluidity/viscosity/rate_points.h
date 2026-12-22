@@ -14,11 +14,10 @@
 //   holds liquid keeps its stretch points and its drag. An edge shear point is the half sum of two derivatives, each
 //   read from a pair of face pieces a cell width apart: a face that is missing sticks to the solid whose face lies on
 //   the plane between the pair (half a cell from the read face, with the solid's slip length), or is replaced by the
-//   nearest read pair of the liquid surface; a face closed on the surface of a fixed or driven solid is given at the
-//   solid's flow. The fitted points come with the later steps of the builder; this part writes the coefficients as
-//   the plain values in 1/m.
-//   Every failed call leaves the rate point mark of the buffers at 0, a failed input check included, so a later
-//   reader fails kWrongStageOrder.
+//   nearest read pair of the liquid surface, and an edge where either derivative finds no such pair has no point; a
+//   face closed on the surface of a fixed or driven solid is given at the solid's flow. The fitted points come with the
+//   later steps of the builder; this part writes the coefficients as the plain values in 1/m. Every failed call leaves
+//   the rate point mark of the buffers at 0, a failed input check included, so a later reader fails kWrongStageOrder.
 //   Example: a cell of 0.1 m full of liquid at 1 Pa s, open on all six sides: viscosity 1 Pa s; three points of
 //   weight 2 x 1 x 1e-3 = 2e-3 kg m2/s with the coefficients -10 and +10 1/m on the pieces of their axis.
 //
@@ -99,8 +98,9 @@ struct RatePointInputs {
 //   Step 4 also writes the edge shear points. Each same-size edge is built once, by the lowest CellId among its cells
 //   (liquid or not), as the half sum of the derivatives along its two axes with coefficients -/+ 0.5 / h on a face
 //   pair. The weight is the shear weight of the four quarters (ComputeShearWeight), and no point is made at zero
-//   weight, in a cell crossed by a solid or when both derivatives find no pair. A cell's shear points come after its
-//   stretch points, by axis pair XY, XZ, YZ and corner 0 to 3.
+//   weight, in a cell crossed by a solid or when either derivative finds no pair (no face pair of rule (b), at a
+//   surface edge, a grid end or a size change), so a rigid rotation reads rate 0 at every edge point made. A cell's
+//   shear points come after its stretch points, by axis pair XY, XZ, YZ and corner 0 to 3.
 //   Step 5 sets the counts and the mark.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, weights in kg m2/s, viscosity in Pa s.
 // Order: points by block of the range, then ascending cell place (the order of CellId inside a block), then kind

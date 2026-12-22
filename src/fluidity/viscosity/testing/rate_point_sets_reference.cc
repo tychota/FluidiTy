@@ -245,6 +245,14 @@ bool ComputeIsCellCrossedBySolid(const RatePointGeometry& geometry, grid::CellId
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 // clang-tidy: the loops over cells, axis pairs and quarters are the definition, written out in that order.
 std::vector<RatePointReference> BuildRatePointSetsReference(const RatePointGeometry& geometry, RatePointRule rule) {
+  return BuildRatePointSetsReferenceWithoutEdges(geometry, rule, EdgeWithoutPairAnswer());
+}
+
+std::vector<RatePointReference> BuildRatePointSetsReferenceWithoutEdges(
+    const RatePointGeometry& geometry,
+    RatePointRule rule,
+    const EdgeWithoutPairAnswer& is_edge_without_pair
+) {
   std::vector<RatePointReference> points;
   RatePointLookupCache& lookups = *geometry.lookups;
   const auto is_crossed = [&](grid::CellId cell, std::size_t place) {
@@ -309,13 +317,17 @@ std::vector<RatePointReference> BuildRatePointSetsReference(const RatePointGeome
         }
         const double weight = ComputeShearWeight(volumes.data(), viscosities.data());
         if (weight > 0 || rule.point_of_zero_weight) {
-          points.push_back({
+          const RatePointReference edge_point = {
               .kind = RatePointKind::kEdgeShear,
               .first_axis = kAxes[pair.first_index],
               .second_axis = kAxes[pair.second_index],
               .cell = cell,
               .quarters = static_cast<std::uint8_t>(1U << quarter),
-          });
+          };
+          // An edge with a derivative that has no face pair makes no rate point.
+          if (!is_edge_without_pair || !is_edge_without_pair(edge_point)) {
+            points.push_back(edge_point);
+          }
         }
       }
       const double fitted_weight = 4.0 * geometry.cell_viscosity[place] * fitted_volume;

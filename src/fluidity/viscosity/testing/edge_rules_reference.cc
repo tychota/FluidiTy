@@ -775,15 +775,16 @@ std::optional<std::array<grid::FacePlaceIndex, 2>> FindReplacementPair(const Rep
 }
 
 // Rule (b) for a derivative whose result so far is `result` (classes set): the replacement pair when there is one. A
-// derivative with no usable pair contributes nothing: the result keeps its classes, with no solid, no coefficient and
-// no replacement pair, and is not a failure. The variant `fail_on_no_pair` makes it one, for the test that shows the
-// hand table catches that.
+// derivative with no usable pair keeps its classes, with no solid, no coefficient and no replacement pair, and is
+// flagged has_no_face_pair (the edge makes no rate point); it is not a failure. The variant `fail_on_no_pair` makes it
+// one, for the test that shows the hand table catches that.
 std::expected<EdgeRuleResult, ViscosityFailure> ApplyRuleB(const ReplacementQuery& query, EdgeRuleResult result) {
   const std::optional<std::array<grid::FacePlaceIndex, 2>> replacement = FindReplacementPair(query);
   if (!replacement.has_value()) {
     if (query.variant.fail_on_no_pair) {
       return std::unexpected(ViscosityFailure{.error = ViscosityError::kNoFacePairForShear});
     }
+    result.has_no_face_pair = true;
     return result;
   }
   result.replacement_faces = *replacement;
@@ -816,7 +817,7 @@ std::string ToText(const EdgeRuleResult& result) {
        << kClassWords[static_cast<std::size_t>(result.face_class[1])] << " solid " << result.solid_index << " d "
        << result.stick_distance << " coefficient " << result.coefficient << " velocity " << result.velocity.x << " "
        << result.velocity.y << " " << result.velocity.z << " replacement faces " << result.replacement_faces[0].value
-       << " " << result.replacement_faces[1].value;
+       << " " << result.replacement_faces[1].value << (result.has_no_face_pair ? " no face pair" : "");
   return text.str();
 }
 
@@ -837,8 +838,8 @@ bool ComputeAreResultsEqual(const EdgeRuleResult& first, const EdgeRuleResult& s
       && first.stick_distance == second.stick_distance && ComputeAreClose(first.coefficient, second.coefficient)
       && first.replacement_faces[0].value == second.replacement_faces[0].value
       && first.replacement_faces[1].value == second.replacement_faces[1].value
-      && ComputeAreClose(first.velocity.x, second.velocity.x) && ComputeAreClose(first.velocity.y, second.velocity.y)
-      && ComputeAreClose(first.velocity.z, second.velocity.z);
+      && first.has_no_face_pair == second.has_no_face_pair && ComputeAreClose(first.velocity.x, second.velocity.x)
+      && ComputeAreClose(first.velocity.y, second.velocity.y) && ComputeAreClose(first.velocity.z, second.velocity.z);
 }
 
 bool ComputeAreAnswersEqual(
@@ -951,6 +952,29 @@ ComputeEdgeRuleResult(const EdgeRuleScene& scene, const RateEdge& edge, Axis der
   result.coefficient = ComputeStickCoefficient(sign, stick_distance, slip_length);
   result.velocity = contact::ComputeSolidVelocity(solid.shape, solid.shape.pose_at_step_start, pair->point_q);
   return result;
+}
+
+bool ComputeIsEdgeWithoutRatePoint(const EdgeRuleScene& scene, const RateEdge& edge) {
+  return std::ranges::any_of(kAxes, [&](Axis derivative) {
+    if (derivative == edge.edge_axis) {
+      return false;
+    }
+    const std::expected<EdgeRuleResult, ViscosityFailure> result = ComputeEdgeRuleResult(scene, edge, derivative);
+    return result.has_value() && result->has_no_face_pair;
+  });
+}
+
+std::vector<RatePointReference> BuildRatePointSetsReferenceOfScene(const EdgeRuleScene& scene) {
+  const auto is_edge_without_pair = [&scene](const RatePointReference& point) {
+    const RateEdge edge = {
+        .lowest_cell = point.cell,
+        .edge_axis = FindThirdAxis(point.first_axis, point.second_axis),
+        .corner_number = std::countr_zero(static_cast<unsigned>(point.quarters)),
+    };
+    return ComputeIsEdgeWithoutRatePoint(scene, edge);
+  };
+  const RatePointRule rule;
+  return BuildRatePointSetsReferenceWithoutEdges(scene.rate_point_geometry, rule, is_edge_without_pair);
 }
 
 std::vector<grid::FacePlaceIndex> ComputeReadFaces(const EdgeRuleScene& scene, grid::CellId cell, Axis axis) {
@@ -1325,9 +1349,10 @@ std::optional<Axis> ToAxisFromWord(std::string_view word) {
   return std::nullopt;
 }
 
-// The status a table word names: ok (no status) or not_connected.
+// The status a table word names: ok or no_pair (no status; no_pair is also a result flag, see ReadEdgeRuleCases) or
+// not_connected.
 std::optional<ViscosityError> ToStatusFromWord(std::string_view word) {
-  if (word == "ok") {
+  if (word == "ok" || word == "no_pair") {
     return ViscosityError::kNone;
   }
   if (word == "not_connected") {
@@ -1403,6 +1428,7 @@ std::expected<std::vector<EdgeRuleCase>, std::string> ReadEdgeRuleCases(const st
       return std::unexpected(path + ":" + std::to_string(line_number) + ": a field is missing or not understood");
     }
     one_case.expected_status = *status;
+    one_case.expected.has_no_face_pair = status_word == "no_pair";
     one_case.replacement_lower_cell = pair_cell;
     one_case.edge.lowest_cell =
         grid::ToCellId(static_cast<grid::SizeLevel>(size_level), {.x = cell_x, .y = cell_y, .z = cell_z});
@@ -1734,7 +1760,8 @@ bool ComputeIsAsTabled(
                                                            : one_case.replacement_lower_cell.has_value()
           && ComputeAreSameFaces(FindTabledReplacementFaces(scene, one_case, *one_case.replacement_lower_cell),
                                  answer->replacement_faces);
-  return is_pair_tabled && answer->face_class == expected.face_class && answer->solid_index == expected.solid_index
+  return is_pair_tabled && answer->has_no_face_pair == expected.has_no_face_pair
+      && answer->face_class == expected.face_class && answer->solid_index == expected.solid_index
       && ComputeIsClose(answer->stick_distance, expected.stick_distance)
       && ComputeIsClose(answer->coefficient, expected.coefficient)
       && ComputeIsClose(answer->velocity.x, expected.velocity.x)
