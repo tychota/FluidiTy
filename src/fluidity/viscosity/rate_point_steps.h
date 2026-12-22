@@ -1,4 +1,4 @@
-// The per-cell items of the rate point builder: the viscosity of a cell and its stretch points.
+// The per-cell items of the rate point builder: the viscosity of a cell, its stretch points and its edge shear points.
 //
 // Purpose: give the CPU builder, and later the GPU builder, the same code for one cell, so both write the same bits.
 //
@@ -13,20 +13,38 @@
 //   up to minus its flow imbalance over its open volume. The divisor is the open volume, the part of the cell outside
 //   every solid, so a cell cut by the liquid surface keeps the exact derivative; the weight uses the filled volume,
 //   the liquid that the point stands for.
+//   An edge shear point measures the shear between two axes at a cell edge that four cells of one size share. It
+//   is the half sum of two derivatives, each a difference of two faces of one axis a cell width apart, with
+//   coefficients -/+ 0.5 / cell width. Each face of the pair is read or missing (rule M). A pair with one missing face
+//   takes the solid whose face lies on the plane between the two faces (rule (a), the liquid sticks or slips by
+//   Navier's condition); a pair with two missing faces, or with no solid there, takes the nearest pair of read faces
+//   that shares an open connection with the edge (rule (b)), or nothing. A read face that is closed, a solid-flow
+//   face, is given: its velocity is the solid's flow through it, so it adds to rate_from_solids and its stored
+//   coefficient is 0.
 //
 // Words:
 //   open volume    the part of a cell outside every solid, in m3 (pressure/geometry_types.h)
 //   filled volume  the part of a cell that is liquid and outside every solid, in m3
-//   item           the work for one cell: its viscosity, or its three stretch points
+//   item           the work for one cell: its viscosity, its three stretch points, or its edge shear points
+//   solid-flow face  a closed face on the surface of a fixed solid, a driven solid or the domain box, read at the flow
+//                  the solid pushes through it
+//   edge corner    the quarter number 0 to 3 of the owner cell at the edge: bit 0 is the high side of the first axis
+//                  of the plane, bit 1 the high side of the second axis
 //
 // Owns:    RatePointItemResult, CellViscosityResult, ComputeViscosityOfIngredients, ComputeCellViscosity,
 //          ComputeStretchCoefficientCount, StretchPieceValues, ComputeStretchPieceValues, StretchPointOutputs,
-//          BuildStretchPointsOfCell
+//          BuildStretchPointsOfCell, EdgeShearInputs, EdgeFaceClass, ComputeEdgeFaceClass, EdgeFrame, FindEdgeFrame,
+//          ComputeIsEdgeConnected, EdgeDerivativeResult, ComputeEdgeDerivative, EdgeShearPoint, BuildEdgeShearPoint,
+//          kMaxEdgeShearPointsPerCell, CellShearPoints, BuildShearPointsOfCell
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h),
-//          GridTables, FindCellLow, ToCellId, ToAxis (grid/grid_tables.h), FindFacePieces, FindTouchingCells
-//          (grid/touching_cells.h), the id types (grid/grid_ids.h), CellGeometry, FacePieceGeometry
-//          (pressure/geometry_types.h), DeformationRatePoint, FaceCoefficient, RatePointKind, ComputeStretchWeight,
-//          ComputeMixtureViscosity (viscosity/deformation_rate.h), ViscosityError (viscosity/viscosity_error.h)
+//          GridTables, FindCellLow, ToCellId, ToAxis, FindCellPlace, FindFacePlace, ComputeFaceArea,
+//          ComputeFacePosition, ComputeCellCenter, ComputeCellWidth (grid/grid_tables.h), FindFacePieces,
+//          FindTouchingCells (grid/touching_cells.h), FindCellsAroundEdge (grid/cell_corners.h), the id types
+//          (grid/grid_ids.h), CellGeometry, FacePieceGeometry, CellEighthGeometry, GeometrySnapshotOnProcessor
+//          (pressure/geometry_types.h, pressure/viscosity_geometry.h), Solid, ComputeDistanceToSolid,
+//          ComputeSolidVelocity (contact/solid_shapes.h), DeformationRatePoint, FaceCoefficient, RatePointKind,
+//          ComputeStretchWeight, ComputeShearWeight, ComputeMixtureViscosity, kSolidPlaneTolerance
+//          (viscosity/deformation_rate.h), ViscosityError (viscosity/viscosity_error.h)
 // Used by: the rate point builder (viscosity/rate_points_cpu.cc) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
 
@@ -36,7 +54,11 @@
 
 #include "fluidity/base/axis.h"
 #include "fluidity/base/cpu_and_gpu.h"
+#include "fluidity/base/mat3.h"
 #include "fluidity/base/scalar_math.h"
+#include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/cell_corners.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/touching_cells.h"
@@ -277,6 +299,937 @@ FLUIDITY_CPU_AND_GPU inline RatePointItemResult BuildStretchPointsOfCell(
         .point_weight = point_weight,
         .rate_from_solids = rate_from_solids,
     };
+  }
+  return {};
+}
+
+// ---- Edge shear points ----
+
+// What the edge shear steps read, on one processor.
+struct EdgeShearInputs {
+  grid::GridTables tables{};
+  pressure::GeometrySnapshotOnProcessor geometry{};
+  const double* cell_viscosity = nullptr;  // Pa s, by cell place.
+  // kg, by face place; a face with 0 is given (rule M). Null: a face has inertia when its pressure connection has one,
+  // which is the piece's ends being kLiquidToLiquid or kLiquidToAir.
+  const double* face_inertia = nullptr;
+  const contact::Solid* solids = nullptr;  // The solids of the step, by solid index.
+  const double* solid_slip_length = nullptr;  // m, one per solid; null: every slip length is 0.
+  int solid_count = 0;
+};
+
+// The class rule M gives one face of a pair, by the first test that holds: no face place, then read as solved, then
+// read as a solid-flow face, then not read. The near material faces and the faces in or on a free solid, the two other
+// missing classes of design 06, wait for the inputs that name them (RatePointInputs has no material faces or free
+// solids yet).
+enum class EdgeFaceClass : std::uint8_t {
+  kSolved,  // Read: face inertia above 0 and not closed.
+  kSolidFlowFace,  // Read: closed, kLiquidToSolid, on the surface of a fixed solid, a driven solid or the domain box.
+  kMissingNoPlace,  // Missing: no face place (beyond the grid).
+  kMissingNotRead,  // Missing: closed or of face inertia 0, and no solid-flow face.
+};
+
+// Whether rule M reads a face of this class.
+FLUIDITY_CPU_AND_GPU inline bool ComputeIsEdgeFaceRead(EdgeFaceClass face_class) {
+  return face_class == EdgeFaceClass::kSolved || face_class == EdgeFaceClass::kSolidFlowFace;
+}
+
+// `vector` with its part along `axis` set to `value`.
+FLUIDITY_CPU_AND_GPU inline Vec3 ComputeWithCoordAlongAxis(Vec3 vector, Axis axis, double value) {
+  if (axis == Axis::kX) {
+    vector.x = value;
+  } else if (axis == Axis::kY) {
+    vector.y = value;
+  } else {
+    vector.z = value;
+  }
+  return vector;
+}
+
+// The coordinate of `coord` along `axis`.
+FLUIDITY_CPU_AND_GPU inline std::int32_t ReadCoordAlongAxis(grid::CellCoord coord, Axis axis) {
+  if (axis == Axis::kX) {
+    return coord.x;
+  }
+  return axis == Axis::kY ? coord.y : coord.z;
+}
+
+// `coord` moved by `steps` cells along `axis`.
+FLUIDITY_CPU_AND_GPU inline grid::CellCoord ComputeMovedCoord(grid::CellCoord coord, Axis axis, std::int32_t steps) {
+  if (axis == Axis::kX) {
+    coord.x += steps;
+  } else if (axis == Axis::kY) {
+    coord.y += steps;
+  } else {
+    coord.z += steps;
+  }
+  return coord;
+}
+
+// The place of the active cell of `size_level` at `coord`, or kNoIndex when the grid has no active cell there.
+FLUIDITY_CPU_AND_GPU inline grid::CellPlaceIndex
+FindActiveCellAtCoord(const grid::GridTables& tables, grid::SizeLevel size_level, grid::CellCoord coord) {
+  const grid::CellPlaceIndex place = grid::FindCellPlace(tables, grid::ToCellId(size_level, coord));
+  if (place.value == grid::kNoIndex || !grid::ComputeIsActiveCellPlace(tables, place)) {
+    return {.value = grid::kNoIndex};
+  }
+  return place;
+}
+
+// The face place of `axis` whose high cell is the cell of `size_level` at `high_coord`; kNoIndex beyond the grid.
+FLUIDITY_CPU_AND_GPU inline grid::FacePlaceIndex
+FindFaceAtCoord(const grid::GridTables& tables, Axis axis, grid::SizeLevel size_level, grid::CellCoord high_coord) {
+  return grid::FindFacePlace(tables, grid::ToFacePieceId(axis, size_level, high_coord));
+}
+
+// Whether the face piece at `face` is closed: its open area is at most kSolidPlaneTolerance of its area.
+FLUIDITY_CPU_AND_GPU inline bool ComputeIsEdgeFaceClosed(const EdgeShearInputs& inputs, grid::FacePlaceIndex face) {
+  const double open_area = inputs.geometry.face_pieces[face.value].open_area;
+  return open_area <= kSolidPlaneTolerance * grid::ComputeFaceArea(inputs.tables, face);
+}
+
+// Gives the class rule M gives the face at `face`. `cell_width` (m) is the width of the cells of the pair, for the
+// tolerance kSolidPlaneTolerance x cell_width.
+//
+// Method: the tests in the order of EdgeFaceClass. A face is solved when it is not closed and has inertia: face_inertia
+//   above 0, or without that array a piece whose ends are kLiquidToLiquid or kLiquidToAir. A solid-flow face is closed,
+//   has ends kLiquidToSolid and has its centre within the tolerance of the surface of one of the solids.
+FLUIDITY_CPU_AND_GPU inline EdgeFaceClass
+ComputeEdgeFaceClass(const EdgeShearInputs& inputs, grid::FacePlaceIndex face, double cell_width) {
+  if (face.value == grid::kNoIndex) {
+    return EdgeFaceClass::kMissingNoPlace;
+  }
+  const pressure::FacePieceGeometry& piece = inputs.geometry.face_pieces[face.value];
+  const bool is_closed = ComputeIsEdgeFaceClosed(inputs, face);
+  bool has_inertia =
+      piece.ends == pressure::FacePieceEnds::kLiquidToLiquid || piece.ends == pressure::FacePieceEnds::kLiquidToAir;
+  if (inputs.face_inertia != nullptr) {
+    has_inertia = inputs.face_inertia[face.value] > 0.0;
+  }
+  if (has_inertia && !is_closed) {
+    return EdgeFaceClass::kSolved;
+  }
+  if (is_closed && piece.ends == pressure::FacePieceEnds::kLiquidToSolid) {
+    const Vec3 centre = grid::ComputeFacePosition(inputs.tables, face);
+    const double tolerance_length = kSolidPlaneTolerance * cell_width;
+    for (int solid_index = 0; solid_index < inputs.solid_count; ++solid_index) {
+      const contact::Solid& solid = inputs.solids[solid_index];
+      const double distance = contact::ComputeDistanceToSolid(solid, solid.pose_at_step_start, centre).distance;
+      if (math::Abs(distance) <= tolerance_length) {
+        return EdgeFaceClass::kSolidFlowFace;
+      }
+    }
+  }
+  return EdgeFaceClass::kMissingNotRead;
+}
+
+// One flat face of a solid that rule (a) may take, in world axes.
+struct SolidFacePlane {
+  bool is_valid = false;  // False: the solid has no such face (a number past its faces, an open domain side, axes off
+                          // the world axes).
+  Axis axis = Axis::kX;  // The face is perpendicular to this axis.
+  int normal_sign = 1;  // The out-of-solid normal is normal_sign along `axis`.
+  double plane = 0;  // m, world coordinate along `axis`.
+  bool is_cylinder_cap = false;
+  // Extent on each world axis (the entry of `axis` is unused): the face covers low <= x <= high. A domain box side, a
+  // flat solid and a plate are unbounded across their normal: the defaults.
+  // NOLINTBEGIN(modernize-avoid-c-arrays)
+  double low[3] = {-math::kPositiveInfinity, -math::kPositiveInfinity, -math::kPositiveInfinity};
+  double high[3] = {math::kPositiveInfinity, math::kPositiveInfinity, math::kPositiveInfinity};
+  // NOLINTEND(modernize-avoid-c-arrays)
+  Vec3 disk_centre{};  // A cylinder cap: the cap's centre line passes through it.
+  double radius = 0;  // m, a cylinder cap's radius.
+};
+
+// How far a column of a solid's axes may be from a world axis and still count as that axis.
+inline constexpr double kEdgeAxisAlignmentTolerance = 1e-9;
+
+// A world axis with the sign of the direction a column of a solid's axes points to.
+struct WorldAxisOfColumn {
+  bool is_aligned = false;
+  Axis axis = Axis::kX;
+  int sign = 1;
+};
+
+// The world axis `column` points along within kEdgeAxisAlignmentTolerance, or is_aligned false for a tilted column.
+FLUIDITY_CPU_AND_GPU inline WorldAxisOfColumn FindWorldAxisOfColumn(Vec3 column) {
+  WorldAxisOfColumn found;
+  for (int axis_number = 0; axis_number < 3; ++axis_number) {
+    const auto axis = static_cast<Axis>(axis_number);
+    const double along = math::ComputeAlongAxis(column, axis);
+    const double across_x = axis == Axis::kX ? 0.0 : column.x;
+    const double across_y = axis == Axis::kY ? 0.0 : column.y;
+    const double across_z = axis == Axis::kZ ? 0.0 : column.z;
+    const bool is_aligned = math::Abs(math::Abs(along) - 1.0) <= kEdgeAxisAlignmentTolerance
+        && math::Abs(across_x) + math::Abs(across_y) + math::Abs(across_z) <= kEdgeAxisAlignmentTolerance;
+    if (is_aligned) {
+      found.is_aligned = true;
+      found.axis = axis;
+      found.sign = along > 0 ? 1 : -1;
+      return found;
+    }
+  }
+  return found;
+}
+
+// The own axis `own_axis_number` (0 x, 1 y, 2 z) of a pose as a column in the world.
+FLUIDITY_CPU_AND_GPU inline Vec3 ReadAxesColumn(Mat3 axes, int own_axis_number) {
+  if (own_axis_number == 0) {
+    return {.x = axes.xx, .y = axes.yx, .z = axes.zx};
+  }
+  if (own_axis_number == 1) {
+    return {.x = axes.xy, .y = axes.yy, .z = axes.zy};
+  }
+  return {.x = axes.xz, .y = axes.yz, .z = axes.zz};
+}
+
+// The half size of a solid along its own axis `own_axis_number`.
+FLUIDITY_CPU_AND_GPU inline double ReadHalfSize(Vec3 half_size, int own_axis_number) {
+  if (own_axis_number == 0) {
+    return half_size.x;
+  }
+  return own_axis_number == 1 ? half_size.y : half_size.z;
+}
+
+// How many candidate faces rule (a) numbers on a solid: the six sides of a domain box or a box, the one face of a flat
+// solid, the two sides of a plate, the two flat ends of a cylinder, none for a sphere.
+FLUIDITY_CPU_AND_GPU inline int ComputeSolidFacePlaneCount(const contact::Solid& solid) {
+  switch (solid.shape) {
+    case contact::SolidShape::kDomainBox:
+    case contact::SolidShape::kBox:
+      return 6;
+    case contact::SolidShape::kPlate:
+    case contact::SolidShape::kCylinder:
+      return 2;
+    case contact::SolidShape::kFlatSolid:
+      return 1;
+    case contact::SolidShape::kSphere:
+      break;
+  }
+  return 0;
+}
+
+// The candidate face number `face_number` of a domain box: its sides in the order left, right, front, back, bottom,
+// top, a closed one with its normal into the box.
+FLUIDITY_CPU_AND_GPU inline SolidFacePlane FindDomainBoxFacePlane(const contact::Solid& solid, int face_number) {
+  SolidFacePlane face;
+  bool is_closed = false;
+  switch (face_number) {
+    case 0:
+      is_closed = solid.closed.left;
+      break;
+    case 1:
+      is_closed = solid.closed.right;
+      break;
+    case 2:
+      is_closed = solid.closed.front;
+      break;
+    case 3:
+      is_closed = solid.closed.back;
+      break;
+    case 4:
+      is_closed = solid.closed.bottom;
+      break;
+    default:
+      is_closed = solid.closed.top;
+      break;
+  }
+  if (!is_closed) {
+    return face;
+  }
+  face.axis = static_cast<Axis>(face_number / 2);
+  const bool is_high_side = face_number % 2 == 1;
+  const double centre = math::ComputeAlongAxis(solid.pose_at_step_start.origin, face.axis);
+  const double half = math::ComputeAlongAxis(solid.half_size, face.axis);
+  face.is_valid = true;
+  face.normal_sign = is_high_side ? -1 : 1;
+  face.plane = is_high_side ? centre + half : centre - half;
+  return face;
+}
+
+// The candidate face number `face_number` of a flat solid (one face), a plate (the sides on its normal's side and
+// against it) or a cylinder (its two flat ends): faces perpendicular to the own z axis when it lies along a world axis.
+FLUIDITY_CPU_AND_GPU inline SolidFacePlane FindAxisAlignedFacePlane(const contact::Solid& solid, int face_number) {
+  SolidFacePlane face;
+  const contact::SolidPose& pose = solid.pose_at_step_start;
+  const WorldAxisOfColumn normal = FindWorldAxisOfColumn(ReadAxesColumn(pose.axes, 2));
+  if (!normal.is_aligned) {
+    return face;
+  }
+  const double middle = math::ComputeAlongAxis(pose.origin, normal.axis);
+  const int side = face_number == 0 ? 1 : -1;
+  face.is_valid = true;
+  face.axis = normal.axis;
+  if (solid.shape == contact::SolidShape::kFlatSolid) {
+    face.normal_sign = normal.sign;
+    face.plane = middle;
+    return face;
+  }
+  face.normal_sign = side * normal.sign;
+  face.plane = middle + (side * normal.sign * solid.half_size.z);
+  if (solid.shape == contact::SolidShape::kCylinder) {
+    face.is_cylinder_cap = true;
+    face.disk_centre = pose.origin;
+    face.radius = solid.half_size.x;
+  }
+  return face;
+}
+
+// The candidate face number `face_number` of a box (2 x its own axis number, + 1 for the low side): needs all three
+// own axes along world axes.
+FLUIDITY_CPU_AND_GPU inline SolidFacePlane FindBoxFacePlane(const contact::Solid& solid, int face_number) {
+  SolidFacePlane face;
+  const contact::SolidPose& pose = solid.pose_at_step_start;
+  for (int own = 0; own < 3; ++own) {
+    const WorldAxisOfColumn world = FindWorldAxisOfColumn(ReadAxesColumn(pose.axes, own));
+    if (!world.is_aligned) {
+      return SolidFacePlane{};
+    }
+    const double centre = math::ComputeAlongAxis(pose.origin, world.axis);
+    const double half = ReadHalfSize(solid.half_size, own);
+    face.low[static_cast<int>(world.axis)] = centre - half;
+    face.high[static_cast<int>(world.axis)] = centre + half;
+  }
+  const int own_axis_number = face_number / 2;
+  const WorldAxisOfColumn world = FindWorldAxisOfColumn(ReadAxesColumn(pose.axes, own_axis_number));
+  const int side = face_number % 2 == 0 ? 1 : -1;
+  face.is_valid = true;
+  face.axis = world.axis;
+  face.normal_sign = side * world.sign;
+  face.plane = math::ComputeAlongAxis(pose.origin, world.axis)
+      + (side * world.sign * ReadHalfSize(solid.half_size, own_axis_number));
+  return face;
+}
+
+// The candidate face number `face_number` of `solid`, in world axes: is_valid false when it has none.
+FLUIDITY_CPU_AND_GPU inline SolidFacePlane FindSolidFacePlane(const contact::Solid& solid, int face_number) {
+  switch (solid.shape) {
+    case contact::SolidShape::kDomainBox:
+      return FindDomainBoxFacePlane(solid, face_number);
+    case contact::SolidShape::kBox:
+      return FindBoxFacePlane(solid, face_number);
+    case contact::SolidShape::kFlatSolid:
+    case contact::SolidShape::kPlate:
+    case contact::SolidShape::kCylinder:
+      return FindAxisAlignedFacePlane(solid, face_number);
+    case contact::SolidShape::kSphere:
+      break;
+  }
+  return SolidFacePlane{};
+}
+
+// Whether `point_q` lies on the extent of `face` on the two axes across its own, each widened by `widening` (m); for a
+// cylinder end, within radius + widening of the cylinder's axis.
+FLUIDITY_CPU_AND_GPU inline bool
+ComputeIsInsideSolidFaceExtent(const SolidFacePlane& face, Vec3 point_q, double widening) {
+  if (face.is_cylinder_cap) {
+    double squared_distance = 0;
+    for (int axis_number = 0; axis_number < 3; ++axis_number) {
+      const auto axis = static_cast<Axis>(axis_number);
+      if (axis != face.axis) {
+        const double offset = math::ComputeAlongAxis(point_q, axis) - math::ComputeAlongAxis(face.disk_centre, axis);
+        squared_distance += offset * offset;
+      }
+    }
+    return math::Sqrt(squared_distance) <= face.radius + widening;
+  }
+  for (int axis_number = 0; axis_number < 3; ++axis_number) {
+    if (axis_number == static_cast<int>(face.axis)) {
+      continue;
+    }
+    const double coordinate = math::ComputeAlongAxis(point_q, static_cast<Axis>(axis_number));
+    if (coordinate < face.low[axis_number] - widening || coordinate > face.high[axis_number] + widening) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Finds the solid of rule (a): the lowest solid index with a face perpendicular to `along_axis`, whose out-of-solid
+// normal is `normal_sign` along it, whose plane lies within kSolidPlaneTolerance x cell_width of `point_q` and whose
+// extent holds `point_q`, widened by the same tolerance. -1 when no solid has one.
+FLUIDITY_CPU_AND_GPU inline int
+FindStickSolid(const EdgeShearInputs& inputs, Axis along_axis, int normal_sign, Vec3 point_q, double cell_width) {
+  const double tolerance_length = kSolidPlaneTolerance * cell_width;
+  for (int solid_index = 0; solid_index < inputs.solid_count; ++solid_index) {
+    const contact::Solid& solid = inputs.solids[solid_index];
+    const int face_count = ComputeSolidFacePlaneCount(solid);
+    for (int face_number = 0; face_number < face_count; ++face_number) {
+      const SolidFacePlane face = FindSolidFacePlane(solid, face_number);
+      if (!face.is_valid || face.axis != along_axis || face.normal_sign != normal_sign) {
+        continue;
+      }
+      const bool is_on_plane = math::Abs(face.plane - math::ComputeAlongAxis(point_q, along_axis)) <= tolerance_length;
+      if (is_on_plane && ComputeIsInsideSolidFaceExtent(face, point_q, tolerance_length)) {
+        return solid_index;
+      }
+    }
+  }
+  return -1;
+}
+
+// The axis of the plane of an edge that is neither `first_axis` nor `second_axis`: the axis the edge runs along.
+FLUIDITY_CPU_AND_GPU inline Axis FindEdgeAxis(Axis first_axis, Axis second_axis) {
+  for (int axis_number = 0; axis_number < 3; ++axis_number) {
+    const auto axis = static_cast<Axis>(axis_number);
+    if (axis != first_axis && axis != second_axis) {
+      return axis;
+    }
+  }
+  return first_axis;
+}
+
+// The edge of an axis pair at one corner of a cell, with the four cells around it numbered cell_number = bit 0 along
+// the first axis + 2 x bit 1 along the second axis, 0 the cell on the low side along both axes.
+struct EdgeFrame {
+  bool is_edge_point = false;  // Same size, built by this cell, positive weight, no cell crossed by a solid.
+  Axis first_axis = Axis::kX;
+  Axis second_axis = Axis::kY;
+  int corner_number = 0;  // 0 to 3 as in Words: the quarter of the cell that built it.
+  grid::SizeLevel size_level{};
+  grid::CellCoord low_cell{};  // The coordinates of cell number 0.
+  double cell_width = 0;  // m.
+  Vec3 owner_centre{};  // m, the centre of the cell that built the edge.
+  unsigned wet_mask = 0;  // Bit n: cell number n holds liquid at its quarter of the edge.
+  double weight = 0;  // kg m2/s: ComputeShearWeight over the four quarters, in cell number order.
+};
+
+// The cell number `cell_number` of an edge: its coordinates.
+FLUIDITY_CPU_AND_GPU inline grid::CellCoord ToEdgeCellCoord(const EdgeFrame& frame, int cell_number) {
+  grid::CellCoord coord = frame.low_cell;
+  coord = ComputeMovedCoord(coord, frame.first_axis, cell_number % 2);
+  return ComputeMovedCoord(coord, frame.second_axis, cell_number / 2);
+}
+
+// The liquid volume of a cell at one quarter: the two eighths of the cell on side `first_side` of `first_axis` and
+// side `second_side` of `second_axis`, each side 1 for the high side and 0 for the low side.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline double ComputeQuarterVolume(
+    const pressure::CellEighthGeometry& eighths,
+    Axis first_axis,
+    Axis second_axis,
+    unsigned first_side,
+    unsigned second_side
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  double volume = 0;
+  for (unsigned eighth = 0; eighth < 8U; ++eighth) {
+    const bool is_in_first_side = ((eighth >> static_cast<unsigned>(first_axis)) & 1U) == first_side;
+    const bool is_in_second_side = ((eighth >> static_cast<unsigned>(second_axis)) & 1U) == second_side;
+    if (is_in_first_side && is_in_second_side) {
+      volume += eighths.filled_volume_in_cell_eighth[eighth];
+    }
+  }
+  return volume;
+}
+
+// Whether a solid crosses the cell at `cell`: its open volume share, or the open area share of one of its face pieces,
+// lies strictly between kSolidPlaneTolerance and 1 - kSolidPlaneTolerance.
+FLUIDITY_CPU_AND_GPU inline bool ComputeIsEdgeCellCrossed(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell) {
+  const auto is_crossed_share = [](double share) {
+    return share > kSolidPlaneTolerance && share < 1.0 - kSolidPlaneTolerance;
+  };
+  const double cell_width =
+      grid::ComputeCellWidth(inputs.tables.frame, grid::ToSizeLevel(inputs.tables, grid::ToCellBlockIndex(cell)));
+  const double cell_volume = cell_width * cell_width * cell_width;
+  if (is_crossed_share(inputs.geometry.cells[cell.value].open_volume / cell_volume)) {
+    return true;
+  }
+  const grid::CellFacePieces pieces = grid::FindFacePieces(inputs.tables, cell);
+  for (int piece = 0; piece < pieces.count; ++piece) {
+    const grid::FacePlaceIndex face = pieces.faces[piece];
+    const double open_share =
+        inputs.geometry.face_pieces[face.value].open_area / grid::ComputeFaceArea(inputs.tables, face);
+    if (is_crossed_share(open_share)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Finds the edge of the axis pair (`first_axis`, `second_axis`, the lower axis first) at corner `corner_number` of the
+// active cell at `cell`, and says whether it is an edge shear point that `cell` builds.
+//
+// Method: the four cells around the edge are one size (FindCellsAroundEdge), `cell` has the lowest CellId of those
+//   that exist, the weight ComputeShearWeight of the four quarters is above 0, and no cell at the edge is crossed by a
+//   solid. A cell the grid does not have holds nothing. Otherwise is_edge_point is false.
+// Requires: `cell` is an active place of the tables; the axes differ; corner_number is 0 to 3.
+FLUIDITY_CPU_AND_GPU inline EdgeFrame FindEdgeFrame(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    Axis first_axis,
+    Axis second_axis,
+    int corner_number
+) {
+  EdgeFrame frame;
+  frame.first_axis = first_axis;
+  frame.second_axis = second_axis;
+  frame.corner_number = corner_number;
+  const grid::CellsAroundEdge around =
+      grid::FindCellsAroundEdge(inputs.tables, cell, first_axis, second_axis, corner_number);
+  if (!around.is_same_size) {
+    return frame;
+  }
+  const grid::CellId owner_id = grid::ToCellId(inputs.tables, cell);
+  frame.size_level = grid::ToSizeLevel(owner_id);
+  const bool is_first_high = corner_number % 2 == 1;
+  const bool is_second_high = corner_number / 2 == 1;
+  // The owner lies on the low side of the edge along an axis when the edge is on its high side.
+  frame.low_cell = ComputeMovedCoord(grid::ToCellCoord(owner_id), first_axis, is_first_high ? 0 : -1);
+  frame.low_cell = ComputeMovedCoord(frame.low_cell, second_axis, is_second_high ? 0 : -1);
+  grid::CellPlaceIndex places[4];  // NOLINT(modernize-avoid-c-arrays)
+  double volumes[4] = {0, 0, 0, 0};  // NOLINT(modernize-avoid-c-arrays)
+  double viscosities[4] = {0, 0, 0, 0};  // NOLINT(modernize-avoid-c-arrays)
+  for (int cell_number = 0; cell_number < 4; ++cell_number) {
+    const grid::CellCoord coord = ToEdgeCellCoord(frame, cell_number);
+    places[cell_number] = FindActiveCellAtCoord(inputs.tables, frame.size_level, coord);
+    if (places[cell_number].value == grid::kNoIndex) {
+      continue;
+    }
+    if (grid::ToCellId(frame.size_level, coord).value < owner_id.value) {
+      return frame;  // Another cell builds this edge.
+    }
+    const unsigned first_side = cell_number % 2 == 0 ? 1U : 0U;
+    const unsigned second_side = cell_number / 2 == 0 ? 1U : 0U;
+    volumes[cell_number] = ComputeQuarterVolume(
+        inputs.geometry.cell_eighths[places[cell_number].value],
+        first_axis,
+        second_axis,
+        first_side,
+        second_side
+    );
+    viscosities[cell_number] = inputs.cell_viscosity[places[cell_number].value];
+    if (volumes[cell_number] > 0.0) {
+      frame.wet_mask |= 1U << static_cast<unsigned>(cell_number);
+    }
+  }
+  frame.weight = ComputeShearWeight(volumes, viscosities);
+  if (!(frame.weight > 0.0)) {
+    return frame;
+  }
+  for (const grid::CellPlaceIndex place : places) {
+    if (place.value != grid::kNoIndex && ComputeIsEdgeCellCrossed(inputs, place)) {
+      return frame;
+    }
+  }
+  frame.cell_width = grid::ComputeCellWidth(inputs.tables.frame, frame.size_level);
+  frame.owner_centre = grid::ComputeCellCenter(inputs.tables, cell);
+  frame.is_edge_point = true;
+  return frame;
+}
+
+// Whether the face of `axis` whose high cell is at `high_coord` is an open connection: the face piece exists, has an
+// open area above 0, and both cells it joins hold liquid (filled_volume above 0, a surface cell whose centre lies in
+// air included).
+FLUIDITY_CPU_AND_GPU inline bool ComputeIsOpenConnection(
+    const EdgeShearInputs& inputs,
+    Axis axis,
+    grid::SizeLevel size_level,
+    grid::CellCoord high_coord
+) {
+  const grid::FacePlaceIndex face = FindFaceAtCoord(inputs.tables, axis, size_level, high_coord);
+  if (face.value == grid::kNoIndex || inputs.geometry.face_pieces[face.value].open_area <= 0.0) {
+    return false;
+  }
+  const grid::CellCoord low_coord = ComputeMovedCoord(high_coord, axis, -1);
+  const grid::CellPlaceIndex low_place = grid::FindCellPlace(inputs.tables, grid::ToCellId(size_level, low_coord));
+  const grid::CellPlaceIndex high_place = grid::FindCellPlace(inputs.tables, grid::ToCellId(size_level, high_coord));
+  return low_place.value != grid::kNoIndex && inputs.geometry.cells[low_place.value].filled_volume > 0.0
+      && high_place.value != grid::kNoIndex && inputs.geometry.cells[high_place.value].filled_volume > 0.0;
+}
+
+// Whether the wet quarters around the edge connect through open connections: two wet quarters that are neighbours along
+// an axis are joined when the face between their cells is an open connection, and joining from the lowest wet quarter
+// reaches every wet quarter in at most three passes. Zero or one wet quarter is connected.
+FLUIDITY_CPU_AND_GPU inline bool ComputeIsEdgeConnected(const EdgeShearInputs& inputs, const EdgeFrame& frame) {
+  // Each joint: the two cells it joins (a mask), the axis of the face between them and the cell on that face's high
+  // side.
+  const unsigned pair_masks[4] = {0b0011U, 0b1100U, 0b0101U, 0b1010U};  // NOLINT(modernize-avoid-c-arrays)
+  const int high_cell_numbers[4] = {1, 3, 2, 3};  // NOLINT(modernize-avoid-c-arrays)
+  unsigned connections[4] = {0, 0, 0, 0};  // NOLINT(modernize-avoid-c-arrays)
+  for (int joint = 0; joint < 4; ++joint) {
+    const bool is_across_first = joint < 2;
+    const Axis face_axis = is_across_first ? frame.first_axis : frame.second_axis;
+    const bool is_both_wet = (frame.wet_mask & pair_masks[joint]) == pair_masks[joint];
+    if (is_both_wet
+        && ComputeIsOpenConnection(
+            inputs,
+            face_axis,
+            frame.size_level,
+            ToEdgeCellCoord(frame, high_cell_numbers[joint])
+        )) {
+      connections[joint] = pair_masks[joint];
+    }
+  }
+  unsigned reached = frame.wet_mask & (0U - frame.wet_mask);
+  for (int pass = 0; pass < 3 && reached != frame.wet_mask; ++pass) {
+    for (const unsigned connection : connections) {
+      if ((reached & connection) != 0U) {
+        reached |= connection;
+      }
+    }
+  }
+  return reached == frame.wet_mask;
+}
+
+// What one derivative of an edge found. The derivative is of the velocity component along `derivative_axis`, along the
+// other axis of the plane of the edge: the pair is the two faces of `derivative_axis` a cell width apart.
+struct EdgeDerivativeResult {
+  EdgeFaceClass face_class[2] = {EdgeFaceClass::kSolved, EdgeFaceClass::kSolved};  // NOLINT: lower face, upper face.
+  grid::FacePlaceIndex nominal_faces[2] = {{.value = grid::kNoIndex}, {.value = grid::kNoIndex}};  // NOLINT
+  // The position in the solids of rule (a)'s solid, or -1: rule (b), no solid on the plane, or both faces read.
+  int solid_index = -1;
+  double stick_distance = 0;  // m: h / 2 for rule (a), else 0.
+  // 1/m, on the read face: -/+ 0.5 / sqrt(d (d + lambda)), minus when the read face is the lower one. 0 for no solid.
+  double coefficient = 0;
+  Vec3 velocity{};  // m/s, world: the solid's at Q (rule (a)), else 0.
+  // The pair of rule (b), lower face first; kNoIndex both when there is none or the result is not rule (b).
+  grid::FacePlaceIndex replacement_faces[2] = {{.value = grid::kNoIndex}, {.value = grid::kNoIndex}};  // NOLINT
+};
+
+// The squared distance, in cells, between the cells `cell` and `nominal_cell`.
+FLUIDITY_CPU_AND_GPU inline std::int64_t ComputeSquaredCellOffset(grid::CellCoord cell, grid::CellCoord nominal_cell) {
+  const std::int64_t offset_x = std::int64_t{cell.x} - nominal_cell.x;
+  const std::int64_t offset_y = std::int64_t{cell.y} - nominal_cell.y;
+  const std::int64_t offset_z = std::int64_t{cell.z} - nominal_cell.z;
+  return (offset_x * offset_x) + (offset_y * offset_y) + (offset_z * offset_z);
+}
+
+// The best pair of rule (b) found so far: its squared offset and whether any was found.
+struct ReplacementPairSearch {
+  bool is_found = false;
+  std::int64_t best_offset = 0;
+};
+
+// Offers the two candidate pairs whose lower face has its high cell at `low_cell` (and the upper face at `high_cell`),
+// or one cell further along `derivative_axis`, to `search`: a pair whose faces are both read and that is nearer to
+// `nominal_lower_cell`, or as near with a lower face place, replaces the best so far in `search` and `result`.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline void ApplyBetterReplacementPair(
+    const EdgeShearInputs& inputs,
+    const EdgeFrame& frame,
+    Axis derivative_axis,
+    grid::CellCoord low_cell,
+    grid::CellCoord high_cell,
+    grid::CellCoord nominal_lower_cell,
+    ReplacementPairSearch& search,
+    EdgeDerivativeResult& result
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  for (int derivative_shift = 0; derivative_shift <= 1; ++derivative_shift) {
+    const grid::CellCoord lower_cell = ComputeMovedCoord(low_cell, derivative_axis, derivative_shift);
+    const grid::CellCoord upper_cell = ComputeMovedCoord(high_cell, derivative_axis, derivative_shift);
+    const grid::FacePlaceIndex lower_face =
+        FindFaceAtCoord(inputs.tables, derivative_axis, frame.size_level, lower_cell);
+    const grid::FacePlaceIndex upper_face =
+        FindFaceAtCoord(inputs.tables, derivative_axis, frame.size_level, upper_cell);
+    const bool is_every_face_read = ComputeIsEdgeFaceRead(ComputeEdgeFaceClass(inputs, lower_face, frame.cell_width))
+        && ComputeIsEdgeFaceRead(ComputeEdgeFaceClass(inputs, upper_face, frame.cell_width));
+    if (!is_every_face_read) {
+      continue;
+    }
+    const std::int64_t offset = ComputeSquaredCellOffset(lower_cell, nominal_lower_cell);
+    const bool is_better = !search.is_found || offset < search.best_offset
+        || (offset == search.best_offset && lower_face.value < result.replacement_faces[0].value);
+    if (is_better) {
+      search.is_found = true;
+      search.best_offset = offset;
+      result.replacement_faces[0] = lower_face;
+      result.replacement_faces[1] = upper_face;
+    }
+  }
+}
+
+// Finds the pair of rule (b) for the derivative of the velocity along `derivative_axis`, differentiated along
+// `along_axis`: the candidate pair of read faces with the smallest squared offset of its lower face's cell from the
+// nominal pair's, ties by the lower face place of its lower face. A candidate is made from each wet cell around the
+// edge and each side of it along `along_axis`: the neighbour must be an active cell of the same size and share an open
+// connection with it; the pair is then the faces of `derivative_axis` at the two cells, or at the two cells one further
+// along `derivative_axis`. Writes the two faces, lower first, to `result` and returns true; false when no candidate
+// has both faces read.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+FLUIDITY_CPU_AND_GPU inline bool FindReplacementPair(
+    const EdgeShearInputs& inputs,
+    const EdgeFrame& frame,
+    Axis derivative_axis,
+    Axis along_axis,
+    grid::CellCoord nominal_lower_cell,
+    EdgeDerivativeResult& result
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  ReplacementPairSearch search;
+  for (int cell_number = 0; cell_number < 4; ++cell_number) {
+    if ((frame.wet_mask & (1U << static_cast<unsigned>(cell_number))) == 0U) {
+      continue;
+    }
+    const grid::CellCoord wet_cell = ToEdgeCellCoord(frame, cell_number);
+    for (int side = -1; side <= 1; side += 2) {
+      const grid::CellCoord neighbour = ComputeMovedCoord(wet_cell, along_axis, side);
+      if (FindActiveCellAtCoord(inputs.tables, frame.size_level, neighbour).value == grid::kNoIndex) {
+        continue;
+      }
+      const grid::CellCoord low_cell = side > 0 ? wet_cell : neighbour;
+      const grid::CellCoord high_cell = side > 0 ? neighbour : wet_cell;
+      if (!ComputeIsOpenConnection(inputs, along_axis, frame.size_level, high_cell)) {
+        continue;
+      }
+      ApplyBetterReplacementPair(
+          inputs,
+          frame,
+          derivative_axis,
+          low_cell,
+          high_cell,
+          nominal_lower_cell,
+          search,
+          result
+      );
+    }
+  }
+  return search.is_found;
+}
+
+// Computes the class of each face of the pair, and the solid, distance, coefficient and velocity of rule (a) or the
+// replacement pair of rule (b), for the derivative of the velocity component along `derivative_axis` at `frame`.
+//
+// Method: the nominal pair is the two faces of `derivative_axis` on the plane across the edge, a cell width apart
+//   along the other axis of the plane of the edge, `along_axis`; its midpoint Q is on the plane between them, at the
+//   owner's centre along the edge. Both faces read: the nominal pair stands. Both missing: rule (b). One missing: rule
+//   (a) with the solid that has a face on the plane through Q whose normal points from the missing face to the read
+//   one, at d = h / 2; with no such solid, rule (b). A derivative with no pair of rule (b) contributes nothing: the
+//   result keeps its classes, solid_index -1 and kNoIndex replacement faces.
+// Requires: `frame` is an edge point (FindEdgeFrame) whose wet quarters connect (ComputeIsEdgeConnected);
+// `derivative_axis` is
+//   one of the two axes of the plane of the edge.
+FLUIDITY_CPU_AND_GPU inline EdgeDerivativeResult
+ComputeEdgeDerivative(const EdgeShearInputs& inputs, const EdgeFrame& frame, Axis derivative_axis) {
+  EdgeDerivativeResult result;
+  const Axis along_axis = derivative_axis == frame.first_axis ? frame.second_axis : frame.first_axis;
+  const bool is_derivative_high =
+      derivative_axis == frame.first_axis ? frame.corner_number % 2 == 1 : frame.corner_number / 2 == 1;
+  const bool is_along_high =
+      along_axis == frame.first_axis ? frame.corner_number % 2 == 1 : frame.corner_number / 2 == 1;
+  // The faces of the pair are the faces of `derivative_axis` just above cell number 0 along it, at cell number 0's
+  // coordinate along `along_axis` and one cell further.
+  const grid::CellCoord lower_cell = ComputeMovedCoord(frame.low_cell, derivative_axis, 1);
+  const grid::CellCoord upper_cell = ComputeMovedCoord(lower_cell, along_axis, 1);
+  result.nominal_faces[0] = FindFaceAtCoord(inputs.tables, derivative_axis, frame.size_level, lower_cell);
+  result.nominal_faces[1] = FindFaceAtCoord(inputs.tables, derivative_axis, frame.size_level, upper_cell);
+  result.face_class[0] = ComputeEdgeFaceClass(inputs, result.nominal_faces[0], frame.cell_width);
+  result.face_class[1] = ComputeEdgeFaceClass(inputs, result.nominal_faces[1], frame.cell_width);
+  const bool is_lower_read = ComputeIsEdgeFaceRead(result.face_class[0]);
+  const bool is_upper_read = ComputeIsEdgeFaceRead(result.face_class[1]);
+  if (is_lower_read && is_upper_read) {
+    return result;
+  }
+  if (is_lower_read || is_upper_read) {
+    const int sign = is_upper_read ? 1 : -1;
+    Vec3 point_q = frame.owner_centre;
+    const double derivative_offset = is_derivative_high ? 0.5 * frame.cell_width : -0.5 * frame.cell_width;
+    const double along_offset = is_along_high ? 0.5 * frame.cell_width : -0.5 * frame.cell_width;
+    point_q = ComputeWithCoordAlongAxis(
+        point_q,
+        derivative_axis,
+        math::ComputeAlongAxis(frame.owner_centre, derivative_axis) + derivative_offset
+    );
+    point_q = ComputeWithCoordAlongAxis(
+        point_q,
+        along_axis,
+        math::ComputeAlongAxis(frame.owner_centre, along_axis) + along_offset
+    );
+    const int solid_index = FindStickSolid(inputs, along_axis, sign, point_q, frame.cell_width);
+    if (solid_index >= 0) {
+      const contact::Solid& solid = inputs.solids[solid_index];
+      const double slip_length = inputs.solid_slip_length != nullptr ? inputs.solid_slip_length[solid_index] : 0.0;
+      const double stick_distance = 0.5 * frame.cell_width;
+      result.solid_index = solid_index;
+      result.stick_distance = stick_distance;
+      result.coefficient = sign * 0.5 / math::Sqrt(stick_distance * (stick_distance + slip_length));
+      result.velocity = contact::ComputeSolidVelocity(solid, solid.pose_at_step_start, point_q);
+      return result;
+    }
+  }
+  FindReplacementPair(inputs, frame, derivative_axis, along_axis, lower_cell, result);
+  return result;
+}
+
+// The most coefficients one edge shear point holds: two derivatives with two faces each.
+inline constexpr int kMaxEdgeShearCoefficients = 4;
+
+// An edge shear point, or why there is none.
+struct EdgeShearPoint {
+  bool is_made = false;  // False: this cell builds no edge shear point at that edge (see item for a failure).
+  RatePointItemResult item{};
+  DeformationRatePoint point{};  // first_coefficient is 0: the caller places the coefficients.
+  FaceCoefficient coefficients[kMaxEdgeShearCoefficients]{};  // NOLINT(modernize-avoid-c-arrays): by face place.
+};
+
+// Where the coefficients of an edge shear point are gathered.
+struct EdgeShearTerms {
+  FaceCoefficient entries[kMaxEdgeShearCoefficients]{};  // NOLINT(modernize-avoid-c-arrays)
+  int entry_count = 0;
+  double rate_from_solids = 0;  // 1/s.
+};
+
+// Adds the face `face`, read, with coefficient `coefficient` (1/m) to `terms`: a solved face adds the coefficient; a
+// solid-flow face is given, so it adds the entry with coefficient 0 and coefficient x the solid's flow through it
+// (solid_volume_rate over its area) to rate_from_solids.
+FLUIDITY_CPU_AND_GPU inline void ApplyFaceTerm(
+    const EdgeShearInputs& inputs,
+    double cell_width,
+    grid::FacePlaceIndex face,
+    double coefficient,
+    EdgeShearTerms& terms
+) {
+  double stored_coefficient = coefficient;
+  if (ComputeEdgeFaceClass(inputs, face, cell_width) == EdgeFaceClass::kSolidFlowFace) {
+    const double solid_flow_velocity =
+        inputs.geometry.face_pieces[face.value].solid_volume_rate / grid::ComputeFaceArea(inputs.tables, face);
+    terms.rate_from_solids += coefficient * solid_flow_velocity;
+    stored_coefficient = 0.0;
+  }
+  terms.entries[terms.entry_count].face_piece_index = face;
+  terms.entries[terms.entry_count].coefficient = stored_coefficient;
+  ++terms.entry_count;
+}
+
+// Adds what one derivative reads to `terms`, in the order lower face, upper face, then the solid's term: both read, the
+// nominal pair with -/+ 0.5 / h; one read and a solid, the read face with the rule (a) coefficient and, in
+// rate_from_solids, minus that coefficient times the solid's velocity along `derivative_axis` at Q; else the
+// replacement pair of rule (b) with -/+ 0.5 / h, when there is one.
+FLUIDITY_CPU_AND_GPU inline void ApplyDerivativeTerms(
+    const EdgeShearInputs& inputs,
+    double cell_width,
+    Axis derivative_axis,
+    const EdgeDerivativeResult& result,
+    EdgeShearTerms& terms
+) {
+  const double pair_coefficient = 0.5 / cell_width;
+  const bool is_lower_read = ComputeIsEdgeFaceRead(result.face_class[0]);
+  const bool is_upper_read = ComputeIsEdgeFaceRead(result.face_class[1]);
+  if (is_lower_read && is_upper_read) {
+    ApplyFaceTerm(inputs, cell_width, result.nominal_faces[0], -pair_coefficient, terms);
+    ApplyFaceTerm(inputs, cell_width, result.nominal_faces[1], pair_coefficient, terms);
+    return;
+  }
+  if (result.solid_index >= 0) {
+    const grid::FacePlaceIndex read_face = is_upper_read ? result.nominal_faces[1] : result.nominal_faces[0];
+    ApplyFaceTerm(inputs, cell_width, read_face, result.coefficient, terms);
+    terms.rate_from_solids += -result.coefficient * math::ComputeAlongAxis(result.velocity, derivative_axis);
+    return;
+  }
+  if (result.replacement_faces[0].value != grid::kNoIndex) {
+    ApplyFaceTerm(inputs, cell_width, result.replacement_faces[0], -pair_coefficient, terms);
+    ApplyFaceTerm(inputs, cell_width, result.replacement_faces[1], pair_coefficient, terms);
+  }
+}
+
+// Builds the edge shear point of the axis pair (`first_axis`, `second_axis`) at corner `corner_number` of the active
+// cell at `cell`, when `cell` builds one.
+//
+// Method: FindEdgeFrame says whether the edge is an edge point built by this cell. Then the wet quarters must connect
+//   (ComputeIsEdgeConnected), else the item is kLiquidAtEdgeNotConnected. The derivative of the velocity along the
+//   first axis, then the one along the second axis, is ComputeEdgeDerivative, and ApplyDerivativeTerms gathers its
+//   coefficients and its part of rate_from_solids. The coefficients are by ascending face place. A point with no
+//   coefficient (both derivatives found no pair) is no rate point. The weight is the edge frame's.
+// Units: coefficients in 1/m, rate_from_solids in 1/s, the weight in kg m2/s.
+// Fails: kLiquidAtEdgeNotConnected  the wet quarters do not connect through open connections (is_made false)
+//        kNotFinite                 the weight, a coefficient or rate_from_solids is not finite
+FLUIDITY_CPU_AND_GPU inline EdgeShearPoint BuildEdgeShearPoint(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    Axis first_axis,
+    Axis second_axis,
+    int corner_number
+) {
+  EdgeShearPoint result;
+  const EdgeFrame frame = FindEdgeFrame(inputs, cell, first_axis, second_axis, corner_number);
+  if (!frame.is_edge_point) {
+    return result;
+  }
+  if (!ComputeIsEdgeConnected(inputs, frame)) {
+    result.item.error = ViscosityError::kLiquidAtEdgeNotConnected;
+    return result;
+  }
+  EdgeShearTerms terms;
+  const EdgeDerivativeResult first_result = ComputeEdgeDerivative(inputs, frame, first_axis);
+  ApplyDerivativeTerms(inputs, frame.cell_width, first_axis, first_result, terms);
+  const EdgeDerivativeResult second_result = ComputeEdgeDerivative(inputs, frame, second_axis);
+  ApplyDerivativeTerms(inputs, frame.cell_width, second_axis, second_result, terms);
+  if (terms.entry_count == 0) {
+    return result;
+  }
+  double nonfinite_value = frame.weight;
+  bool is_every_value_finite = math::IsFinite(frame.weight) && math::IsFinite(terms.rate_from_solids);
+  if (!math::IsFinite(terms.rate_from_solids)) {
+    nonfinite_value = terms.rate_from_solids;
+  }
+  for (int entry = 0; entry < terms.entry_count; ++entry) {
+    if (!math::IsFinite(terms.entries[entry].coefficient)) {
+      is_every_value_finite = false;
+      nonfinite_value = terms.entries[entry].coefficient;
+    }
+  }
+  if (!is_every_value_finite) {
+    result.item.error = ViscosityError::kNotFinite;
+    result.item.magnitude = nonfinite_value;
+    return result;
+  }
+  // Insertion sort by face place: at most four entries.
+  for (int entry = 1; entry < terms.entry_count; ++entry) {
+    const FaceCoefficient moving = terms.entries[entry];
+    int position = entry;
+    while (position > 0 && terms.entries[position - 1].face_piece_index.value > moving.face_piece_index.value) {
+      terms.entries[position] = terms.entries[position - 1];
+      --position;
+    }
+    terms.entries[position] = moving;
+  }
+  for (int entry = 0; entry < terms.entry_count; ++entry) {
+    result.coefficients[entry] = terms.entries[entry];
+  }
+  result.is_made = true;
+  result.point.kind = RatePointKind::kEdgeShear;
+  result.point.first_axis = first_axis;
+  result.point.second_axis = second_axis;
+  result.point.cell = grid::ToCellId(inputs.tables, cell);
+  result.point.first_coefficient = 0;
+  result.point.coefficient_count = terms.entry_count;
+  result.point.point_weight = frame.weight;
+  result.point.rate_from_solids = terms.rate_from_solids;
+  return result;
+}
+
+// The most edge shear points one cell builds: 3 axis pairs, 4 quarters each.
+inline constexpr int kMaxEdgeShearPointsPerCell = 12;
+
+// The edge shear points one cell builds, in axis pair order (XY, XZ, YZ), then corner number.
+struct CellShearPoints {
+  EdgeShearPoint points[kMaxEdgeShearPointsPerCell]{};  // NOLINT(modernize-avoid-c-arrays)
+  int point_count = 0;
+  std::int32_t coefficient_count = 0;  // The coefficients of all the points.
+};
+
+// Builds the edge shear points that the active cell at `cell` builds: for each axis pair, in the order XY, XZ, YZ, and
+// each corner number 0 to 3 (BuildEdgeShearPoint). Gives the first item that failed, else an item with no error, and
+// then `points` holds only the points made.
+FLUIDITY_CPU_AND_GPU inline RatePointItemResult
+BuildShearPointsOfCell(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell, CellShearPoints& points) {
+  points.point_count = 0;
+  points.coefficient_count = 0;
+  for (int pair_number = 0; pair_number < 3; ++pair_number) {
+    const Axis first_axis = pair_number == 2 ? Axis::kY : Axis::kX;
+    const Axis second_axis = pair_number == 0 ? Axis::kY : Axis::kZ;
+    for (int corner_number = 0; corner_number < 4; ++corner_number) {
+      const EdgeShearPoint built = BuildEdgeShearPoint(inputs, cell, first_axis, second_axis, corner_number);
+      if (built.item.error != ViscosityError::kNone) {
+        return built.item;
+      }
+      if (built.is_made) {
+        points.points[points.point_count] = built;
+        ++points.point_count;
+        points.coefficient_count += built.point.coefficient_count;
+      }
+    }
   }
   return {};
 }

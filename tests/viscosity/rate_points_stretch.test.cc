@@ -45,6 +45,18 @@
 namespace fluidity::viscosity {
 namespace {
 
+// The stretch points of a snapshot, in order: a build also holds the edge shear points, which these tests leave to the
+// shear tests (rate_points.shear.test.cc).
+std::vector<DeformationRatePoint> FindStretchPoints(const RatePointsSnapshot& snapshot) {
+  std::vector<DeformationRatePoint> stretch_points;
+  for (const DeformationRatePoint& point : snapshot.points) {
+    if (point.kind == RatePointKind::kStretch) {
+      stretch_points.push_back(point);
+    }
+  }
+  return stretch_points;
+}
+
 // clang-tidy: a test expands one branch for each EXPECT_ macro, so a loop of checks counts as complex.
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 
@@ -277,8 +289,8 @@ std::unique_ptr<FieldScene> BuildFieldScene(const RandomField& field, int field_
       .run_on = RunOn::kCpu,
       .max_face_count = std::int64_t{block_count} * grid::kFacePlacesPerBlock,
       .max_cell_count = cell_count,
-      .max_rate_point_count = 3 * cell_count,
-      .max_coefficient_count = 3 * cell_count * kMaxFacesPerRatePoint,
+      .max_rate_point_count = kMaxRatePointsPerCell * cell_count,
+      .max_coefficient_count = kMaxRatePointsPerCell * cell_count * kMaxFacesPerRatePoint,
       .max_solids = 4,
   };
   std::expected<RunMemory, BufferError> buffers_memory =
@@ -364,7 +376,7 @@ FieldCounts CheckField(FieldScene& held, std::mt19937_64& generator) {
   std::vector<double> rate_sum(cell_places, 0.0);
   std::vector<double> term_size_sum(cell_places, 0.0);
   std::vector<int> point_count(cell_places, 0);
-  for (const DeformationRatePoint& point : snapshot.points) {
+  for (const DeformationRatePoint& point : FindStretchPoints(snapshot)) {
     const grid::CellPlaceIndex cell = grid::FindCellPlace(tables, point.cell);
     if (cell.value == grid::kNoIndex) {
       ADD_FAILURE() << "a rate point of a cell that is not in the grid";
@@ -407,7 +419,7 @@ FieldCounts CheckField(FieldScene& held, std::mt19937_64& generator) {
     counts.meaningful_cell_count += std::abs(actual) >= 1e-3 * scale ? 1 : 0;
     counts.partly_filled_cell_count += cell_geometry.open_volume != cell_geometry.filled_volume ? 1 : 0;
   }
-  for (const DeformationRatePoint& point : snapshot.points) {
+  for (const DeformationRatePoint& point : FindStretchPoints(snapshot)) {
     counts.driven_cell_count += point.rate_from_solids != 0.0 ? 1 : 0;
   }
   return counts;

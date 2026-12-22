@@ -103,3 +103,10 @@ fluidity_add_test(
   LABEL cpu
   LINKS fluidity_viscosity_test_support
 )
+
+fluidity_add_test(
+  viscosity_rate_points_shear_test
+  SOURCES rate_points.shear.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
+)

@@ -13,13 +13,14 @@
 namespace fluidity::viscosity {
 namespace {
 
-// Runs the viscosity item, the coefficient count and the stretch item for the one cell at place 0 of `tables`, and
-// writes a number that depends on each result to `output`.
+// Runs the viscosity item, the coefficient count, the stretch item and the edge shear points for the one cell at place
+// 0 of `tables`, and writes a number that depends on each result to `output`.
 __global__ void ComputeWithEverySharedRatePointStep(
     grid::GridTables tables,
     const pressure::CellGeometry* cell_geometries,
     const pressure::FacePieceGeometry* face_pieces,
     const CellAmountsOnProcessor amounts,
+    const EdgeShearInputs shear_inputs,
     DeformationRatePoint* points,
     FaceCoefficient* coefficients,
     double* output
@@ -30,9 +31,13 @@ __global__ void ComputeWithEverySharedRatePointStep(
   const StretchPointOutputs outputs = {.points = points, .coefficients = coefficients, .first_coefficient = 0};
   const RatePointItemResult item =
       BuildStretchPointsOfCell(tables, cell_geometries[0], face_pieces, cell, cell_viscosity.viscosity, outputs);
+  CellShearPoints shear_points;
+  const RatePointItemResult shear_item = BuildShearPointsOfCell(shear_inputs, cell, shear_points);
   output[0] = cell_viscosity.viscosity + static_cast<double>(coefficient_count);
   output[1] = static_cast<double>(static_cast<int>(item.error))
       + static_cast<double>(static_cast<int>(cell_viscosity.item.error));
+  output[2] = static_cast<double>(static_cast<int>(shear_item.error)) + static_cast<double>(shear_points.point_count)
+      + static_cast<double>(shear_points.coefficient_count);
 }
 
 TEST(ComputeWithEverySharedRatePointStep, BuiltForTheGpu_HasAnAddress) {

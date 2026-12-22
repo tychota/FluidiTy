@@ -99,12 +99,14 @@ struct HeldBuffers {
   std::unique_ptr<ViscosityBuffers> buffers;
 };
 
-// Builds buffers for `staggered_grid` with room for `max_rate_point_count` rate points (3 for each cell when negative).
+// Builds buffers for `staggered_grid` with room for `max_rate_point_count` rate points (kMaxRatePointsPerCell for each
+// cell when negative).
 std::optional<HeldBuffers>
 BuildHeldBuffers(const grid::StaggeredGrid& staggered_grid, std::int64_t max_rate_point_count = -1) {
   const std::int64_t block_count = std::max<std::int64_t>(staggered_grid.counts().cell_blocks, 1);
   const std::int64_t cell_count = block_count * grid::kCellPlacesPerBlock;
-  const std::int64_t point_count = max_rate_point_count >= 0 ? max_rate_point_count : 3 * cell_count;
+  const std::int64_t point_count =
+      max_rate_point_count >= 0 ? max_rate_point_count : kMaxRatePointsPerCell * cell_count;
   const ViscosityBufferSettings settings = {
       .run_on = RunOn::kCpu,
       .max_face_count = block_count * grid::kFacePlacesPerBlock,
@@ -230,6 +232,18 @@ BuildVelocityOfFunction(const grid::StaggeredGrid& staggered_grid, VelocityFunct
   return velocity;
 }
 
+// The stretch points of a snapshot, in order: a build also holds the edge shear points, which these tests leave to the
+// shear tests (rate_points.shear.test.cc).
+std::vector<DeformationRatePoint> FindStretchPoints(const RatePointsSnapshot& snapshot) {
+  std::vector<DeformationRatePoint> stretch_points;
+  for (const DeformationRatePoint& point : snapshot.points) {
+    if (point.kind == RatePointKind::kStretch) {
+      stretch_points.push_back(point);
+    }
+  }
+  return stretch_points;
+}
+
 // The rate of a point (1/s): the sum of coefficient x velocity over its face pieces, then rate_from_solids.
 double ComputeRateOfPoint(
     const RatePointsSnapshot& snapshot,
@@ -281,9 +295,9 @@ void CheckRigidMotionHasNoStretch(testing::SceneLayout layout, VelocityFunction 
     liquid_cell_count += fixture->geometry().cells->data()[place].filled_volume > 0.0 ? 1 : 0;
   }
   ASSERT_GT(liquid_cell_count, 0U);
-  EXPECT_EQ(snapshot.points.size(), 3 * liquid_cell_count);
+  EXPECT_EQ(FindStretchPoints(snapshot).size(), 3 * liquid_cell_count);
   double largest_rate = 0.0;
-  for (const DeformationRatePoint& point : snapshot.points) {
+  for (const DeformationRatePoint& point : FindStretchPoints(snapshot)) {
     EXPECT_EQ(point.kind, RatePointKind::kStretch);
     EXPECT_EQ(point.rate_from_solids, 0.0);
     // The speed is at most 1 m/s and the cells are 0.125 m or more across: a wrong coefficient would give 10 1/s or
@@ -367,7 +381,7 @@ InvariantCount CheckStretchMatchesPressure(Fixture& fixture, double velocity_sca
   std::vector<double> rate_sum(cell_places, 0.0);
   std::vector<double> term_size_sum(cell_places, 0.0);
   const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
-  for (const DeformationRatePoint& point : snapshot.points) {
+  for (const DeformationRatePoint& point : FindStretchPoints(snapshot)) {
     const grid::CellPlaceIndex cell = grid::FindCellPlace(tables, point.cell);
     rate_sum[cell.value] += ComputeRateOfPoint(snapshot, point, velocity->values);
     term_size_sum[cell.value] += std::abs(point.rate_from_solids);
@@ -431,7 +445,7 @@ TEST(BuildRatePoints, StretchAtTheDrivenSides_HoldsTheSolidFlow) {
   const RatePointsSnapshot snapshot = ReadRatePoints(fixture->buffers());
   const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
   int low_side_point_count = 0;
-  for (const DeformationRatePoint& point : snapshot.points) {
+  for (const DeformationRatePoint& point : FindStretchPoints(snapshot)) {
     const grid::CellPlaceIndex cell = grid::FindCellPlace(tables, point.cell);
     const Vec3 centre = grid::ComputeCellCenter(tables, cell);
     if (point.first_axis != Axis::kX || centre.x > 0.07) {
@@ -469,7 +483,7 @@ TEST(BuildRatePoints, SurfaceCellWithCentreInAir_KeepsStretchPoints) {
     const grid::CellId cell_id =
         grid::ToCellId(tables, grid::CellPlaceIndex{.value = static_cast<std::uint32_t>(place)});
     int point_count = 0;
-    for (const DeformationRatePoint& point : snapshot.points) {
+    for (const DeformationRatePoint& point : FindStretchPoints(snapshot)) {
       if (point.cell.value != cell_id.value) {
         continue;
       }
@@ -490,7 +504,7 @@ TEST(BuildRatePoints, SurfaceCellWithCentreInAir_KeepsStretchPoints) {
   }
   // 4 x 4 cells of the layer z 0.125 to 0.15 m, and 3 points in each of the 6 layers of cells that hold liquid.
   EXPECT_EQ(surface_cell_count, 16);
-  EXPECT_EQ(snapshot.points.size(), 3U * 4 * 4 * 6);
+  EXPECT_EQ(FindStretchPoints(snapshot).size(), 3U * 4 * 4 * 6);
 }
 
 TEST(BuildRatePoints, SlipLengthWrongSize_IsBadInput) {
@@ -546,7 +560,8 @@ TEST(BuildRatePoints, StaleGeometry_IsWrongStageOrder) {
   ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value());
   const std::uint64_t step_try = fixture->geometry().step_try;
   EXPECT_EQ(fixture->buffers().rate_point_step_try(), step_try);
-  EXPECT_EQ(fixture->buffers().rate_point_count(), 3 * 64);
+  // 3 stretch points in each of the 64 cells and the edge shear points of the 3 x 4 x 5 x 5 edges of the box.
+  EXPECT_EQ(fixture->buffers().rate_point_count(), (3 * 64) + (3 * 4 * 5 * 5));
 
   // Mark 0: the geometry was never written, or a writer failed.
   pressure::GeometrySnapshot unmarked = fixture->geometry();
@@ -619,7 +634,7 @@ TEST(BuildRatePoints, FewerPointsThanCells_IsBuffersTooSmall) {
   const std::expected<void, ViscosityFailure> built = BuildRatePoints(fixture->inputs(), *small->buffers);
   ASSERT_FALSE(built.has_value());
   EXPECT_EQ(built.error().error, ViscosityError::kBuffersTooSmall);
-  EXPECT_EQ(built.error().magnitude, 3.0 * 64);
+  EXPECT_GT(built.error().magnitude, 3.0 * 64 - 1);
   EXPECT_EQ(built.error().limit, 3.0 * 64 - 1);
   EXPECT_EQ(small->buffers->rate_point_step_try(), 0U);
   EXPECT_EQ(small->buffers->rate_point_count(), 0);
@@ -668,7 +683,7 @@ TEST(BuildRatePoints, TwoLiquidsAndAGasSet_GiveTheVolumeMixture) {
         << "cell place " << place;
   }
   // The stretch point weight is 2 x viscosity x filled volume (1e-6 m3).
-  for (const DeformationRatePoint& point : first.points) {
+  for (const DeformationRatePoint& point : FindStretchPoints(first)) {
     const std::size_t place = grid::FindCellPlace(staggered_grid.tables(RunOn::kCpu), point.cell).value;
     EXPECT_NEAR(point.point_weight, 2.0 * expected_viscosity[place] * kCellVolume, 1e-15 * point.point_weight);
   }

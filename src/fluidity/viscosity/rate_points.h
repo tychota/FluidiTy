@@ -1,4 +1,5 @@
-// The rate points of one step, built from the liquid geometry: the viscosity of each cell and its stretch points.
+// The rate points of one step, built from the liquid geometry: the viscosity of each cell, its stretch points and its
+// edge shear points.
 //
 // Purpose: turn the liquid geometry and the particles' amounts into the list of rate points that the viscous
 //   operator applies, so the operator and the pressure solve read one set of coefficients.
@@ -10,8 +11,12 @@
 //   goes into its `rate_from_solids`. Pressure's flow imbalance counts the same pieces, so in a cell with an
 //   equation the three stretch rates add up to minus the flow imbalance over the open volume. The stretch points
 //   are read from the geometry alone, not from the equations, so a surface cell whose centre is in air but that
-//   holds liquid keeps its stretch points and its drag. The shear points and the given faces come with the later
-//   steps of the builder; this part writes the coefficients as the plain values in 1/m.
+//   holds liquid keeps its stretch points and its drag. An edge shear point is the half sum of two derivatives, each
+//   read from a pair of face pieces a cell width apart: a face that is missing sticks to the solid whose face lies on
+//   the plane between the pair (half a cell from the read face, with the solid's slip length), or is replaced by the
+//   nearest read pair of the liquid surface; a face closed on the surface of a fixed or driven solid is given at the
+//   solid's flow. The fitted points come with the later steps of the builder; this part writes the coefficients as
+//   the plain values in 1/m.
 //   Every failed call leaves the rate point mark of the buffers at 0, a failed input check included, so a later
 //   reader fails kWrongStageOrder.
 //   Example: a cell of 0.1 m full of liquid at 1 Pa s, open on all six sides: viscosity 1 Pa s; three points of
@@ -19,6 +24,7 @@
 //
 // Words:
 //   rate point mark  the step_try of the call that wrote the rate points, kept in ViscosityBuffers
+//   missing face     a face of a pair that rule M does not read (no place, not read), see viscosity/rate_point_steps.h
 // Owns:    RatePointInputs, BuildRatePoints, RatePointsSnapshot, ReadRatePoints
 // Uses:    CPU-only guard (base/cpu_only.h), Solid (contact/solid_shapes.h), CellBlockRange (grid/grid_ids.h),
 //          FaceValues (grid/grid_values.h), StaggeredGrid (grid/staggered_grid.h), GeometrySnapshot
@@ -65,9 +71,11 @@ struct RatePointInputs {
   std::span<const contact::Solid> solids;  // Ascending solid_id.
   // m, one per entry of `solids`, or empty (every solid sticks). 0 is full stick; +infinity is free slip.
   std::span<const double> solid_slip_length;
-  // kg; 0 marks a given face. Read by the later steps of the builder, not by the stretch points.
+  // kg; 0 marks a given face. Read by the edge shear points (rule M: a face is solved when its inertia is above 0 and
+  // it is not closed). Null: a face has inertia when its piece ends are liquid to liquid or liquid to air.
   const grid::FaceValues<double>* face_inertia = nullptr;
-  // m/s. Read by the later steps of the builder, not by the stretch points.
+  // m/s. Read by the later steps of the builder, not by the stretch or shear points: a solid-flow face is given at its
+  // solid flow, never at this array.
   const grid::FaceValues<double>* velocity_before_pressure = nullptr;
   double step_duration = 0;  // s, positive.
 };
@@ -87,6 +95,11 @@ struct RatePointInputs {
 //   point's coefficients are by ascending face place, `sign x open_area / open_volume` with sign +1 on the high side,
 //   and its rate_from_solids is the sum of `sign x solid_volume_rate / open_volume`. The weight is 2 x viscosity x
 //   filled_volume. Points are written compactly from index 0.
+//   Step 4 also writes the edge shear points. Each same-size edge is built once, by the lowest CellId among its cells
+//   (liquid or not), as the half sum of the derivatives along its two axes with coefficients -/+ 0.5 / h on a face
+//   pair. The weight is the shear weight of the four quarters (ComputeShearWeight), and no point is made at zero
+//   weight, in a cell crossed by a solid or when both derivatives find no pair. A cell's shear points come after its
+//   stretch points, by axis pair XY, XZ, YZ and corner 0 to 3.
 //   Step 5 sets the counts and the mark.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, weights in kg m2/s, viscosity in Pa s.
 // Order: points by block of the range, then ascending cell place (the order of CellId inside a block), then axis.
@@ -113,6 +126,9 @@ struct RatePointInputs {
 //        Steps 3 and 4 report the first item in this order: the viscosity of all cells before the stretch points.
 //        kBadInput           an ingredient volume is negative or not finite (cell_index the cell that read it); an
 //                            open volume is not above 0 or a piece has a negative open area (cell_index the cell)
+//        kLiquidAtEdgeNotConnected  the liquid quarters around an edge are not joined through open face pieces
+//        (cell_index
+//                            the cell that builds the edge); reported after any stretch point failure
 //        kNotFinite          a viscosity, a coefficient, a solid rate or a weight is not finite
 //        kBuffersTooSmall    also from step 4, when the points or the coefficients of a cell do not fit
 //        A failure from step 3 or 4 leaves the points and cell_viscosity unspecified.

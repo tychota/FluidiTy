@@ -45,7 +45,7 @@ enum class ViscosityError : std::uint8_t {
   kWrongStageOrder,
   kTooFewNearbyFaces,  // A fitted shear point found fewer than four independent face positions.
   kLiquidAtEdgeNotConnected,  // Liquid quarters around an edge do not touch through an open face.
-  kNoFacePairForShear,  // An edge point with positive weight has no usable pair of faces.
+  kNoFacePairForShear,  // Not returned: a derivative with no usable pair of faces contributes nothing.
   kNotFinite,  // A weight, coefficient or solver value became infinite or NaN.
   kVelocitySolveDidNotConverge,  // The inner solve used all its iterations. Shorten the step.
   kPressureSolveDidNotConverge,  // The outer loop used all its iterations or found no usable direction.
