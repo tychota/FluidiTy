@@ -104,3 +104,8 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   implementer running (BASE 6ff84604; Ruling 59 in ledger: maps as pressure's failure_mapping.h). Its shared
   header's gpu_compile test is compiled at the CUDA check after Task 10. A Task 5 fix round, if any, waits for
   Task 6's commit (one gate at a time).
+- 2026-12-22 (session 2, handover 1): Task 6 complete (26e4a639). Task 5 fix round 2 c83a79a4, re-review 2 running.
+  Task 7 (9486052c) Opus review Needs fixes (1 I); fix round 1 running (FIX_BASE c83a79a4) -> then a scoped
+  re-review. Briefs ready: task-8 (Ruling 60, "upper bound"), task-9 (reference of the fit's candidates; creates
+  fluidity_viscosity_test_support). CUDA check after Task 10 (covers 6, 7, 10 shared headers). Carried: mean-by-mass
+  pin into the BuildRatePoints task (ledger, Task 7 review M4).
