@@ -1471,8 +1471,12 @@ struct FittedPositionReader {
     }
     const grid::FacePlaceIndex face = faces->faces[index];
     const Vec3 open_centre = inputs->geometry.face_piece_centres[face.value].liquid_covered_open_centre;
-    const Vec3 offset = ComputeOffsetInWidths(open_centre, cell_centre, cell_width);
-    return {.face_piece_index = face, .offset = offset, .sort_key = math::Dot(offset, offset)};
+    // Assigned field by field: nvcc (#177-D) may count a local that only designated initializers read as unused.
+    NearbyFacePosition position{};
+    position.face_piece_index = face;
+    position.offset = ComputeOffsetInWidths(open_centre, cell_centre, cell_width);
+    position.sort_key = math::Dot(position.offset, position.offset);
+    return position;
   }
 };
 
@@ -1531,7 +1535,10 @@ FLUIDITY_CPU_AND_GPU inline RatePointItemResult FindAxisFit(
       .cell_width = cell_width,
   };
   const int position_count = fit.faces.count + (solid_point.is_found ? 1 : 0);
-  return {.error = ComputeFittedChangeFrom(position_count, reader, cell_width, &fit.change)};
+  // Assigned, not a designated initializer, for the reason at FittedPositionReader.
+  RatePointItemResult fitted{};
+  fitted.error = ComputeFittedChangeFrom(position_count, reader, cell_width, &fit.change);
+  return fitted;
 }
 
 // Where the coefficients of a fitted shear point are gathered.
@@ -1569,7 +1576,9 @@ FLUIDITY_CPU_AND_GPU inline void ApplyFitTerms(
       terms.rate_from_solids += half_coefficient * solid_flow_velocity;
       stored_coefficient = 0.0;
     }
-    terms.entries[terms.entry_count] = {.face_piece_index = picked.face_piece_index, .coefficient = stored_coefficient};
+    FaceCoefficient& entry = terms.entries[terms.entry_count];
+    entry.face_piece_index = picked.face_piece_index;
+    entry.coefficient = stored_coefficient;
     ++terms.entry_count;
   }
 }
@@ -1764,17 +1773,24 @@ ApplyGivenStretchFaces(const EdgeShearInputs& inputs, DeformationRatePoint* poin
 
 // Scales the stored coefficients of a rate point in place by sqrt(step_duration x point_weight) (the viscous
 // operator reads them scaled). rate_from_solids stays unscaled.
-// Fails: kNotFinite when a scaled coefficient is not finite (face_place the coefficient's face, magnitude the value).
+// Fails: kNotFinite when a scaled coefficient is not finite (face_place the coefficient's face, magnitude the value);
+//   no coefficient of the point is written then.
 FLUIDITY_CPU_AND_GPU inline RatePointItemResult
 ApplyCoefficientScale(const DeformationRatePoint& point, FaceCoefficient* coefficients, double step_duration) {
   const double scale = math::Sqrt(step_duration * point.point_weight);
+  // Step 1: find the first scaled coefficient that is not finite, before any is written, so a failing point keeps its
+  // stored values and the same call, run again, gives the same failure.
   for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
-    FaceCoefficient& stored = coefficients[point.first_coefficient + entry];
+    const FaceCoefficient& stored = coefficients[point.first_coefficient + entry];
     const double scaled = stored.coefficient * scale;
     if (!math::IsFinite(scaled)) {
       return {.error = ViscosityError::kNotFinite, .face_place = stored.face_piece_index.value, .magnitude = scaled};
     }
-    stored.coefficient = scaled;
+  }
+  // Step 2: write them.
+  for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
+    FaceCoefficient& stored = coefficients[point.first_coefficient + entry];
+    stored.coefficient = stored.coefficient * scale;
   }
   return {};
 }

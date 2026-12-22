@@ -15,14 +15,14 @@
 //   piece            the bytes of one array inside a RunMemory (base/run_memory.h)
 //   memory estimate  the list of entries of a module: every array it will allocate
 //   failure key      the number whose smallest value names the first failure of a GPU call
-// Owns:    ViscosityBufferSettings, kNoFailureKey, ComputeViscosityBufferBytes, ViscosityBuffers, ViscosityArrays,
-//          ViscosityStatusRecord, MaterialFaceWords, BuildViscosityBuffers, kKeptDirectionCount,
+// Owns:    ViscosityBufferSettings, ComputeViscosityBufferBytes, ViscosityBuffers, ViscosityArrays, MaterialFaceWords,
+// BuildViscosityBuffers, kKeptDirectionCount,
 //          kSealedGasBlobVectors, kMaterialFaceVectors, kFreeSolidVectors, kFreeSolidBlockLength, kSolidPointValues,
 //          kPushValues
 // Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), RunOn (base/run_on.h), Buffer
 //          (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers (base/stable_order.h), CellValues and
 //          FaceValues (grid/grid_values.h), DeformationRatePoint and FaceCoefficient (viscosity/deformation_rate.h),
-//          ViscosityFailure (viscosity/viscosity_error.h)
+//          ViscosityFailure (viscosity/viscosity_error.h), ViscosityStatusRecord (viscosity/viscosity_status_record.h)
 // Implementation uses: BuildViscosityMemoryEstimate (viscosity/viscosity_memory_estimate.h), CheckCanRunOn
 //          (base/check_can_run_on.h), ToViscosityFailure (viscosity/failure_mapping.h)
 // Used by: the memory estimate of the viscosity module, the rate point builder and the viscous solve
@@ -49,6 +49,7 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscosity_status_record.h"
 
 namespace fluidity::viscosity {
 
@@ -102,20 +103,6 @@ struct ViscosityBufferSettings {
 // Fails: never.
 std::uint64_t ComputeViscosityBufferBytes(const ViscosityBufferSettings& settings);
 
-// The failure key of a call that has not failed: the largest 64-bit number, so every real key is smaller.
-inline constexpr std::uint64_t kNoFailureKey = ~std::uint64_t{0};
-
-// A record the GPU writes during a viscosity call and the CPU reads back: the smallest failure key offered, which
-// orders the failures of a call so that the one reported does not depend on the thread order, and the failure that a
-// second launch writes from that key. 40 bytes: failure_key at 0, failure at 8.
-struct ViscosityStatusRecord {
-  std::uint64_t failure_key = kNoFailureKey;  // The smallest key offered, or kNoFailureKey when none.
-  ViscosityFailure failure;  // Written once from the smallest key; error kNone before.
-};
-static_assert(sizeof(ViscosityStatusRecord) == 40, "the CPU and the GPU read one layout of ViscosityStatusRecord");
-static_assert(offsetof(ViscosityStatusRecord, failure_key) == 0, "one layout of ViscosityStatusRecord");
-static_assert(offsetof(ViscosityStatusRecord, failure) == 8, "one layout of ViscosityStatusRecord");
-
 // 16 bytes of the material face entry (A26): the record of one material face that the later stages fill. Plain
 // words, so that the array has its 16 bytes before the stage that gives them names.
 struct MaterialFaceWords {
@@ -156,18 +143,36 @@ struct ViscosityArrays {
   grid::FaceValues<double> scaled_error;
   grid::FaceValues<double> direction;
   grid::FaceValues<double> operator_output;
-  Buffer<double> sealed_gas_blob_vectors;  // kSealedGasBlobVectors per blob.
-  Buffer<double> material_face_vectors;  // kMaterialFaceVectors per material face.
-  Buffer<MaterialFaceWords> material_face_words;  // One per material face.
-  Buffer<double> free_solid_vectors;  // kFreeSolidVectors per free solid.
-  Buffer<double> free_solid_blocks;  // kFreeSolidBlockLength per free solid.
-  Buffer<double> free_solid_factors;  // kFreeSolidBlockLength per free solid.
+  // kSealedGasBlobVectors per blob: vector v (below kSealedGasBlobVectors) of blob b is at b x kSealedGasBlobVectors +
+  // v.
+  Buffer<double> sealed_gas_blob_vectors;
+  // kMaterialFaceVectors per material face: vector v (below kMaterialFaceVectors) of face f is at f x
+  // kMaterialFaceVectors + v.
+  Buffer<double> material_face_vectors;
+  Buffer<MaterialFaceWords> material_face_words;  // One per material face: face f at f.
+  // kFreeSolidVectors per free solid: component k (below 6) of vector v (below 12) of free solid s is at s x
+  // kFreeSolidVectors + 6 v + k.
+  Buffer<double> free_solid_vectors;
+  // kFreeSolidBlockLength per free solid, the 6 x 6 block (and its factor) by matrix row: the entry in matrix row r and
+  // column c of free solid s is at s x kFreeSolidBlockLength + 6 r + c.
+  Buffer<double> free_solid_blocks;
+  Buffer<double> free_solid_factors;
   Buffer<std::int32_t> solid_index_of_point;  // One per rate point.
-  Buffer<double> solid_point_coefficients;  // kSolidPointValues per rate point.
-  Buffer<double> solid_push_partials;  // kPushValues per solid, per cell block.
-  Buffer<double> push_on_solids;  // kPushValues per solid, on the processor.
+  // kSolidPointValues per rate point: coefficient k (below 6) of rate point p is at p x kSolidPointValues + k.
+  Buffer<double> solid_point_coefficients;
+  // kPushValues per solid, per cell block, by block: value k (below 6) of solid s in cell block b is at
+  // (b x settings().max_solids + s) x kPushValues + k.
+  Buffer<double> solid_push_partials;
+  // kPushValues per solid, on the processor: value k of solid s is at s x kPushValues + k (force, then torque).
+  Buffer<double> push_on_solids;
   // The CPU copy of the push on solids: kPushValues doubles per solid, always in CPU memory.
   Buffer<double> push_on_solids_cpu;
+  // The work arrays of the GPU build, cell places + 1 entries each, empty on the CPU. Entry i of both is for the i-th
+  // cell place of the block range being built: first the number of rate points and of coefficients the cell holds, then
+  // the exclusive prefix sums in place, so that entry i is the first rate point and the first coefficient of cell i,
+  // and the last entry the total.
+  Buffer<std::uint32_t> first_point_of_cell;
+  Buffer<std::uint32_t> first_coefficient_of_cell;
   Buffer<ViscosityStatusRecord> status_record;  // One record on the GPU; empty on the CPU.
   std::optional<SumBuffers> sum_buffers;
   std::optional<OrderBuffers> order_buffers;

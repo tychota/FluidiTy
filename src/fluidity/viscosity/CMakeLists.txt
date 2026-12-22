@@ -2,8 +2,10 @@ fluidity_add_headers(
   deformation_rate.h
   failure_mapping.h
   fitted_change.h
+  rate_point_build_steps.h
   rate_point_steps.h
   rate_points.h
+  rate_points_gpu.h
   viscosity_advice.h
   viscosity_buffers.h
   viscosity_capability.h
@@ -12,6 +14,7 @@ fluidity_add_headers(
   viscosity_memory_estimate.h
   viscosity_pass_steps.h
   viscosity_passes.h
+  viscosity_status_record.h
 )
 
 target_sources(
@@ -25,6 +28,11 @@ target_sources(
     viscosity_memory_estimate.cc
     viscosity_passes_cpu.cc
 )
+fluidity_add_gpu_sources(rate_points_gpu.cu)
+# ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
+# with CUDA shows the stack the GPU functions keep against the driver's default (rate_points_gpu.h). Source properties
+# are seen only in the folder that made the target, so the line names the library's folder.
+set_source_files_properties(rate_points_gpu.cu TARGET_DIRECTORY fluidity PROPERTIES COMPILE_OPTIONS "-Xptxas=-v")
 
 fluidity_add_test(viscosity_failure_mapping_test SOURCES failure_mapping.test.cc LABEL cpu)
 fluidity_add_test(viscosity_error_message_test SOURCES viscosity_error_message.test.cc LABEL cpu)
@@ -55,6 +63,24 @@ fluidity_add_test(
   SOURCES viscosity_pass_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
+fluidity_add_test(viscosity_rate_point_build_steps_test SOURCES rate_point_build_steps.test.cc LABEL cpu)
+fluidity_add_test(
+  viscosity_rate_point_build_steps_shared_gpu_compile_test
+  SOURCES rate_point_build_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(
+  viscosity_rate_points_no_gpu_test
+  SOURCES rate_points.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_viscosity_test_support
+)
+fluidity_add_test(viscosity_status_record_test SOURCES viscosity_status_record.test.cc LABEL cpu)
+fluidity_add_test(
+  viscosity_status_record_shared_gpu_compile_test
+  SOURCES viscosity_status_record.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(viscosity_advice_test SOURCES viscosity_advice.test.cc LABEL cpu)
 fluidity_add_test(viscosity_capability_test SOURCES viscosity_capability.test.cc LABEL cpu)
 fluidity_add_test(viscosity_buffers_test SOURCES viscosity_buffers.test.cc LABEL cpu)
@@ -65,6 +91,7 @@ fluidity_add_test_library(
   fluidity_viscosity_test_support
   SOURCES
   testing/edge_rules_reference.cc
+  testing/gpu_rate_point_mirror.cc
   testing/nearby_face_positions_reference.cc
   testing/rate_point_fixture.cc
   testing/rate_point_sets_reference.cc

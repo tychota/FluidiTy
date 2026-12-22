@@ -24,6 +24,7 @@
 #include "fluidity/viscosity/failure_mapping.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_memory_estimate.h"
+#include "fluidity/viscosity/viscosity_status_record.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -180,11 +181,14 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
     RunMemory& cpu_run_memory,
     std::span<const MemoryEstimateEntry> estimate
 ) {
+  // Requires, as the public form: one processor for the buffers and the first block, CPU memory for the second.
+  assert(settings.run_on == run_memory.run_on());
+  assert(cpu_run_memory.run_on() == RunOn::kCpu);
   const bool one_block_for_both = &run_memory == &cpu_run_memory;
   const std::size_t run_on_bytes_before = run_memory.handed_out_bytes();
   const std::size_t cpu_bytes_before = cpu_run_memory.handed_out_bytes();
 
-  // Step 3: one piece for each array, in the order of the estimate. Counts are as the estimate states them.
+  // Step 1: one piece for each array, in the order of the estimate. Counts are as the estimate states them.
   const auto cells = static_cast<std::uint64_t>(settings.max_cell_count);
   const auto faces = static_cast<std::uint64_t>(settings.max_face_count);
   const auto points = static_cast<std::uint64_t>(settings.max_rate_point_count);
@@ -240,6 +244,8 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
   arrays.push_on_solids = taker.TakeBuffer<double>(std::uint64_t{settings.max_solids} * kPushValues);
   arrays.push_on_solids_cpu = taker.TakeCpuBuffer<double>(std::uint64_t{settings.max_solids} * kPushValues);
   if (is_gpu_run) {
+    arrays.first_point_of_cell = taker.TakeBuffer<std::uint32_t>(cells + 1);
+    arrays.first_coefficient_of_cell = taker.TakeBuffer<std::uint32_t>(cells + 1);
     arrays.status_record = taker.TakeBuffer<ViscosityStatusRecord>(1);
   }
   arrays.sum_buffers = taker.TakeSumBuffers(block_count);
@@ -248,7 +254,7 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
     return std::unexpected(*taker.failure());
   }
 
-  // Step 4: the status record starts with no failure offered. The pieces come zeroed, and a key of 0 would read as a
+  // Step 2: the status record starts with no failure offered. The pieces come zeroed, and a key of 0 would read as a
   // failure, so the record is written with kNoFailureKey.
   if (is_gpu_run) {
     const ViscosityStatusRecord no_failure = {};
@@ -261,7 +267,7 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
     }
   }
 
-  // Step 5: every array of the estimate was built, and each block handed out what the estimate says for its `where`.
+  // Step 3: every array of the estimate was built, and each block handed out what the estimate says for its `where`.
   // The two sums are added when one block serves both, as in a CPU run.
   const MemoryCounts no_counts = {};
   const std::uint64_t run_on_estimate_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kRunOn);

@@ -15,6 +15,7 @@
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscosity_status_record.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -153,8 +154,10 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
       MemoryWhere::kCpu
   ));
 
-  // Step 6: the status record, on the GPU only.
+  // Step 6: the work arrays of the GPU build and the status record, on the GPU only.
   if (settings.run_on == RunOn::kGpu) {
+    estimate.push_back(BuildEntry("viscosity: first point of cell", cells + 1, kElementBytes<std::uint32_t>));
+    estimate.push_back(BuildEntry("viscosity: first coefficient of cell", cells + 1, kElementBytes<std::uint32_t>));
     estimate.push_back(BuildEntry("viscosity: status record", 1, kElementBytes<ViscosityStatusRecord>));
   }
 

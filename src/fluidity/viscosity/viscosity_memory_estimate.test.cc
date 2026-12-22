@@ -128,15 +128,25 @@ TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheCpu) {
 TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheGpu) {
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(BuildTenBlockSettings(RunOn::kGpu));
   const std::vector<ExpectedEntry> expected = BuildExpectedEntries();
-  ASSERT_EQ(estimate.size(), expected.size() + 3);
+  // The GPU adds the two scan arrays of the rate point build (one entry more than the cells each), the status record,
+  // the sum buffers and the order buffers.
+  ASSERT_EQ(estimate.size(), expected.size() + 5);
   for (std::size_t index = 0; index < expected.size(); ++index) {
     CheckEntryIs(estimate[index], expected[index]);
   }
-  CheckEntryIs(estimate[expected.size()], BuildExpectedEntry("viscosity: status record", 1, 40, 1, kInRunMemory));
+  CheckEntryIs(
+      estimate[expected.size()],
+      BuildExpectedEntry("viscosity: first point of cell", 641, 4, 1, kInRunMemory)
+  );
+  CheckEntryIs(
+      estimate[expected.size() + 1],
+      BuildExpectedEntry("viscosity: first coefficient of cell", 641, 4, 1, kInRunMemory)
+  );
+  CheckEntryIs(estimate[expected.size() + 2], BuildExpectedEntry("viscosity: status record", 1, 40, 1, kInRunMemory));
   const SumBuffersSize sum_size = ComputeSumBuffersSize(RunOn::kGpu);
   const OrderBuffersSize order_size = ComputeOrderBuffersSize(RunOn::kGpu);
   CheckEntryIs(
-      estimate[expected.size() + 1],
+      estimate[expected.size() + 3],
       BuildExpectedEntry(
           "viscosity: sum buffers",
           sum_size.bytes_per_item * 10ULL + sum_size.fixed_bytes,
@@ -146,7 +156,7 @@ TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheGpu) {
       )
   );
   CheckEntryIs(
-      estimate[expected.size() + 2],
+      estimate[expected.size() + 4],
       BuildExpectedEntry(
           "viscosity: order buffers",
           order_size.bytes_per_item * 2400ULL + order_size.fixed_bytes,
@@ -228,10 +238,12 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
   //   push partials (7,813 x 1 x 6), push on solids and its CPU copy      (46,878 + 6 + 6) x 8       375,120
   //   first point of block, 4 each                                        7,814 x 4                   31,256
   //   sum                                                                                        1,234,932,908
+  // On the GPU the table has two more arrays, the first point and the first coefficient of each cell (cells + 1 =
+  // 500,033 entries of 4 bytes each, the scan of the rate point build): 4,000,264 bytes, 1,238,933,172 in all.
   // Beyond the table: the status record (40), the sum buffers (14 x 7,813 + 128 = 109,510) and the order buffers
-  // (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,646 bytes, 1,313,046,554 unrounded. Each piece rounds up to 256
-  // bytes (the first point of block rounds 31,256 up to 31,488), which gives 1,313,048,832. On the CPU the order
-  // buffers take 4 bytes an item: 1,286,942,976.
+  // (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,646 bytes, 1,317,046,818 unrounded. Each piece rounds up to 256
+  // bytes (the first point of block rounds 31,256 up to 31,488, each scan array 2,000,132 up to 2,000,384), which gives
+  // 1,317,049,600. On the CPU, which has no scan array, the order buffers take 4 bytes an item: 1,286,942,976.
   constexpr std::int64_t kBlockCount = 7813;
   ViscosityBufferSettings settings = {
       .run_on = RunOn::kGpu,
@@ -246,8 +258,8 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
       .max_solids = 1,
   };
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
-  EXPECT_EQ(ComputeTableBytes(estimate), 1234932908U);
-  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1313048832U);
+  EXPECT_EQ(ComputeTableBytes(estimate), 1238933172U);
+  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1317049600U);
   settings.run_on = RunOn::kCpu;
   EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1286942976U);
 

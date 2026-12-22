@@ -8,6 +8,7 @@
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -18,10 +19,17 @@
 #include "fluidity/transfer/cells_from_particles.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/failure_mapping.h"
+#include "fluidity/viscosity/rate_point_build_steps.h"
 #include "fluidity/viscosity/rate_point_steps.h"
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/viscosity/rate_points_gpu.h"
+#include "fluidity/viscosity/viscosity_status_record.h"
+#endif
 
 namespace fluidity::viscosity {
 namespace {
@@ -29,27 +37,6 @@ namespace {
 // A failure of kind `error` with nothing to point at.
 ViscosityFailure BuildFailure(ViscosityError error) {
   return {.error = error};
-}
-
-// The failure of an item of `cell`: the item's error and values, the cell it read and the face piece it blames.
-ViscosityFailure ToItemFailure(const RatePointItemResult& item, grid::CellPlaceIndex cell) {
-  const bool is_border_cell = item.cell_place != grid::kNoIndex;
-  return {
-      .error = item.error,
-      .cell_index = is_border_cell ? grid::CellPlaceIndex{.value = item.cell_place} : cell,
-      .face_piece_index = {.value = item.face_place},
-      .magnitude = item.magnitude,
-  };
-}
-
-// The failure for an array of `held` entries that must hold `needed`.
-ViscosityFailure BuildBuffersTooSmall(std::uint64_t needed, std::uint64_t held, grid::CellPlaceIndex cell) {
-  return {
-      .error = ViscosityError::kBuffersTooSmall,
-      .cell_index = cell,
-      .magnitude = static_cast<double>(needed),
-      .limit = static_cast<double>(held),
-  };
 }
 
 // Whether a grid value array is bound to the grid's version and block count.
@@ -64,19 +51,20 @@ bool HasGeometryArrays(const pressure::GeometrySnapshot& geometry) {
       && geometry.face_piece_centres != nullptr && geometry.arrays_step_try != nullptr;
 }
 
-// Whether every array BuildRatePoints reads or writes lives on the CPU.
-bool IsEveryArrayOnCpu(
+// Whether every array BuildRatePoints reads or writes lives on `run_on`, the processor of the buffers.
+bool IsEveryArrayOnProcessor(
+    RunOn run_on,
     const RatePointInputs& inputs,
     const transfer::CellsFromParticles& amounts,
     const ViscosityBuffers& buffers
 ) {
   const pressure::GeometrySnapshot& geometry = *inputs.geometry;
-  return inputs.grid->run_on() == RunOn::kCpu && geometry.cells->run_on() == RunOn::kCpu
-      && geometry.face_pieces->run_on() == RunOn::kCpu && geometry.cell_eighths->run_on() == RunOn::kCpu
-      && geometry.face_piece_centres->run_on() == RunOn::kCpu && amounts.current_volume.run_on() == RunOn::kCpu
-      && amounts.ingredient_volume.run_on() == RunOn::kCpu && buffers.run_on() == RunOn::kCpu
-      && (inputs.face_inertia == nullptr || inputs.face_inertia->run_on() == RunOn::kCpu)
-      && inputs.velocity_before_pressure->run_on() == RunOn::kCpu;
+  return buffers.run_on() == run_on && inputs.grid->run_on() == run_on && geometry.cells->run_on() == run_on
+      && geometry.face_pieces->run_on() == run_on && geometry.cell_eighths->run_on() == run_on
+      && geometry.face_piece_centres->run_on() == run_on && amounts.current_volume.run_on() == run_on
+      && amounts.ingredient_volume.run_on() == run_on
+      && (inputs.face_inertia == nullptr || inputs.face_inertia->run_on() == run_on)
+      && inputs.velocity_before_pressure->run_on() == run_on;
 }
 
 // Whether the ingredient viscosities are one finite, non-negative value per ingredient of the amounts.
@@ -142,7 +130,7 @@ ViscosityFailure CheckPlacesAndVersions(
     const transfer::CellsFromParticles& amounts,
     const ViscosityBuffers& buffers
 ) {
-  if (!IsEveryArrayOnCpu(inputs, amounts, buffers)) {
+  if (!IsEveryArrayOnProcessor(buffers.run_on(), inputs, amounts, buffers)) {
     return BuildFailure(ViscosityError::kRunOnCallFailed);
   }
   const grid::StaggeredGrid& grid = *inputs.grid;
@@ -202,12 +190,29 @@ PlaceRange FindPlaceRange(const RatePointInputs& inputs) {
   return {.first_place = first_place, .end_place = end_place};
 }
 
+// The arrays of `inputs` that a build reads and that the caller's spans hold: on the CPU the spans' own memory, on the
+// GPU the GPU copies the GPU half makes of them. A null slip length array means every solid has slip length 0.
+struct SpanArrays {
+  const contact::Solid* solids = nullptr;
+  const double* solid_slip_length = nullptr;
+  const double* ingredient_viscosity = nullptr;
+};
+
+// The arrays the build reads from the spans of `inputs`, on the CPU.
+SpanArrays ToCpuSpanArrays(const RatePointInputs& inputs) {
+  return {
+      .solids = inputs.solids.data(),
+      .solid_slip_length = inputs.solid_slip_length.empty() ? nullptr : inputs.solid_slip_length.data(),
+      .ingredient_viscosity = inputs.ingredient_viscosity.data(),
+  };
+}
+
 // The arrays the viscosity of a cell is computed from.
-CellAmountsOnProcessor ToCellAmounts(const RatePointInputs& inputs, const transfer::CellsFromParticles& amounts) {
+CellAmountsOnProcessor ToCellAmounts(const SpanArrays& span_arrays, const transfer::CellsFromParticles& amounts) {
   return {
       .current_volume = amounts.current_volume.data(),
       .ingredient_volume = amounts.ingredient_volume.data(),
-      .ingredient_viscosity = inputs.ingredient_viscosity.data(),
+      .ingredient_viscosity = span_arrays.ingredient_viscosity,
       .ingredient_count = static_cast<int>(amounts.ingredient_count),
   };
 }
@@ -222,7 +227,7 @@ ViscosityFailure ApplyCellViscosity(
 ) {
   const grid::GridTables tables = inputs.grid->tables(RunOn::kCpu);
   const pressure::CellGeometry* cell_geometries = inputs.geometry->cells->data();
-  const CellAmountsOnProcessor cell_amounts = ToCellAmounts(inputs, amounts);
+  const CellAmountsOnProcessor cell_amounts = ToCellAmounts(ToCpuSpanArrays(inputs), amounts);
   double* cell_viscosity = buffers.arrays().cell_viscosity.data();
   const PlaceRange places = FindPlaceRange(inputs);
   for (std::uint32_t place = places.first_place; place < places.end_place; ++place) {
@@ -248,42 +253,45 @@ struct WrittenCounts {
   std::int32_t coefficient_count = 0;
 };
 
-// What the edge shear steps read: the geometry, the cell viscosity of the range, the cell amounts for the border cells,
-// the face inertia and the solids of `inputs`.
+// What the edge shear steps read on `run_on`: the geometry, the cell viscosity of the range, the cell amounts for the
+// border cells, the face inertia, the solids of `span_arrays` and the velocity before pressure.
 EdgeShearInputs ToEdgeShearInputs(
+    RunOn run_on,
     const RatePointInputs& inputs,
     const transfer::CellsFromParticles& amounts,
-    const ViscosityBuffers& buffers
+    const ViscosityBuffers& buffers,
+    const SpanArrays& span_arrays
 ) {
   const PlaceRange places = FindPlaceRange(inputs);
   return {
-      .tables = inputs.grid->tables(RunOn::kCpu),
+      .tables = inputs.grid->tables(run_on),
       .geometry = pressure::ToGeometrySnapshotOnProcessor(*inputs.geometry),
       .cell_viscosity = buffers.arrays().cell_viscosity.data(),
-      .amounts = ToCellAmounts(inputs, amounts),
+      .amounts = ToCellAmounts(span_arrays, amounts),
       .first_place = places.first_place,
       .end_place = places.end_place,
       .face_inertia = inputs.face_inertia == nullptr ? nullptr : inputs.face_inertia->data(),
-      .solids = inputs.solids.data(),
-      .solid_slip_length = inputs.solid_slip_length.empty() ? nullptr : inputs.solid_slip_length.data(),
+      .solids = span_arrays.solids,
+      .solid_slip_length = span_arrays.solid_slip_length,
       .solid_count = static_cast<int>(inputs.solids.size()),
+      .velocity_before_pressure = inputs.velocity_before_pressure->data(),
   };
 }
 
 // Writes the points built by one cell after its stretch points: `built` holds `point_count` entries, each with a
 // `point` and its `coefficients`; the coefficients go to the next free places of the coefficient array.
 template <typename BuiltPoint>
-void WriteBuiltPoints(const BuiltPoint* built, int point_count, ViscosityArrays& arrays, WrittenCounts& written) {
-  for (int point_number = 0; point_number < point_count; ++point_number) {
-    DeformationRatePoint point = built[point_number].point;
-    point.first_coefficient = written.coefficient_count;
-    arrays.points.data()[written.point_count] = point;
-    for (int entry = 0; entry < point.coefficient_count; ++entry) {
-      arrays.coefficients.data()[written.coefficient_count + entry] = built[point_number].coefficients[entry];
-    }
-    ++written.point_count;
-    written.coefficient_count += point.coefficient_count;
-  }
+void WriteCellPoints(const BuiltPoint* built, int point_count, ViscosityArrays& arrays, WrittenCounts& written) {
+  auto next_point = static_cast<std::uint32_t>(written.point_count);
+  WriteBuiltPoints(
+      built,
+      point_count,
+      arrays.points.data(),
+      arrays.coefficients.data(),
+      next_point,
+      written.coefficient_count
+  );
+  written.point_count = static_cast<std::int32_t>(next_point);
 }
 
 // What the item kinds that fail without ending step 4 held: the first failure of the edge shear points and of the
@@ -386,8 +394,7 @@ ViscosityFailure ApplyPoints(
     WrittenCounts& written,
     HeldFailures& held
 ) {
-  EdgeShearInputs step_inputs = ToEdgeShearInputs(inputs, amounts, buffers);
-  step_inputs.velocity_before_pressure = inputs.velocity_before_pressure->data();
+  const EdgeShearInputs step_inputs = ToEdgeShearInputs(RunOn::kCpu, inputs, amounts, buffers, ToCpuSpanArrays(inputs));
   ViscosityArrays& arrays = buffers.arrays();
   const PlaceRange places = FindPlaceRange(inputs);
   CellShearPoints cell_shear_points;
@@ -437,8 +444,8 @@ ViscosityFailure ApplyPoints(
         return stretch_failure;
       }
     }
-    WriteBuiltPoints(cell_shear_points.points, cell_shear_points.point_count, arrays, written);
-    WriteBuiltPoints(cell_fitted_points.points, cell_fitted_points.point_count, arrays, written);
+    WriteCellPoints(cell_shear_points.points, cell_shear_points.point_count, arrays, written);
+    WriteCellPoints(cell_fitted_points.points, cell_fitted_points.point_count, arrays, written);
   }
   const std::uint32_t end_block = first_block + inputs.block_range.block_count;
   for (std::uint32_t block = end_block; block <= inputs.grid->counts().cell_blocks; ++block) {
@@ -461,22 +468,6 @@ ApplyCoefficientScales(const RatePointInputs& inputs, ViscosityBuffers& buffers,
     }
   }
   return {};
-}
-
-// The index of the rate point that holds coefficient `coefficient_index`: the last point whose first coefficient is at
-// or below it (a point with no coefficient shares its first_coefficient with the next one, so the last is the owner).
-std::uint32_t FindPointOfCoefficient(std::span<const DeformationRatePoint> points, std::int32_t coefficient_index) {
-  std::size_t low = 0;
-  std::size_t high = points.size();  // The answer is in [low, high).
-  while (high - low > 1) {
-    const std::size_t middle = low + ((high - low) / 2);
-    if (points[middle].first_coefficient <= coefficient_index) {
-      low = middle;
-    } else {
-      high = middle;
-    }
-  }
-  return static_cast<std::uint32_t>(low);
 }
 
 // Builds the list of rate points by face (step 4): for each face place of the grid, its uses in ascending rate point
@@ -505,14 +496,13 @@ ApplyListByFace(const RatePointInputs& inputs, ViscosityBuffers& buffers, const 
   if (!grouped.has_value()) {
     return BuildFailure(ViscosityError::kInternalFault);
   }
-  const std::span<const DeformationRatePoint> written_points(
-      arrays.points.data(),
-      static_cast<std::size_t>(written.point_count)
-  );
   for (std::size_t use = 0; use < item_count; ++use) {
     const std::uint32_t coefficient_index = arrays.grouping_item_order.data()[use];
-    const std::uint32_t point_index =
-        FindPointOfCoefficient(written_points, static_cast<std::int32_t>(coefficient_index));
+    const std::uint32_t point_index = FindPointOfCoefficient(
+        arrays.points.data(),
+        static_cast<std::uint32_t>(written.point_count),
+        static_cast<std::int32_t>(coefficient_index)
+    );
     arrays.point_uses.data()[use] = {
         .point_index = point_index,
         .coefficient = arrays.coefficients.data()[coefficient_index].coefficient,
@@ -521,12 +511,310 @@ ApplyListByFace(const RatePointInputs& inputs, ViscosityBuffers& buffers, const 
   return {};
 }
 
+// Writes cell_viscosity and the points of the blocks of the range on the CPU, then the list by face (steps 3 to 5, the
+// CPU form). Gives the counts written, or the first failure in the order of Fails.
+std::expected<WrittenCounts, ViscosityFailure> BuildPointsOnCpu(
+    const RatePointInputs& inputs,
+    const transfer::CellsFromParticles& amounts,
+    ViscosityBuffers& buffers
+) {
+  // Step 3: the viscosity of every cell of the range, all cells before any stretch point.
+  ViscosityFailure problem = ApplyCellViscosity(inputs, amounts, buffers);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+
+  // Step 4: the points of every cell in order, stretch, edge shear and fitted. The failures come by item kind: a
+  // stretch failure or too little room at once, then the first edge shear failure, then the first fitted failure.
+  WrittenCounts written;
+  HeldFailures held;
+  problem = ApplyPoints(inputs, amounts, buffers, written, held);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+  if (held.shear.error != ViscosityError::kNone) {
+    return std::unexpected(held.shear);
+  }
+  if (held.fitted.error != ViscosityError::kNone) {
+    return std::unexpected(held.fitted);
+  }
+
+  // Step 5: every stored coefficient is scaled by sqrt(step duration x weight), and the list by face is built from the
+  // scaled values, so both lists hold the same numbers.
+  problem = ApplyCoefficientScales(inputs, buffers, written);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+  problem = ApplyListByFace(inputs, buffers, written);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+  return written;
+}
+
+#if defined(FLUIDITY_HAS_GPU)
+
+// For this file only: the failure of a GPU call that did not end as kDone. A launch asks for no memory, so no bytes are
+// asked.
+ViscosityFailure ToGpuFailure(RunOnCallStatus status) {
+  return ToViscosityFailure(ToBufferError(status), 0);
+}
+
+// For this file only: a GPU copy of the values of `values`, whose bytes the failure names when the copy fails.
+template <BufferValue Value>
+std::expected<Buffer<Value>, ViscosityFailure> CopySpanToGpu(std::span<const Value> values) {
+  std::expected<Buffer<Value>, BufferError> built = BuildBuffer<Value>(RunOn::kGpu, values.size());
+  if (!built.has_value()) {
+    return std::unexpected(ToViscosityFailure(built.error(), values.size_bytes()));
+  }
+  const std::expected<void, BufferError> written = WriteBuffer<Value>(values, *built);
+  if (!written.has_value()) {
+    return std::unexpected(ToViscosityFailure(written.error(), values.size_bytes()));
+  }
+  return std::move(*built);
+}
+
+// For this file only: the three spans of the inputs as GPU arrays, which the steps read.
+struct GpuSpanCopies {
+  Buffer<contact::Solid> solids;
+  Buffer<double> solid_slip_length;
+  Buffer<double> ingredient_viscosity;
+};
+
+// For this file only: reads the status record of the buffers. The copy waits for the GPU, so it also reports an error
+// of the launches before it.
+std::expected<ViscosityStatusRecord, ViscosityFailure> ReadStatusRecord(const ViscosityArrays& arrays) {
+  ViscosityStatusRecord on_cpu;
+  const std::expected<void, BufferError> read =
+      ReadBuffer<ViscosityStatusRecord>(arrays.status_record, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return std::unexpected(ToViscosityFailure(read.error(), sizeof(ViscosityStatusRecord)));
+  }
+  return on_cpu;
+}
+
+// For this file only: reads the status record and gives the failure the launches found, or an empty failure when no
+// item offered a key. The smallest key is the CPU build's first failure, since the key orders by pass, then place. The
+// key kInternalFaultFailureKey is the fault; a key that no item holds leaves the fault the record's writer found.
+ViscosityFailure
+FindFailureOfLaunches(const RatePointBuildCall& call, std::uint32_t point_count, ViscosityArrays& arrays) {
+  const std::expected<ViscosityStatusRecord, ViscosityFailure> found = ReadStatusRecord(arrays);
+  if (!found.has_value()) {
+    return found.error();
+  }
+  const std::uint64_t failure_key = found->failure_key;
+  if (failure_key == kNoFailureKey) {
+    return {};
+  }
+  if (failure_key == kInternalFaultFailureKey) {
+    return BuildFailure(ViscosityError::kInternalFault);
+  }
+  const RunOnCallStatus written =
+      WriteRatePointFailureOnGpu(call, point_count, failure_key, arrays.status_record.data());
+  if (written != RunOnCallStatus::kDone) {
+    return ToGpuFailure(written);
+  }
+  const std::expected<ViscosityStatusRecord, ViscosityFailure> again = ReadStatusRecord(arrays);
+  if (!again.has_value()) {
+    return again.error();
+  }
+  if (again->failure.error == ViscosityError::kNone) {
+    return BuildFailure(ViscosityError::kInternalFault);
+  }
+  return again->failure;
+}
+
+// For this file only: the exclusive prefix sum, in place, over the first `count` entries of `values` (which holds
+// count + 1), as the failure of the call when it fails.
+ViscosityFailure ApplyPrefixSum(Buffer<std::uint32_t>& values, std::size_t count, OrderBuffers& order_buffers) {
+  const std::expected<void, BufferError> summed = ComputeExclusivePrefixSum(values, count, values, order_buffers);
+  if (!summed.has_value()) {
+    return ToViscosityFailure(summed.error(), 0);
+  }
+  return {};
+}
+
+// For this file only: reads entry `index` of a GPU buffer of 32-bit values.
+std::expected<std::uint32_t, ViscosityFailure> ReadGpuValue(const Buffer<std::uint32_t>& values, std::size_t index) {
+  std::uint32_t on_cpu = 0;
+  const std::expected<void, BufferError> read = ReadBuffer<std::uint32_t>(values, index, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return std::unexpected(ToViscosityFailure(read.error(), sizeof(std::uint32_t)));
+  }
+  return on_cpu;
+}
+
+// For this file only: the call of the launches, over the arrays of the buffers, the inputs and the GPU copies.
+RatePointBuildCall ToGpuCall(
+    const RatePointInputs& inputs,
+    const transfer::CellsFromParticles& amounts,
+    ViscosityBuffers& buffers,
+    const GpuSpanCopies& copies
+) {
+  ViscosityArrays& arrays = buffers.arrays();
+  const SpanArrays span_arrays = {
+      .solids = copies.solids.data(),
+      .solid_slip_length = inputs.solid_slip_length.empty() ? nullptr : copies.solid_slip_length.data(),
+      .ingredient_viscosity = copies.ingredient_viscosity.data(),
+  };
+  RatePointBuildCall call;
+  call.inputs = ToEdgeShearInputs(RunOn::kGpu, inputs, amounts, buffers, span_arrays);
+  call.cell_viscosity = arrays.cell_viscosity.data();
+  call.step_duration = inputs.step_duration;
+  call.points = arrays.points.data();
+  call.max_point_count = static_cast<std::uint32_t>(arrays.points.size());
+  call.coefficients = arrays.coefficients.data();
+  call.max_coefficient_count = static_cast<std::uint32_t>(arrays.coefficients.size());
+  call.point_uses = arrays.point_uses.data();
+  call.grouping_destination = arrays.grouping_destination.data();
+  call.grouping_item_order = arrays.grouping_item_order.data();
+  call.first_point_of_cell = arrays.first_point_of_cell.data();
+  call.first_coefficient_of_cell = arrays.first_coefficient_of_cell.data();
+  call.first_point_of_block = arrays.first_point_of_block.data();
+  return call;
+}
+
+// For this file only: steps 3 to 5 on the GPU. One thread for each cell place builds the viscosity, counts its points
+// (the count pass), a scan gives every cell its first point and first coefficient, and a second launch writes them (the
+// write pass); one thread for each rate point scales its coefficients; base's grouping builds the list by face. The
+// failure of the first launch that found one is the smallest key of the status record, read after each stage, so it is
+// the failure of the CPU form (the passes of viscosity/rate_point_build_steps.h are in the CPU's order).
+std::expected<WrittenCounts, ViscosityFailure> BuildPointsOnGpu(
+    const RatePointInputs& inputs,
+    const transfer::CellsFromParticles& amounts,
+    ViscosityBuffers& buffers
+) {
+  ViscosityArrays& arrays = buffers.arrays();
+  if (!arrays.order_buffers.has_value()) {
+    return std::unexpected(BuildFailure(ViscosityError::kInternalFault));
+  }
+  // Step 3: the copies of the spans, the call and the status record.
+  GpuSpanCopies copies;
+  std::expected<Buffer<contact::Solid>, ViscosityFailure> solids = CopySpanToGpu<contact::Solid>(inputs.solids);
+  if (!solids.has_value()) {
+    return std::unexpected(solids.error());
+  }
+  copies.solids = std::move(*solids);
+  std::expected<Buffer<double>, ViscosityFailure> slip_lengths = CopySpanToGpu<double>(inputs.solid_slip_length);
+  if (!slip_lengths.has_value()) {
+    return std::unexpected(slip_lengths.error());
+  }
+  copies.solid_slip_length = std::move(*slip_lengths);
+  std::expected<Buffer<double>, ViscosityFailure> viscosities = CopySpanToGpu<double>(inputs.ingredient_viscosity);
+  if (!viscosities.has_value()) {
+    return std::unexpected(viscosities.error());
+  }
+  copies.ingredient_viscosity = std::move(*viscosities);
+  const RatePointBuildCall call = ToGpuCall(inputs, amounts, buffers, copies);
+  ViscosityStatusRecord* record = arrays.status_record.data();
+  if (const RunOnCallStatus reset = ResetRatePointStatusOnGpu(record); reset != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(reset));
+  }
+
+  // Step 4: the viscosity of every cell of the range, then the count pass.
+  if (const RunOnCallStatus launched = ApplyCellViscosityOnGpu(call, record); launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(launched));
+  }
+  if (const RunOnCallStatus launched = CountPointsOnGpu(call, record); launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(launched));
+  }
+
+  // Step 5: the scan, the totals, the write pass and the first point of each block. The totals are read at the end of
+  // the scan; the failures of the passes so far are the smallest key, read once the write pass has run, because a cell
+  // that fails the room check writes nothing and a stretch failure is found there.
+  const std::size_t range_cell_count = ComputeRangeCellCount(call);
+  ViscosityFailure problem = ApplyPrefixSum(arrays.first_point_of_cell, range_cell_count, *arrays.order_buffers);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+  problem = ApplyPrefixSum(arrays.first_coefficient_of_cell, range_cell_count, *arrays.order_buffers);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+  if (const RunOnCallStatus launched = WritePointsOnGpu(call, record); launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(launched));
+  }
+  const std::uint32_t grid_block_count = inputs.grid->counts().cell_blocks;
+  if (const RunOnCallStatus launched = WriteFirstPointOfBlockOnGpu(call, grid_block_count);
+      launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(launched));
+  }
+  const std::expected<std::uint32_t, ViscosityFailure> point_total =
+      ReadGpuValue(arrays.first_point_of_cell, range_cell_count);
+  const std::expected<std::uint32_t, ViscosityFailure> coefficient_total =
+      ReadGpuValue(arrays.first_coefficient_of_cell, range_cell_count);
+  if (!point_total.has_value()) {
+    return std::unexpected(point_total.error());
+  }
+  if (!coefficient_total.has_value()) {
+    return std::unexpected(coefficient_total.error());
+  }
+  problem = FindFailureOfLaunches(call, *point_total, arrays);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+
+  // Step 6: the scale of every coefficient, then the list by face. A failure of the scale is read before the grouping.
+  if (const RunOnCallStatus launched = ScaleCoefficientsOnGpu(call, *point_total, record);
+      launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(launched));
+  }
+  problem = FindFailureOfLaunches(call, *point_total, arrays);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+  if (const RunOnCallStatus launched = WriteGroupingDestinationOnGpu(call, *coefficient_total);
+      launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(launched));
+  }
+  const auto destination_count = static_cast<std::uint32_t>(
+      std::uint64_t{grid_block_count} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock)
+  );
+  const std::expected<void, BufferError> grouped = BuildGroupsByDestination(
+      arrays.grouping_destination,
+      *coefficient_total,
+      destination_count,
+      arrays.first_use_of_face,
+      arrays.grouping_item_order,
+      *arrays.order_buffers
+  );
+  if (!grouped.has_value()) {
+    return std::unexpected(BuildFailure(ViscosityError::kInternalFault));
+  }
+  if (const RunOnCallStatus launched = WritePointUsesOnGpu(call, *point_total, *coefficient_total);
+      launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(launched));
+  }
+  // The read waits for the launches, so a failure of the last ones is found here.
+  problem = FindFailureOfLaunches(call, *point_total, arrays);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+  return WrittenCounts{
+      .point_count = static_cast<std::int32_t>(*point_total),
+      .coefficient_count = static_cast<std::int32_t>(*coefficient_total),
+  };
+}
+
+#else
+
+// For this file only: a build without GPU code holds no buffers on the GPU, so this is not reached with real inputs.
+std::expected<WrittenCounts, ViscosityFailure> BuildPointsOnGpu(
+    const RatePointInputs& /*inputs*/,
+    const transfer::CellsFromParticles& /*amounts*/,
+    ViscosityBuffers& /*buffers*/
+) {
+  return std::unexpected(BuildFailure(ViscosityError::kRunOnCallFailed));
+}
+
+#endif  // defined(FLUIDITY_HAS_GPU)
+
 }  // namespace
 
 std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inputs, ViscosityBuffers& buffers) {
   // Steps: 1 clear the mark and the counts  2 check the inputs  3 bind the viscosity and write the cell viscosity
   //        4 the points of every cell  5 scale the coefficients, then the list of points by face, record the counts,
-  //        the step duration and the mark
+  //        the step duration and the mark  (3 to 5 on the processor of the buffers)
 
   // Step 1: the mark says "not valid" from the start, so every failure below leaves it 0. No array byte changes.
   buffers.set_rate_point_step_try(0);
@@ -552,45 +840,23 @@ std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inp
     return std::unexpected(problem);
   }
 
-  // Step 3: from here the arrays change; the mark stays 0 until step 5.
+  // Step 3: from here the arrays change; the mark stays 0 until the last step.
   const std::expected<void, grid::GridFailure> bound =
       grid::ApplyGridVersion(buffers.arrays().cell_viscosity, *inputs.grid);
   if (!bound.has_value()) {
     return std::unexpected(ToViscosityFailure(bound.error()));
   }
 
-  // The viscosity of every cell of the range, all cells before any stretch point.
-  problem = ApplyCellViscosity(inputs, amounts, buffers);
-  if (problem.error != ViscosityError::kNone) {
-    return std::unexpected(problem);
+  // Steps 3 to 5 on the buffers' processor.
+  const std::expected<WrittenCounts, ViscosityFailure> written = buffers.run_on() == RunOn::kGpu
+      ? BuildPointsOnGpu(inputs, amounts, buffers)
+      : BuildPointsOnCpu(inputs, amounts, buffers);
+  if (!written.has_value()) {
+    return std::unexpected(written.error());
   }
 
-  // Step 4: the points of every cell in order, stretch, edge shear and fitted. The failures come by item kind: a
-  // stretch failure or too little room at once, then the first edge shear failure, then the first fitted failure.
-  WrittenCounts written;
-  HeldFailures held;
-  problem = ApplyPoints(inputs, amounts, buffers, written, held);
-  if (problem.error != ViscosityError::kNone) {
-    return std::unexpected(problem);
-  }
-  if (held.shear.error != ViscosityError::kNone) {
-    return std::unexpected(held.shear);
-  }
-  if (held.fitted.error != ViscosityError::kNone) {
-    return std::unexpected(held.fitted);
-  }
-
-  // Step 5: every stored coefficient is scaled by sqrt(step duration x weight), and the list by face is built from the
-  // scaled values, so both lists hold the same numbers. The points are valid for the geometry's try.
-  problem = ApplyCoefficientScales(inputs, buffers, written);
-  if (problem.error != ViscosityError::kNone) {
-    return std::unexpected(problem);
-  }
-  problem = ApplyListByFace(inputs, buffers, written);
-  if (problem.error != ViscosityError::kNone) {
-    return std::unexpected(problem);
-  }
-  buffers.set_rate_point_counts(written.point_count, written.coefficient_count);
+  // The counts, the step duration and the mark come last: the points are valid for the geometry's try.
+  buffers.set_rate_point_counts(written->point_count, written->coefficient_count);
   buffers.set_rate_point_step_duration(inputs.step_duration);
   buffers.set_rate_point_step_try(inputs.geometry->step_try);
   return {};

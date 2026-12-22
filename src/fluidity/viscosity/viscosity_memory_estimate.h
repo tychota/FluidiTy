@@ -49,7 +49,9 @@ namespace fluidity::viscosity {
 //   5 solid index of each rate point (points, 4 bytes) and solid point coefficients (points x 6 doubles): the 52
 //     bytes beside every rate point; solid push partials (blocks x solids x 6 doubles); push on solids (solids x 6
 //     doubles) and, MemoryWhere::kCpu, its CPU copy (solids x 6 doubles).
-//   6 only when settings.run_on is RunOn::kGpu: the status record (1, sizeof(ViscosityStatusRecord) = 40 bytes).
+//   6 only when settings.run_on is RunOn::kGpu: the two work arrays of the GPU build, first point of cell and first
+//     coefficient of cell (cells + 1 entries, 4 bytes each), then the status record (1, sizeof(ViscosityStatusRecord) =
+//     40 bytes).
 //   7 the sum buffers and the order buffers of settings.run_on, one entry each: kGivenCount, bytes_each 1, given_count
 //     the bytes of ComputeSumBuffersSize at one value for each cell block and of ComputeOrderBuffersSize at one item
 //     for each coefficient or face place, whichever is more.
