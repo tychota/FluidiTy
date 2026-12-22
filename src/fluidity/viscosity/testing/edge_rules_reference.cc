@@ -141,7 +141,7 @@ std::array<Vec3, 3> ToColumns(const Mat3& axes) {
 }
 
 // One flat face of a solid that rule (a) may take, in world axes.
-struct WallFace {
+struct CandidateFace {
   Axis axis = Axis::kX;  // The face is perpendicular to this axis.
   int normal_sign = 1;  // The out-of-solid normal is normal_sign along `axis`.
   double plane = 0;  // m, world coordinate along `axis`.
@@ -156,8 +156,8 @@ struct WallFace {
 
 // Lists the flat faces of `solid` that rule (a) may take (the candidates of design 06 step 3), empty for a sphere and
 // for a solid whose own axes are not along the world axes up to quarter turns.
-std::vector<WallFace> FindDomainBoxFaces(const contact::Solid& solid) {
-  std::vector<WallFace> faces;
+std::vector<CandidateFace> FindDomainBoxFaces(const contact::Solid& solid) {
+  std::vector<CandidateFace> faces;
   const std::array<bool, 6> is_closed = {
       solid.closed.left,
       solid.closed.right,
@@ -183,8 +183,8 @@ std::vector<WallFace> FindDomainBoxFaces(const contact::Solid& solid) {
   return faces;
 }
 
-std::vector<WallFace> FindFlatSolidFaces(const contact::Solid& solid) {
-  std::vector<WallFace> faces;
+std::vector<CandidateFace> FindFlatSolidFaces(const contact::Solid& solid) {
+  std::vector<CandidateFace> faces;
   const contact::SolidPose pose = solid.pose_at_step_start;
   const std::optional<SignedAxis> normal = FindWorldAxisOfColumn(ToColumns(pose.axes)[2]);
   if (normal.has_value()) {
@@ -197,8 +197,8 @@ std::vector<WallFace> FindFlatSolidFaces(const contact::Solid& solid) {
   return faces;
 }
 
-std::vector<WallFace> FindPlateFaces(const contact::Solid& solid) {
-  std::vector<WallFace> faces;
+std::vector<CandidateFace> FindPlateFaces(const contact::Solid& solid) {
+  std::vector<CandidateFace> faces;
   const contact::SolidPose pose = solid.pose_at_step_start;
   const std::optional<SignedAxis> normal = FindWorldAxisOfColumn(ToColumns(pose.axes)[2]);
   if (normal.has_value()) {
@@ -231,8 +231,8 @@ std::optional<std::array<SignedAxis, 3>> FindWorldAxesOfBox(const contact::Solid
   return world_of_own;
 }
 
-std::vector<WallFace> FindBoxFaces(const contact::Solid& solid) {
-  std::vector<WallFace> faces;
+std::vector<CandidateFace> FindBoxFaces(const contact::Solid& solid) {
+  std::vector<CandidateFace> faces;
   const contact::SolidPose pose = solid.pose_at_step_start;
   const std::optional<std::array<SignedAxis, 3>> world_of_own = FindWorldAxesOfBox(pose);
   if (!world_of_own.has_value()) {
@@ -264,8 +264,8 @@ std::vector<WallFace> FindBoxFaces(const contact::Solid& solid) {
   return faces;
 }
 
-std::vector<WallFace> FindCylinderCapFaces(const contact::Solid& solid) {
-  std::vector<WallFace> faces;
+std::vector<CandidateFace> FindCylinderCapFaces(const contact::Solid& solid) {
+  std::vector<CandidateFace> faces;
   const contact::SolidPose pose = solid.pose_at_step_start;
   const std::optional<SignedAxis> along = FindWorldAxisOfColumn(ToColumns(pose.axes)[2]);
   if (!along.has_value()) {
@@ -285,7 +285,7 @@ std::vector<WallFace> FindCylinderCapFaces(const contact::Solid& solid) {
   return faces;
 }
 
-std::vector<WallFace> FindWallFaces(const contact::Solid& solid) {
+std::vector<CandidateFace> FindCandidateFaces(const contact::Solid& solid) {
   switch (solid.shape) {
     case contact::SolidShape::kDomainBox:
       return FindDomainBoxFaces(solid);
@@ -304,7 +304,7 @@ std::vector<WallFace> FindWallFaces(const contact::Solid& solid) {
 }
 
 // Whether Q lies on the extent of `face` on the two axes across its own, each widened by `widening` (m).
-bool ComputeIsInsideExtent(const WallFace& face, Vec3 point_q, double widening) {
+bool ComputeIsInsideExtent(const CandidateFace& face, Vec3 point_q, double widening) {
   if (face.is_cylinder_cap) {
     double squared_distance = 0;
     for (const Axis axis : kAxes) {
@@ -367,6 +367,73 @@ bool ComputeAreCellsAroundEdgeOneSize(const EdgeRuleScene& scene, const EdgeCell
   return true;
 }
 
+// The four cells of one size around an edge, numbered cell_number = side_first + 2 side_second where side 0 is the
+// cell on the low side of the edge along that axis of the plane of the edge (cell number 0 lies on the low side along
+// both axes). Their coordinates are those of cell 0 plus the sides.
+struct EdgeCells {
+  Axis edge_axis = Axis::kX;
+  Axis first_axis = Axis::kX;  // The lower axis of the plane of the edge (x before y before z).
+  Axis second_axis = Axis::kY;
+  grid::SizeLevel size_level{};
+  std::array<std::int32_t, 3> low_cell{};  // Coordinates of cell 0: the edge-axis coordinate is the named cell's.
+  std::array<bool, 4> is_present{};  // Whether the cell is an active cell of the grid at this size level.
+};
+
+grid::CellId ToCellIdOfCoordinates(grid::SizeLevel size_level, const std::array<std::int32_t, 3>& coordinates) {
+  return grid::ToCellId(size_level, {.x = coordinates[0], .y = coordinates[1], .z = coordinates[2]});
+}
+
+bool ComputeIsActiveCell(const grid::GridTables& tables, grid::CellId cell) {
+  const grid::CellPlaceIndex place = grid::FindCellPlace(tables, cell);
+  return place.value != grid::kNoIndex && grid::ComputeIsActiveCellPlace(tables, place);
+}
+
+// The coordinates of cell `cell_number` of `cells`.
+std::array<std::int32_t, 3> ToCoordinatesOfEdgeCell(const EdgeCells& cells, std::uint32_t cell_number) {
+  std::array<std::int32_t, 3> coordinates = cells.low_cell;
+  coordinates[static_cast<std::size_t>(ToIndex(cells.first_axis))] += static_cast<std::int32_t>(cell_number % 2U);
+  coordinates[static_cast<std::size_t>(ToIndex(cells.second_axis))] += static_cast<std::int32_t>(cell_number / 2U);
+  return coordinates;
+}
+
+// Finds the four cells around `edge`. Requires a corner number of 0 to 3 and a named cell of the grid.
+EdgeCells FindEdgeCells(const grid::GridTables& tables, const RateEdge& edge) {
+  EdgeCells cells;
+  cells.edge_axis = edge.edge_axis;
+  cells.first_axis = edge.edge_axis == Axis::kX ? Axis::kY : Axis::kX;
+  cells.second_axis = edge.edge_axis == Axis::kZ ? Axis::kY : Axis::kZ;
+  cells.size_level = grid::ToSizeLevel(edge.lowest_cell);
+  const grid::CellCoord named = grid::ToCellCoord(edge.lowest_cell);
+  cells.low_cell = {named.x, named.y, named.z};
+  const bool is_first_high = edge.corner_number % 2 == 1;
+  const bool is_second_high = edge.corner_number / 2 == 1;
+  // The named cell lies on the low side of the edge along an axis when the edge is on its high side.
+  cells.low_cell[static_cast<std::size_t>(ToIndex(cells.first_axis))] -= is_first_high ? 0 : 1;
+  cells.low_cell[static_cast<std::size_t>(ToIndex(cells.second_axis))] -= is_second_high ? 0 : 1;
+  for (std::uint32_t cell_number = 0; cell_number < 4; ++cell_number) {
+    cells.is_present[static_cast<std::size_t>(cell_number)] = ComputeIsActiveCell(
+        tables,
+        ToCellIdOfCoordinates(cells.size_level, ToCoordinatesOfEdgeCell(cells, cell_number))
+    );
+  }
+  return cells;
+}
+
+// Whether a cell at the edge is crossed by a solid, by ComputeIsCellCrossedBySolid (design 06 decision 46).
+bool ComputeIsAnyEdgeCellCrossed(const EdgeRuleScene& scene, const EdgeCells& cells) {
+  for (std::uint32_t cell_number = 0; cell_number < 4; ++cell_number) {
+    const bool is_crossed = cells.is_present[static_cast<std::size_t>(cell_number)]
+        && ComputeIsCellCrossedBySolid(
+                                scene.rate_point_geometry,
+                                ToCellIdOfCoordinates(cells.size_level, ToCoordinatesOfEdgeCell(cells, cell_number))
+        );
+    if (is_crossed) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 std::expected<EdgePair, ViscosityFailure>
@@ -400,6 +467,9 @@ FindEdgePair(const EdgeRuleScene& scene, const RateEdge& edge, Axis derivative) 
       .size_level = size_level,
   };
   if (!ComputeAreCellsAroundEdgeOneSize(scene, probe)) {
+    return BuildBadInput();
+  }
+  if (ComputeIsAnyEdgeCellCrossed(scene, FindEdgeCells(tables, edge))) {
     return BuildBadInput();
   }
 
@@ -463,7 +533,7 @@ int FindRuleASolid(
     return nearest;
   }
   for (std::size_t index = 0; index < scene.solids.size(); ++index) {
-    for (const WallFace& face : FindWallFaces(scene.solids[index].shape)) {
+    for (const CandidateFace& face : FindCandidateFaces(scene.solids[index].shape)) {
       if (face.is_cylinder_cap && variant.cylinder_cap_slides) {
         continue;
       }
@@ -476,6 +546,231 @@ int FindRuleASolid(
     }
   }
   return -1;
+}
+
+// The face place of `axis` whose high cell is the cell at `coordinates`, or kNoIndex beyond the grid.
+grid::FacePlaceIndex FindFaceAtCell(
+    const grid::GridTables& tables,
+    Axis axis,
+    grid::SizeLevel size_level,
+    const std::array<std::int32_t, 3>& coordinates
+) {
+  return grid::FindFacePlace(
+      tables,
+      grid::ToFacePieceId(axis, size_level, {.x = coordinates[0], .y = coordinates[1], .z = coordinates[2]})
+  );
+}
+
+// Whether the face of `axis` whose high cell is at `high_cell` is an open connection (Rule (b) in the header; main's
+// IsOpenCutConnection): the face piece has an open area above 0 and both cells it joins hold liquid.
+bool ComputeIsOpenConnection(
+    const EdgeRuleScene& scene,
+    const grid::GridTables& tables,
+    Axis axis,
+    grid::SizeLevel size_level,
+    const std::array<std::int32_t, 3>& high_cell
+) {
+  const grid::FacePlaceIndex face = FindFaceAtCell(tables, axis, size_level, high_cell);
+  if (face.value == grid::kNoIndex || scene.geometry.face_pieces->data()[face.value].open_area <= 0.0) {
+    return false;
+  }
+  std::array<std::int32_t, 3> low_cell = high_cell;
+  low_cell[static_cast<std::size_t>(ToIndex(axis))] -= 1;
+  return std::ranges::all_of(std::array{low_cell, high_cell}, [&](const std::array<std::int32_t, 3>& coordinates) {
+    const grid::CellPlaceIndex place = grid::FindCellPlace(tables, ToCellIdOfCoordinates(size_level, coordinates));
+    return place.value != grid::kNoIndex && scene.geometry.cells->data()[place.value].filled_volume > 0.0;
+  });
+}
+
+// The volume of liquid of cell `cell_number` of `cells` at the quarter that faces the edge: the two eighths of the cell
+// on the edge's side along both plane axes (cell number 0 lies on the low side, so its quarter is the high side).
+double ComputeWetQuarterVolume(
+    const EdgeRuleScene& scene,
+    const grid::GridTables& tables,
+    const EdgeCells& cells,
+    std::uint32_t cell_number
+) {
+  const grid::CellPlaceIndex place =
+      grid::FindCellPlace(tables, ToCellIdOfCoordinates(cells.size_level, ToCoordinatesOfEdgeCell(cells, cell_number)));
+  const bool is_first_high =
+      cell_number % 2U == 0;  // The edge is on the high side of a cell that lies on the low side.
+  const bool is_second_high = cell_number / 2U == 0;
+  const pressure::CellEighthGeometry& eighths = scene.rate_point_geometry.cell_eighths[place.value];
+  double volume = 0;
+  for (std::uint32_t eighth = 0; eighth < 8; ++eighth) {
+    const bool is_in_first_side =
+        ((eighth >> static_cast<unsigned>(ToIndex(cells.first_axis))) & 1U) == (is_first_high ? 1U : 0U);
+    const bool is_in_second_side =
+        ((eighth >> static_cast<unsigned>(ToIndex(cells.second_axis))) & 1U) == (is_second_high ? 1U : 0U);
+    if (is_in_first_side && is_in_second_side) {
+      volume += eighths.filled_volume_in_cell_eighth[eighth];
+    }
+  }
+  return volume;
+}
+
+// The wet quarters around the edge as a mask: bit n is set when cell number n holds liquid at its quarter of the edge.
+unsigned FindWetQuarterMask(const EdgeRuleScene& scene, const grid::GridTables& tables, const EdgeCells& cells) {
+  unsigned mask = 0;
+  for (std::uint32_t cell_number = 0; cell_number < 4; ++cell_number) {
+    if (cells.is_present[static_cast<std::size_t>(cell_number)]
+        && ComputeWetQuarterVolume(scene, tables, cells, cell_number) > 0.0) {
+      mask |= 1U << cell_number;
+    }
+  }
+  return mask;
+}
+
+// Whether the wet quarters in `wet_mask` connect through open connections (Rule (b) in the header; main's
+// CutEdgeLiquidIsConnected).
+bool ComputeAreWetQuartersConnected(
+    const EdgeRuleScene& scene,
+    const grid::GridTables& tables,
+    const EdgeCells& cells,
+    unsigned wet_mask
+) {
+  // Each joined pair of quarters, the axis of the face between their cells and the cell on that face's high side.
+  struct Joint {
+    unsigned pair_mask;
+    Axis face_axis;
+    std::uint32_t high_cell;
+  };
+  const std::array<Joint, 4> joints = {
+      Joint{.pair_mask = 0b0011U, .face_axis = cells.first_axis, .high_cell = 1},
+      Joint{.pair_mask = 0b1100U, .face_axis = cells.first_axis, .high_cell = 3},
+      Joint{.pair_mask = 0b0101U, .face_axis = cells.second_axis, .high_cell = 2},
+      Joint{.pair_mask = 0b1010U, .face_axis = cells.second_axis, .high_cell = 3},
+  };
+  std::array<unsigned, 4> connections{};
+  for (std::size_t index = 0; index < joints.size(); ++index) {
+    const Joint& joint = joints[index];
+    const bool is_open = ComputeIsOpenConnection(
+        scene,
+        tables,
+        joint.face_axis,
+        cells.size_level,
+        ToCoordinatesOfEdgeCell(cells, joint.high_cell)
+    );
+    if ((wet_mask & joint.pair_mask) == joint.pair_mask && is_open) {
+      connections[index] = joint.pair_mask;
+    }
+  }
+  unsigned reached = wet_mask & (0U - wet_mask);
+  for (int pass = 0; pass < 3 && reached != wet_mask; ++pass) {
+    for (const unsigned connection : connections) {
+      if ((reached & connection) != 0U) {
+        reached |= connection;
+      }
+    }
+  }
+  return reached == wet_mask;
+}
+
+// What the search for the pair of rule (b) reads. `nominal_lower_cell` is the cell of the nominal pair's lower face.
+struct ReplacementQuery {
+  const EdgeRuleScene& scene;
+  const grid::GridTables& tables;
+  const EdgeCells& cells;
+  unsigned wet_mask = 0;
+  Axis derivative = Axis::kX;  // The axis of the differentiated velocity: the axis of the faces of the pair.
+  Axis along_axis = Axis::kX;  // The axis the pair differentiates along.
+  std::array<std::int32_t, 3> nominal_lower_cell{};
+  double cell_width = 0;
+  EdgeRuleVariant variant;
+};
+
+// The best pair so far: its faces and the squared offset (in cells) of its lower face's cell from the nominal pair's.
+struct BestPair {
+  std::array<grid::FacePlaceIndex, 2> faces;
+  std::int64_t squared_offset;
+};
+
+std::int64_t
+ComputeSquaredOffset(const std::array<std::int32_t, 3>& cell, const std::array<std::int32_t, 3>& nominal_cell) {
+  std::int64_t offset = 0;
+  for (std::size_t axis = 0; axis < 3; ++axis) {
+    const std::int64_t difference = std::int64_t{cell[axis]} - nominal_cell[axis];
+    offset += difference * difference;
+  }
+  return offset;
+}
+
+// Applies the pair of the faces of the query's axis at the cells `lower_cell` and `upper_cell` to `best`: it must be
+// two faces that are read, and it replaces `best` when its squared offset is smaller, or equal with a lower face place.
+void ApplyCandidatePair(
+    const ReplacementQuery& query,
+    const std::array<std::int32_t, 3>& lower_cell,
+    const std::array<std::int32_t, 3>& upper_cell,
+    std::optional<BestPair>& best
+) {
+  const std::array<grid::FacePlaceIndex, 2> faces = {
+      FindFaceAtCell(query.tables, query.derivative, query.cells.size_level, lower_cell),
+      FindFaceAtCell(query.tables, query.derivative, query.cells.size_level, upper_cell),
+  };
+  const bool is_every_face_read = std::ranges::all_of(faces, [&](grid::FacePlaceIndex face) {
+    return face.value != grid::kNoIndex
+        && ComputeIsRead(ComputeFaceClass(query.scene, face, query.cell_width, query.variant));
+  });
+  if (!is_every_face_read) {
+    return;
+  }
+  const std::int64_t offset = ComputeSquaredOffset(lower_cell, query.nominal_lower_cell);
+  const bool is_better = !best.has_value() || offset < best->squared_offset
+      || (offset == best->squared_offset && faces[0].value < best->faces[0].value);
+  if (is_better) {
+    best = BestPair{.faces = faces, .squared_offset = offset};
+  }
+}
+
+// Applies every pair made from the wet cell `wet_cell` and its neighbour on `side` (-1 or +1) along the query's
+// `along_axis`, when the two share an open connection.
+void ApplyPairsOfNeighbour(
+    const ReplacementQuery& query,
+    const std::array<std::int32_t, 3>& wet_cell,
+    int side,
+    std::optional<BestPair>& best
+) {
+  const auto along_index = static_cast<std::size_t>(ToIndex(query.along_axis));
+  std::array<std::int32_t, 3> neighbour = wet_cell;
+  neighbour[along_index] += side;
+  if (!ComputeIsActiveCell(query.tables, ToCellIdOfCoordinates(query.cells.size_level, neighbour))) {
+    return;
+  }
+  const std::array<std::int32_t, 3>& low_cell = side > 0 ? wet_cell : neighbour;
+  const std::array<std::int32_t, 3>& high_cell = side > 0 ? neighbour : wet_cell;
+  if (!ComputeIsOpenConnection(query.scene, query.tables, query.along_axis, query.cells.size_level, high_cell)) {
+    return;
+  }
+  const auto derivative_index = static_cast<std::size_t>(ToIndex(query.derivative));
+  for (const int derivative_shift : {0, 1}) {
+    std::array<std::int32_t, 3> lower_cell = low_cell;
+    std::array<std::int32_t, 3> upper_cell = high_cell;
+    lower_cell[derivative_index] += derivative_shift;
+    upper_cell[derivative_index] += derivative_shift;
+    ApplyCandidatePair(query, lower_cell, upper_cell, best);
+  }
+}
+
+// The pair of rule (b): the nearest candidate pair (Rule (b) in the header) for the derivative of the velocity along
+// `derivative`, differentiated along `along_axis`, or none. A candidate is two faces of axis `derivative`, both read,
+// whose cells low and high are neighbours along `along_axis` that share an open connection, and one of which is a wet
+// cell around the edge. Smallest squared offset of the lower face's cell from the nominal pair's; a tie goes to the
+// lower face place of the lower face.
+std::optional<std::array<grid::FacePlaceIndex, 2>> FindReplacementPair(const ReplacementQuery& query) {
+  std::optional<BestPair> best;
+  for (std::uint32_t cell_number = 0; cell_number < 4; ++cell_number) {
+    if ((query.wet_mask & (1U << cell_number)) == 0U) {
+      continue;
+    }
+    const std::array<std::int32_t, 3> wet_cell = ToCoordinatesOfEdgeCell(query.cells, cell_number);
+    for (const int side : {-1, 1}) {
+      ApplyPairsOfNeighbour(query, wet_cell, side, best);
+    }
+  }
+  if (!best.has_value()) {
+    return std::nullopt;
+  }
+  return best->faces;
 }
 
 // The coefficient of rule (a) on the read face: sign x 0.5 / sqrt(d (d + lambda)).
@@ -503,8 +798,16 @@ std::string ToText(const EdgeRuleResult& result) {
   text << "classes " << kClassWords[static_cast<std::size_t>(result.face_class[0])] << " "
        << kClassWords[static_cast<std::size_t>(result.face_class[1])] << " solid " << result.solid_index << " d "
        << result.stick_distance << " coefficient " << result.coefficient << " velocity " << result.velocity.x << " "
-       << result.velocity.y << " " << result.velocity.z;
+       << result.velocity.y << " " << result.velocity.z << " replacement faces " << result.replacement_faces[0].value
+       << " " << result.replacement_faces[1].value;
   return text.str();
+}
+
+std::string ToText(const std::expected<EdgeRuleResult, ViscosityFailure>& answer) {
+  if (!answer.has_value()) {
+    return "status " + std::to_string(static_cast<int>(answer.error().error));
+  }
+  return ToText(*answer);
 }
 
 bool ComputeAreClose(double first, double second) {
@@ -515,8 +818,20 @@ bool ComputeAreClose(double first, double second) {
 bool ComputeAreResultsEqual(const EdgeRuleResult& first, const EdgeRuleResult& second) {
   return first.face_class == second.face_class && first.solid_index == second.solid_index
       && first.stick_distance == second.stick_distance && ComputeAreClose(first.coefficient, second.coefficient)
+      && first.replacement_faces[0].value == second.replacement_faces[0].value
+      && first.replacement_faces[1].value == second.replacement_faces[1].value
       && ComputeAreClose(first.velocity.x, second.velocity.x) && ComputeAreClose(first.velocity.y, second.velocity.y)
       && ComputeAreClose(first.velocity.z, second.velocity.z);
+}
+
+bool ComputeAreAnswersEqual(
+    const std::expected<EdgeRuleResult, ViscosityFailure>& first,
+    const std::expected<EdgeRuleResult, ViscosityFailure>& second
+) {
+  if (!first.has_value() || !second.has_value()) {
+    return !first.has_value() && !second.has_value() && first.error().error == second.error().error;
+  }
+  return ComputeAreResultsEqual(*first, *second);
 }
 
 }  // namespace
@@ -526,8 +841,8 @@ ComputeFaceClass(const EdgeRuleScene& scene, grid::FacePlaceIndex face, double c
   if (face.value == grid::kNoIndex) {
     return FaceClass::kMissingNoPlace;
   }
-  if (std::ranges::any_of(scene.near_face_places, [face](grid::FacePlaceIndex near) {
-        return near.value == face.value;
+  if (std::ranges::any_of(scene.near_face_places, [face](grid::FacePlaceIndex near_face) {
+        return near_face.value == face.value;
       })) {
     return FaceClass::kMissingNearMaterial;
   }
@@ -567,14 +882,45 @@ ComputeEdgeRuleResult(const EdgeRuleScene& scene, const RateEdge& edge, Axis der
   if (!pair.has_value()) {
     return std::unexpected(pair.error());
   }
+  const grid::GridTables tables = scene.staggered_grid.tables(RunOn::kCpu);
+  const EdgeCells cells = FindEdgeCells(tables, edge);
+  const unsigned wet_mask = FindWetQuarterMask(scene, tables, cells);
+  if (!ComputeAreWetQuartersConnected(scene, tables, cells, wet_mask)) {
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kLiquidAtEdgeNotConnected});
+  }
   EdgeRuleResult result;
   for (std::size_t face_number = 0; face_number < 2; ++face_number) {
     result.face_class[face_number] = ComputeFaceClass(scene, pair->faces[face_number], pair->cell_width, variant);
   }
   const bool is_lower_read = ComputeIsRead(result.face_class[0]);
   const bool is_upper_read = ComputeIsRead(result.face_class[1]);
-  if (is_lower_read == is_upper_read) {
-    return result;  // Both read, or both missing (rule (b), left to the builder).
+  if (is_lower_read && is_upper_read) {
+    return result;  // Both read: the nominal pair.
+  }
+  // The cell of the nominal pair's lower face: one cell further than cell 0 along `derivative` (the edge's plane lies
+  // on the low side of that cell's faces), and cell 0's own coordinate along the axis the pair differentiates along.
+  std::array<std::int32_t, 3> nominal_lower_cell = cells.low_cell;
+  nominal_lower_cell[static_cast<std::size_t>(ToIndex(derivative))] += 1;
+  const auto find_replacement_result = [&] -> std::expected<EdgeRuleResult, ViscosityFailure> {
+    const std::optional<std::array<grid::FacePlaceIndex, 2>> replacement = FindReplacementPair({
+        .scene = scene,
+        .tables = tables,
+        .cells = cells,
+        .wet_mask = wet_mask,
+        .derivative = derivative,
+        .along_axis = pair->along_axis,
+        .nominal_lower_cell = nominal_lower_cell,
+        .cell_width = pair->cell_width,
+        .variant = variant,
+    });
+    if (!replacement.has_value()) {
+      return std::unexpected(ViscosityFailure{.error = ViscosityError::kNoFacePairForShear});
+    }
+    result.replacement_faces = *replacement;
+    return result;
+  };
+  if (!is_lower_read && !is_upper_read) {
+    return find_replacement_result();  // Both missing: rule (b).
   }
   const int sign = is_upper_read ? 1 : -1;
   const FaceClass missing_class = result.face_class[is_upper_read ? 0 : 1];
@@ -586,7 +932,7 @@ ComputeEdgeRuleResult(const EdgeRuleScene& scene, const RateEdge& edge, Axis der
   }
   const int solid_index = FindRuleASolid(scene, pair->along_axis, sign, pair->point_q, pair->cell_width, variant);
   if (solid_index < 0) {
-    return result;  // No wall on the plane: rule (b).
+    return find_replacement_result();  // No solid on the plane: rule (b).
   }
   const EdgeRuleSolid& solid = scene.solids[static_cast<std::size_t>(solid_index)];
   const double slip_length = solid.is_free ? 0.0 : solid.slip_length;
@@ -610,8 +956,10 @@ std::vector<grid::FacePlaceIndex> ComputeReadFaces(const EdgeRuleScene& scene, g
   return read_faces;
 }
 
-std::expected<void, std::string>
-CheckEdgeRules(const EdgeRuleScene& scene, const std::function<EdgeRuleResult(RateEdge, Axis)>& build_result_of) {
+std::expected<void, std::string> CheckEdgeRules(
+    const EdgeRuleScene& scene,
+    const std::function<std::expected<EdgeRuleResult, ViscosityFailure>(RateEdge, Axis)>& build_result_of
+) {
   for (const RatePointReference& point : BuildRatePointSetsReference(scene.rate_point_geometry)) {
     if (point.kind != RatePointKind::kEdgeShear) {
       continue;
@@ -623,19 +971,15 @@ CheckEdgeRules(const EdgeRuleScene& scene, const std::function<EdgeRuleResult(Ra
     };
     for (const Axis derivative : {point.first_axis, point.second_axis}) {
       const std::expected<EdgeRuleResult, ViscosityFailure> expected = ComputeEdgeRuleResult(scene, edge, derivative);
+      const grid::CellCoord named = grid::ToCellCoord(edge.lowest_cell);
       std::ostringstream where;
-      where << "edge cell " << edge.lowest_cell.value << " along " << ToText(edge.edge_axis) << " corner "
-            << edge.corner_number << " derivative of u_" << ToText(derivative);
-      if (!expected.has_value()) {
+      where << "edge cell {" << named.x << "," << named.y << "," << named.z << "} at size level "
+            << static_cast<int>(grid::ToSizeLevel(edge.lowest_cell)) << " (id " << edge.lowest_cell.value << ") along "
+            << ToText(edge.edge_axis) << " corner " << edge.corner_number << " derivative of u_" << ToText(derivative);
+      const std::expected<EdgeRuleResult, ViscosityFailure> built = build_result_of(edge, derivative);
+      if (!ComputeAreAnswersEqual(built, expected)) {
         return std::unexpected(
-            where.str() + ": the reference failed with error "
-            + std::to_string(static_cast<int>(expected.error().error))
-        );
-      }
-      const EdgeRuleResult built = build_result_of(edge, derivative);
-      if (!ComputeAreResultsEqual(built, *expected)) {
-        return std::unexpected(
-            where.str() + ": build gives " + ToText(built) + "; reference gives " + ToText(*expected)
+            where.str() + ": build gives " + ToText(built) + "; reference gives " + ToText(expected)
         );
       }
     }
@@ -644,13 +988,13 @@ CheckEdgeRules(const EdgeRuleScene& scene, const std::function<EdgeRuleResult(Ra
 }
 
 bool ComputeAreSolidPlanesOffCellPlanes(const grid::GridFrame& frame, const contact::Solid& solid) {
-  const std::vector<WallFace> faces = FindWallFaces(solid);
+  const std::vector<CandidateFace> faces = FindCandidateFaces(solid);
   if (faces.empty()) {
     ADD_FAILURE() << "the solid has no plane along the world axes";
     return false;
   }
   const double smallest_width = grid::ComputeCellWidth(frame, static_cast<grid::SizeLevel>(frame.size_level_count - 1));
-  return std::ranges::any_of(faces, [&](const WallFace& face) {
+  return std::ranges::any_of(faces, [&](const CandidateFace& face) {
     const double plane_in_cells = (face.plane - math::ComputeAlongAxis(frame.origin, face.axis)) / smallest_width;
     return std::abs(plane_in_cells - std::round(plane_in_cells)) > kSolidPlaneTolerance;
   });
@@ -722,32 +1066,32 @@ namespace {
 // Finishes `data->owned` once its grid, geometry and checker are set: the tables, the cell list and the rate point
 // geometry that the crossed-cell test reads.
 void BuildOwnedRatePointGeometry(EdgeRuleSceneData& data) {
-  EdgeRuleSceneData::Owned& owned = *data.owned;
-  owned.tables = owned.staggered_grid->tables(RunOn::kCpu);
-  const std::size_t cell_place_count = std::size_t{owned.tables.block_count} * grid::kCellPlacesPerBlock;
-  if (owned.checker == nullptr) {
+  EdgeRuleSceneData::Owned& owned_parts = *data.owned;
+  owned_parts.tables = owned_parts.staggered_grid->tables(RunOn::kCpu);
+  const std::size_t cell_place_count = std::size_t{owned_parts.tables.block_count} * grid::kCellPlacesPerBlock;
+  if (owned_parts.checker == nullptr) {
     for (std::size_t place = 0; place < cell_place_count; ++place) {
       const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
-      if (grid::ComputeIsActiveCellPlace(owned.tables, cell)) {
-        owned.cell_list.push_back(grid::ToCellId(owned.tables, cell));
+      if (grid::ComputeIsActiveCellPlace(owned_parts.tables, cell)) {
+        owned_parts.cell_list.push_back(grid::ToCellId(owned_parts.tables, cell));
       }
     }
-    owned.own_checker = std::make_unique<grid::GeometricGrid>(owned.tables.frame, owned.cell_list);
-    owned.checker = owned.own_checker.get();
+    owned_parts.own_checker = std::make_unique<grid::GeometricGrid>(owned_parts.tables.frame, owned_parts.cell_list);
+    owned_parts.checker = owned_parts.own_checker.get();
   }
-  if (owned.cell_viscosity.empty()) {
+  if (owned_parts.cell_viscosity.empty()) {
     // Every cell has a viscosity (design 06: every cell with filled volume has one, air surface cells included), so
     // the hand scenes and the random grids carry edge shear points wherever liquid is.
-    owned.cell_viscosity.assign(cell_place_count, 1.0);
+    owned_parts.cell_viscosity.assign(cell_place_count, 1.0);
   }
-  const std::size_t face_place_count = std::size_t{owned.tables.block_count} * grid::kFacePlacesPerBlock;
-  owned.rate_point_geometry = std::make_unique<RatePointGeometry>(BuildRatePointGeometry(
-      *owned.checker,
-      owned.tables,
-      std::span<const pressure::CellGeometry>(owned.geometry->cells->data(), cell_place_count),
-      std::span<const pressure::FacePieceGeometry>(owned.geometry->face_pieces->data(), face_place_count),
-      std::span<const pressure::CellEighthGeometry>(owned.geometry->cell_eighths->data(), cell_place_count),
-      owned.cell_viscosity
+  const std::size_t face_place_count = std::size_t{owned_parts.tables.block_count} * grid::kFacePlacesPerBlock;
+  owned_parts.rate_point_geometry = std::make_unique<RatePointGeometry>(BuildRatePointGeometry(
+      *owned_parts.checker,
+      owned_parts.tables,
+      std::span<const pressure::CellGeometry>(owned_parts.geometry->cells->data(), cell_place_count),
+      std::span<const pressure::FacePieceGeometry>(owned_parts.geometry->face_pieces->data(), face_place_count),
+      std::span<const pressure::CellEighthGeometry>(owned_parts.geometry->cell_eighths->data(), cell_place_count),
+      owned_parts.cell_viscosity
   ));
 }
 
@@ -791,18 +1135,18 @@ std::expected<void, pressure::PressureFailure> BuildGeometry(
     const void* surface_context,
     const SolidDistanceContext& solid_context
 ) {
-  EdgeRuleSceneData::Owned& owned = *data.owned;
-  const grid::StaggeredGrid& staggered_grid = *owned.staggered_grid;
+  EdgeRuleSceneData::Owned& owned_parts = *data.owned;
+  const grid::StaggeredGrid& staggered_grid = *owned_parts.staggered_grid;
   auto surface = pressure::BuildSurfaceFromFunction(staggered_grid, surface_function, surface_context, 0.0);
   if (!surface.has_value()) {
     return std::unexpected(pressure::ToPressureFailure(surface.error()));
   }
-  owned.surface = std::move(*surface);
+  owned_parts.surface = std::move(*surface);
   auto solid = pressure::BuildSolidFromFunction(staggered_grid, ComputeSolidDistanceAt, nullptr, &solid_context);
   if (!solid.has_value()) {
     return std::unexpected(pressure::ToPressureFailure(solid.error()));
   }
-  owned.solid = std::move(*solid);
+  owned_parts.solid = std::move(*solid);
   const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
   const std::uint32_t block_count = staggered_grid.counts().cell_blocks;
   const pressure::BufferSizes sizes = {
@@ -819,24 +1163,24 @@ std::expected<void, pressure::PressureFailure> BuildGeometry(
   if (!held.has_value()) {
     return std::unexpected(held.error());
   }
-  owned.held = std::move(*held);
+  owned_parts.held = std::move(*held);
   const pressure::LiquidSurfaceInputs surface_inputs = {
       .grid = &staggered_grid,
       .blocks = staggered_grid.all_blocks(),
-      .distance_to_surface = owned.surface.distances(),
-      .solids = owned.solid.coverage(),
+      .distance_to_surface = owned_parts.surface.distances(),
+      .solids = owned_parts.solid.coverage(),
       .step_start_time = 0.0,
       .step_duration = pressure::kEquationStepDuration,
       .has_viscous_ingredient = true,
       .step_try = pressure::kEquationStepTry,
   };
   const std::expected<pressure::GeometrySnapshot, pressure::PressureFailure> snapshot =
-      pressure::FindLiquidSurface(surface_inputs, *owned.held.buffers);
+      pressure::FindLiquidSurface(surface_inputs, *owned_parts.held.buffers);
   if (!snapshot.has_value()) {
     return std::unexpected(snapshot.error());
   }
-  owned.snapshot = *snapshot;
-  owned.geometry = &owned.snapshot;
+  owned_parts.snapshot = *snapshot;
+  owned_parts.geometry = &owned_parts.snapshot;
   return {};
 }
 
@@ -848,10 +1192,18 @@ std::unexpected<pressure::PressureFailure> BuildPressureBadInput() {
 
 std::unique_ptr<EdgeRuleSceneData> BuildEdgeRuleScene(const testing::ViscousScene& scene) {
   auto data = std::make_unique<EdgeRuleSceneData>();
-  std::size_t record_count = scene.pressure_scene->arrays.free_solids.size();
+  // A free-solid record names no solid and a driven solid reports its reaction too: the mapping is exact only for no
+  // record, or one record for each solid that reports a reaction.
+  const std::size_t record_count = scene.pressure_scene->arrays.free_solids.size();
+  const auto reacting_count =
+      static_cast<std::size_t>(std::ranges::count_if(scene.solids, [](const contact::Solid& solid) {
+        return solid.reports_reaction;
+      }));
+  const bool is_mapping_exact = record_count == 0 || record_count == reacting_count;
+  EXPECT_TRUE(is_mapping_exact) << record_count << " free-solid records for " << reacting_count
+                                << " solids that report a reaction: which are free cannot be told";
   for (std::size_t index = 0; index < scene.solids.size(); ++index) {
-    const bool is_free = scene.solids[index].reports_reaction && record_count > 0;
-    record_count -= is_free ? 1 : 0;
+    const bool is_free = is_mapping_exact && record_count > 0 && scene.solids[index].reports_reaction;
     data->solids.push_back(
         {.shape = scene.solids[index], .slip_length = scene.solid_slip_length[index], .is_free = is_free}
     );
@@ -963,6 +1315,37 @@ std::optional<Axis> ToAxisFromWord(std::string_view word) {
   return std::nullopt;
 }
 
+// The status a table word names: ok (no status), not_connected or no_pair.
+std::optional<ViscosityError> ToStatusFromWord(std::string_view word) {
+  if (word == "ok") {
+    return ViscosityError::kNone;
+  }
+  if (word == "not_connected") {
+    return ViscosityError::kLiquidAtEdgeNotConnected;
+  }
+  if (word == "no_pair") {
+    return ViscosityError::kNoFacePairForShear;
+  }
+  return std::nullopt;
+}
+
+// Reads `-` (no pair: `cell` stays empty) or x,y,z into `cell`. Returns whether the word is one of the two.
+bool ToPairCellFromWord(const std::string& word, std::optional<grid::CellCoord>& cell) {
+  if (word == "-") {
+    return true;
+  }
+  std::istringstream parts(word);
+  grid::CellCoord found{};
+  char first_comma = 0;
+  char second_comma = 0;
+  const bool is_read = static_cast<bool>(parts >> found.x >> first_comma >> found.y >> second_comma >> found.z);
+  if (!is_read || first_comma != ',' || second_comma != ',') {
+    return false;
+  }
+  cell = found;
+  return true;
+}
+
 }  // namespace
 
 std::expected<std::vector<EdgeRuleCase>, std::string> ReadEdgeRuleCases(const std::string& path) {
@@ -985,6 +1368,8 @@ std::expected<std::vector<EdgeRuleCase>, std::string> ReadEdgeRuleCases(const st
     std::string derivative_word;
     std::string class_low_word;
     std::string class_high_word;
+    std::string status_word;
+    std::string pair_word;
     int size_level = 0;
     std::int32_t cell_x = 0;
     std::int32_t cell_y = 0;
@@ -996,16 +1381,22 @@ std::expected<std::vector<EdgeRuleCase>, std::string> ReadEdgeRuleCases(const st
         fields >> one_case.scene_name >> size_level >> cell_x >> cell_y >> cell_z >> edge_axis_word
         >> one_case.edge.corner_number >> derivative_word >> class_low_word >> class_high_word
         >> one_case.expected.solid_index >> one_case.expected.stick_distance >> one_case.expected.coefficient
-        >> one_case.expected.velocity.x >> one_case.expected.velocity.y >> one_case.expected.velocity.z
+        >> one_case.expected.velocity.x >> one_case.expected.velocity.y >> one_case.expected.velocity.z >> status_word
+        >> pair_word
     );
     const std::optional<Axis> edge_axis = ToAxisFromWord(edge_axis_word);
     const std::optional<Axis> derivative = ToAxisFromWord(derivative_word);
     const std::optional<std::size_t> class_low = FindWord(class_low_word, kClassWords);
     const std::optional<std::size_t> class_high = FindWord(class_high_word, kClassWords);
+    const std::optional<ViscosityError> status = ToStatusFromWord(status_word);
+    std::optional<grid::CellCoord> pair_cell;
+    const bool is_pair_understood = ToPairCellFromWord(pair_word, pair_cell);
     if (!is_read || !edge_axis.has_value() || !derivative.has_value() || !class_low.has_value()
-        || !class_high.has_value()) {
+        || !class_high.has_value() || !status.has_value() || !is_pair_understood) {
       return std::unexpected(path + ":" + std::to_string(line_number) + ": a field is missing or not understood");
     }
+    one_case.expected_status = *status;
+    one_case.replacement_lower_cell = pair_cell;
     one_case.edge.lowest_cell =
         grid::ToCellId(static_cast<grid::SizeLevel>(size_level), {.x = cell_x, .y = cell_y, .z = cell_z});
     one_case.edge.edge_axis = *edge_axis;
@@ -1085,43 +1476,9 @@ HandSceneSettings BuildCylinderCapSettings(bool is_free, Vec3 angular_velocity) 
   };
 }
 
-}  // namespace
-
-std::unique_ptr<EdgeRuleSceneData> BuildNamedEdgeRuleScene(std::string_view scene_name) {
-  if (scene_name == "channel_n4") {
-    testing::ShearChannelSettings settings;
-    settings.n = 4;
-    return BuildFromViscousScene(settings);
-  }
-  if (scene_name == "channel_n4_base_slip") {
-    testing::ShearChannelSettings settings;
-    settings.n = 4;
-    settings.base_slip_length = 0.25;
-    return BuildFromViscousScene(settings);
-  }
-  if (scene_name == "closed_box_n2") {
-    return BuildFromViscousScene(testing::ClosedBoxSettings{.n = 2, .w = 0.1});
-  }
-  if (scene_name == "floating_cube") {
-    return BuildFromViscousScene(
-        testing::FloatingCubeSettings{
-            .domain = {.x = 1.5, .y = 1.5, .z = 1.5},
-            .w = 0.25,
-            .cube = {.centre = {.x = 0.75, .y = 0.75, .z = 0.75}, .side = 0.5},
-            .densities = {.liquid = 1000.0, .cube = 500.0},
-        }
-    );
-  }
-  if (scene_name == "near_layer_low" || scene_name == "near_layer_mid") {
-    testing::LiquidBlockInAirSettings settings;
-    settings.n = 8;
-    std::unique_ptr<EdgeRuleSceneData> data = BuildFromViscousScene(settings);
-    if (data != nullptr) {
-      const bool is_low = scene_name == "near_layer_low";
-      data->near_face_places = FindNearFacesInLayer(data->Scene(), is_low ? 0.25 : 0.5, is_low ? 0.375 : 0.625);
-    }
-    return data;
-  }
+// The named scenes built from hand settings (the grid, the solids and the liquid of HandSceneSettings), or nothing for
+// a name that is not one of them.
+std::optional<std::unique_ptr<EdgeRuleSceneData>> BuildNamedHandScene(std::string_view scene_name) {
   const double w = 0.125;
   if (scene_name == "boxes_seam") {
     // A: x 1/4 to 1/2, B: x 1/2 to 3/4, both with the top on z 1/2, touching on the line x 1/2, z 1/2.
@@ -1149,7 +1506,7 @@ std::unique_ptr<EdgeRuleSceneData> BuildNamedEdgeRuleScene(std::string_view scen
   }
   if (scene_name == "box_border") {
     // A ends 1e-12 m short of the plane x 1/2 (inside the plane tolerance, so its plane is snapped onto it); B stands
-    // beside it up to z 5/8, so the top face of A at z 1/2 is the only wall on the plane and Q is just beyond its
+    // beside it up to z 5/8, so the top face of A at z 1/2 is the only solid on the plane and Q is just beyond its
     // border.
     return BuildFromHandSettings({
         .cell_counts = {8, 4, 8},
@@ -1177,6 +1534,50 @@ std::unique_ptr<EdgeRuleSceneData> BuildNamedEdgeRuleScene(std::string_view scen
         .liquid_height = 0.5,
     });
   }
+  if (scene_name == "air_face_tie") {
+    // Liquid below z 1/2 in a closed box of 4 x 4 x 6 cells of 0.1 m, and the x face on the plane x 0.2 in the z cell 3
+    // a near material face: the pairs on that plane are missing a face, so the nearest pairs left are one cell to
+    // each side, at one squared offset of 2.
+    std::unique_ptr<EdgeRuleSceneData> data = BuildFromHandSettings({
+        .cell_counts = {4, 4, 6},
+        .cell_width = 0.1,
+        .closed_sides = kAllClosed,
+        .solids = {},
+        .liquid_height = 0.5,
+    });
+    if (data != nullptr) {
+      const grid::GridTables tables = data->Scene().staggered_grid.tables(RunOn::kCpu);
+      data->near_face_places = {FindFaceAtCell(tables, Axis::kX, grid::SizeLevel{0}, {2, 1, 3})};
+    }
+    return data;
+  }
+  if (scene_name == "air_face_on_box") {
+    // Liquid below z 1/2 in a box of 4 x 4 x 6 cells of 0.1 m, closed at the front, back, bottom and top and open at
+    // both x ends (a closed x end beside the cell x 0 would make it solid, between the end and the box), on a fixed box
+    // x 0.1 to 0.3, z 0 to 0.4 that spans the box in y: the liquid in the columns x 1 and 2 has no open connection
+    // below it.
+    return BuildFromHandSettings({
+        .cell_counts = {4, 4, 6},
+        .cell_width = 0.1,
+        .closed_sides = {.left = false, .right = false, .front = true, .back = true, .bottom = true, .top = true},
+        .solids = {BuildFixedBox({.x = 0.1, .y = 0.0, .z = 0.0}, {.x = 0.3, .y = 0.4, .z = 0.4}, 0.0)},
+        .liquid_height = 0.5,
+    });
+  }
+  if (scene_name == "diagonal_liquid") {
+    // A closed box of 4 x 4 x 8 cells of 0.1 m full of liquid, with a fixed box in the cell x 2, z 4 and another in the
+    // cell x 1, z 5, both spanning y: around the edge x 0.2, z 0.5 only the cells x 1, z 4 and x 2, z 5 hold liquid.
+    // The box is 8 cells high so that the cell x 2, z 5 does not touch the closed top, which would make it solid.
+    return BuildFromHandSettings({
+        .cell_counts = {4, 4, 8},
+        .cell_width = 0.1,
+        .closed_sides = kAllClosed,
+        .solids = {
+            BuildFixedBox({.x = 0.2, .y = 0.0, .z = 0.4}, {.x = 0.3, .y = 0.4, .z = 0.5}, 0.0),
+            BuildFixedBox({.x = 0.1, .y = 0.0, .z = 0.5}, {.x = 0.2, .y = 0.4, .z = 0.6}, 0.0),
+        },
+    });
+  }
   if (scene_name == "closed_side_layer") {
     // A stretched layer: 16 x 2 x 16 cells of 1/16 m, liquid below z 1/2, every side closed.
     return BuildFromHandSettings({
@@ -1196,8 +1597,154 @@ std::unique_ptr<EdgeRuleSceneData> BuildNamedEdgeRuleScene(std::string_view scen
         .solids = {BuildFixedBox({.x = 0.4125, .y = 0.125, .z = 0.25}, {.x = 0.75, .y = 0.375, .z = 0.5}, 0.0)},
     });
   }
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::unique_ptr<EdgeRuleSceneData> BuildNamedEdgeRuleScene(std::string_view scene_name) {
+  if (scene_name == "channel_n4") {
+    testing::ShearChannelSettings settings;
+    settings.n = 4;
+    return BuildFromViscousScene(settings);
+  }
+  if (scene_name == "channel_n4_base_slip") {
+    testing::ShearChannelSettings settings;
+    settings.n = 4;
+    settings.base_slip_length = 0.25;
+    return BuildFromViscousScene(settings);
+  }
+  if (scene_name == "channel_n4_top_speed") {
+    testing::ShearChannelSettings settings;
+    settings.n = 4;
+    settings.top_speed = 1.0;
+    return BuildFromViscousScene(settings);
+  }
+  if (scene_name == "closed_box_n2") {
+    return BuildFromViscousScene(testing::ClosedBoxSettings{.n = 2, .w = 0.1});
+  }
+  if (scene_name == "floating_cube") {
+    return BuildFromViscousScene(
+        testing::FloatingCubeSettings{
+            .domain = {.x = 1.5, .y = 1.5, .z = 1.5},
+            .w = 0.25,
+            .cube = {.centre = {.x = 0.75, .y = 0.75, .z = 0.75}, .side = 0.5},
+            .densities = {.liquid = 1000.0, .cube = 500.0},
+        }
+    );
+  }
+  if (scene_name == "near_layer_low" || scene_name == "near_layer_mid") {
+    testing::LiquidBlockInAirSettings settings;
+    settings.n = 8;
+    std::unique_ptr<EdgeRuleSceneData> data = BuildFromViscousScene(settings);
+    if (data != nullptr) {
+      const bool is_low = scene_name == "near_layer_low";
+      data->near_face_places = FindNearFacesInLayer(data->Scene(), is_low ? 0.25 : 0.5, is_low ? 0.375 : 0.625);
+    }
+    return data;
+  }
+  if (std::optional<std::unique_ptr<EdgeRuleSceneData>> hand_scene = BuildNamedHandScene(scene_name);
+      hand_scene.has_value()) {
+    return std::move(*hand_scene);
+  }
   ADD_FAILURE() << "no scene named " << scene_name;
   return nullptr;
+}
+
+namespace {
+
+// The faces of the pair the table names: the lower face at `lower_cell` and the upper face one cell further along the
+// axis the pair differentiates along (the axis that is neither the edge's nor `derivative`).
+std::array<grid::FacePlaceIndex, 2>
+FindTabledReplacementFaces(const EdgeRuleScene& scene, const EdgeRuleCase& one_case, grid::CellCoord lower_cell) {
+  const grid::GridTables tables = scene.staggered_grid.tables(RunOn::kCpu);
+  const grid::SizeLevel size_level = grid::ToSizeLevel(one_case.edge.lowest_cell);
+  const std::array<std::int32_t, 3> lower = {lower_cell.x, lower_cell.y, lower_cell.z};
+  std::array<std::int32_t, 3> upper = lower;
+  upper[static_cast<std::size_t>(ToIndex(FindThirdAxis(one_case.edge.edge_axis, one_case.derivative)))] += 1;
+  return {
+      FindFaceAtCell(tables, one_case.derivative, size_level, lower),
+      FindFaceAtCell(tables, one_case.derivative, size_level, upper),
+  };
+}
+
+bool ComputeAreSameFaces(
+    const std::array<grid::FacePlaceIndex, 2>& first,
+    const std::array<grid::FacePlaceIndex, 2>& second
+) {
+  return first[0].value == second[0].value && first[1].value == second[1].value;
+}
+
+// The tolerance of the table's numbers (relative, with a small absolute part), as in the table's header.
+constexpr double kTableTolerance = 1e-14;
+
+bool ComputeIsClose(double actual, double expected) {
+  return std::abs(actual - expected) <= (kTableTolerance * std::abs(expected)) + 1e-15;
+}
+
+// Whether the answer is the table's.
+bool ComputeIsAsTabled(
+    const EdgeRuleScene& scene,
+    const EdgeRuleCase& one_case,
+    const std::expected<EdgeRuleResult, ViscosityFailure>& answer
+) {
+  if (one_case.expected_status != ViscosityError::kNone) {
+    return !answer.has_value() && answer.error().error == one_case.expected_status;
+  }
+  if (!answer.has_value()) {
+    return false;
+  }
+  const EdgeRuleResult& expected = one_case.expected;
+  const bool is_pair_tabled =
+      answer->replacement_faces[0].value == grid::kNoIndex ? !one_case.replacement_lower_cell.has_value()
+                                                           : one_case.replacement_lower_cell.has_value()
+          && ComputeAreSameFaces(FindTabledReplacementFaces(scene, one_case, *one_case.replacement_lower_cell),
+                                 answer->replacement_faces);
+  return is_pair_tabled && answer->face_class == expected.face_class && answer->solid_index == expected.solid_index
+      && ComputeIsClose(answer->stick_distance, expected.stick_distance)
+      && ComputeIsClose(answer->coefficient, expected.coefficient)
+      && ComputeIsClose(answer->velocity.x, expected.velocity.x)
+      && ComputeIsClose(answer->velocity.y, expected.velocity.y)
+      && ComputeIsClose(answer->velocity.z, expected.velocity.z);
+}
+
+}  // namespace
+
+int ComputeOffTableCaseCount(
+    const std::string& table_path,
+    const std::vector<std::string_view>& scene_names,
+    EdgeRuleVariant variant
+) {
+  const std::expected<std::vector<EdgeRuleCase>, std::string> loaded = ReadEdgeRuleCases(table_path);
+  if (!loaded.has_value()) {
+    ADD_FAILURE() << loaded.error();
+    return -1;
+  }
+  const bool is_rule = !variant.class_from_face_inertia_alone && !variant.cylinder_cap_slides
+      && !variant.nearest_solid_from_q && !variant.extent_without_tolerance;
+  int off_table_count = 0;
+  for (const std::string_view scene_name : scene_names) {
+    const std::unique_ptr<EdgeRuleSceneData> data = BuildNamedEdgeRuleScene(scene_name);
+    if (data == nullptr) {
+      return -1;
+    }
+    const EdgeRuleScene scene = data->Scene();
+    for (const EdgeRuleCase& one_case : *loaded) {
+      if (one_case.scene_name != scene_name) {
+        continue;
+      }
+      const std::expected<EdgeRuleResult, ViscosityFailure> answer =
+          ComputeEdgeRuleResult(scene, one_case.edge, one_case.derivative, variant);
+      const bool is_as_tabled = ComputeIsAsTabled(scene, one_case, answer);
+      if (!is_as_tabled && is_rule) {
+        ADD_FAILURE() << one_case.name << ": the table gives status " << static_cast<int>(one_case.expected_status)
+                      << " solid " << one_case.expected.solid_index << " coefficient " << one_case.expected.coefficient
+                      << " d " << one_case.expected.stick_distance << ", the reference gives " << ToText(answer);
+      }
+      off_table_count += is_as_tabled ? 0 : 1;
+    }
+  }
+  return off_table_count;
 }
 
 }  // namespace fluidity::viscosity

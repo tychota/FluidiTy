@@ -1,7 +1,7 @@
 # The hand cases of the edge rules (design 06 D5 step 3 "Rule M" and "Rule (a)", "Stick", "Slip length"; decision 46).
 # Each value below was worked by hand from the rules, not read from the reference. Read by ReadEdgeRuleCases.
 #
-# Line: name scene size_level x y z edge_axis corner derivative class_low class_high solid d coefficient vx vy vz
+# Line: name scene size_level x y z edge_axis corner derivative class_low class_high solid d coefficient vx vy vz status pair
 #   cell        the edge's lowest cell (size level, x, y, z); edge_axis the axis the edge runs along
 #   corner      0 to 3: bit 0 the high side of the first axis of the edge's plane, bit 1 the high side of the second
 #   derivative  the axis of the differentiated velocity component; the faces are the two faces of that axis on the
@@ -11,69 +11,117 @@
 #   solid       the index in the scene's solids of the solid of rule (a), or -1 (rule (b), both faces read, or the
 #               material stick of a near material face); d = h / 2; coefficient on the read face P, minus when P is
 #               the low face: -/+ 0.5 / sqrt(d (d + lambda)), or -/+ 1 / h for the material stick; velocity at Q
+#   status      ok (a result), not_connected (kLiquidAtEdgeNotConnected: the wet quarters around the edge do not join
+#               through open faces) or no_pair (kNoFacePairForShear: rule (b) has no pair); for a status the classes and
+#               numbers are not compared
+#   pair        rule (b): the cell x,y,z of the lower face of the pair that takes the place of the nominal pair (faces
+#               of the same axis as the derivative; the upper face is the next cell along the axis the pair
+#               differentiates along), or - when the result is not rule (b). The pair has -/+ 0.5 / h on its faces.
+#               Its squared offset is the squared distance, in cells, of the lower face's cell from the nominal pair's.
 #
 # Channel n 4 (2 x 2 x 4 cells of 1/4 m, h 1/4, d 1/8; solids 0 domain box, 1 base, 2 plate): the base slip length is 0,
 # so the coefficient on P is 0.5 / d = 4 1/m; the domain box has slip length +infinity, so 0.
-# Interior bottom XZ edge, along Y at x 1/4, z 0: the face below the grid has no place, the base box is the wall.
-interior_bottom_u_x   channel_n4  0 0 0 0  Y 1  X  no_place   solved      1  0.125  4  0 0 0
+# Interior bottom XZ edge, along Y at x 1/4, z 0: the face below the grid has no place, the base box is the solid of rule (a).
+interior_bottom_u_x   channel_n4  0 0 0 0  Y 1  X  no_place   solved      1  0.125  4  0 0 0  ok -
 # The same edge, u_z: both bottom faces lie on the base's surface (closed, solid-flow faces): no stick.
-interior_bottom_u_z   channel_n4  0 0 0 0  Y 1  Z  solid_flow solid_flow -1  0      0  0 0 0
-# x-end bottom edge, along Y at x 0, z 0, u_x: the partner is the given end face (a solid-flow face), the wall is the
+interior_bottom_u_z   channel_n4  0 0 0 0  Y 1  Z  solid_flow solid_flow -1  0      0  0 0 0  ok -
+# x-end bottom edge, along Y at x 0, z 0, u_x: the partner is the given end face (a solid-flow face), the solid of rule (a) is the
 # base box (it runs past the domain), not the domain box.
-xend_bottom_u_x       channel_n4  0 0 0 0  Y 0  X  no_place   solid_flow   1  0.125  4  0 0 0
-# u_z there: the partner is the base face, the wall is the domain box's x side (slip length +infinity, coefficient 0).
-xend_bottom_u_z       channel_n4  0 0 0 0  Y 0  Z  no_place   solid_flow   0  0.125  0  0 0 0
+xend_bottom_u_x       channel_n4  0 0 0 0  Y 0  X  no_place   solid_flow   1  0.125  4  0 0 0  ok -
+# u_z there: the partner is the base face, the solid is the domain box's x side (slip length +infinity, coefficient 0).
+xend_bottom_u_z       channel_n4  0 0 0 0  Y 0  Z  no_place   solid_flow   0  0.125  0  0 0 0  ok -
 # x-end mid-height edge, along Y at x 0, z 1/2: du_x/dz reads two solid-flow faces.
-xend_mid_u_x          channel_n4  0 0 0 1  Y 2  X  solid_flow solid_flow  -1  0      0  0 0 0
+xend_mid_u_x          channel_n4  0 0 0 1  Y 2  X  solid_flow solid_flow  -1  0      0  0 0 0  ok -
 # du_z/dx: the domain box's x side, coefficient 0.
-xend_mid_u_z          channel_n4  0 0 0 1  Y 2  Z  no_place   solved       0  0.125  0  0 0 0
+xend_mid_u_z          channel_n4  0 0 0 1  Y 2  Z  no_place   solved       0  0.125  0  0 0 0  ok -
 # y-side XY edge, along Z at y 0, x 1/4: the domain box's y side.
-yside_u_x             channel_n4  0 0 0 1  Z 1  X  no_place   solved       0  0.125  0  0 0 0
-yside_u_y             channel_n4  0 0 0 1  Z 1  Y  solid_flow solid_flow  -1  0      0  0 0 0
+yside_u_x             channel_n4  0 0 0 1  Z 1  X  no_place   solved       0  0.125  0  0 0 0  ok -
+yside_u_y             channel_n4  0 0 0 1  Z 1  Y  solid_flow solid_flow  -1  0      0  0 0 0  ok -
 # Base slip length w = 1/4: d (d + lambda) = 1/8 x 3/8 = 3/64, 0.5 / sqrt(3/64) = 4 / sqrt(3) = 2.309401 1/m.
-base_slip_u_x         channel_n4_base_slip  0 0 0 0  Y 1  X  no_place  solved  1  0.125  2.3094010767585030  0 0 0
+base_slip_u_x         channel_n4_base_slip  0 0 0 0  Y 1  X  no_place  solved  1  0.125  2.3094010767585030  0 0 0  ok -
 #
 # Closed box n 2, w 0.1 m (d 0.05): the corner edge along Z at x 0, y 0, domain box slip length 0: 0.5 / 0.05 = 10 1/m,
 # so a read face at 0.1 m/s gives the rate 1 1/s.
-closed_corner_u_x     closed_box_n2  0 0 0 0  Z 0  X  no_place solid_flow  0  0.05  10  0 0 0
-closed_corner_u_y     closed_box_n2  0 0 0 0  Z 0  Y  no_place solid_flow  0  0.05  10  0 0 0
+closed_corner_u_x     closed_box_n2  0 0 0 0  Z 0  X  no_place solid_flow  0  0.05  10  0 0 0  ok -
+closed_corner_u_y     closed_box_n2  0 0 0 0  Z 0  Y  no_place solid_flow  0  0.05  10  0 0 0  ok -
 #
 # Two fixed boxes (8 x 4 x 8 cells of 1/8 m, d 1/16): A is solid 1, B is solid 2, both with the top on z 1/2. The edge
 # is along Y at x 1/2, z 1/2, cell {3,1,4}: the face below it is inside the boxes (not read), the face above is solved.
 # Touching along the edge line (A x 1/4 to 1/2, B x 1/2 to 3/4): Q is on the border of both top faces, the lower index.
-seam_u_x              boxes_seam     0 3 1 4  Y 1  X  not_read solved  1  0.0625  8  0 0 0
+seam_u_x              boxes_seam     0 3 1 4  Y 1  X  not_read solved  1  0.0625  8  0 0 0  ok -
 # u_z there: both faces lie on a box's top (solid-flow faces).
-seam_u_z              boxes_seam     0 3 1 4  Y 1  Z  solid_flow solid_flow  -1  0  0  0 0 0
+seam_u_z              boxes_seam     0 3 1 4  Y 1  Z  solid_flow solid_flow  -1  0  0  0 0 0  ok -
 # Overlapping (x 1/4 to 5/8 and 3/8 to 3/4), faces on one plane: the lower index, solid 1 (B has another slip length).
-overlap_u_x           boxes_overlap  0 3 1 4  Y 1  X  not_read solved  1  0.0625  8  0 0 0
+overlap_u_x           boxes_overlap  0 3 1 4  Y 1  X  not_read solved  1  0.0625  8  0 0 0  ok -
 # A box whose edge is 1e-12 m short of the edge line: Q is outside its extent by less than the tolerance, so it counts.
-border_u_x            box_border     0 3 1 4  Y 1  X  not_read solid_flow  1  0.0625  8  0 0 0
+border_u_x            box_border     0 3 1 4  Y 1  X  not_read solid_flow  1  0.0625  8  0 0 0  ok -
+#
+# Channel n 4, the plate moving +x at 1 m/s: the top XZ edge along Y at x 1/4, z 1 of cell {0,0,3}, corner 3. u_x: the
+# x face at z cell 3 is solved, the one at z cell 4 has no place; the plate (index 2) is the solid of rule (a): its
+# surface is the plane z 1 through Q, its normal -z points from the missing face toward the read face, and the domain
+# box's open top is no candidate. d = 1/8; P is the lower face, so -0.5 / (1/8) = -4; the plate's velocity (1, 0, 0).
+top_speed_u_x         channel_n4_top_speed  0 0 0 3  Y 3  X  solved no_place  2  0.125  -4  1 0 0  ok -
 #
 # Free cube [1/2, 1]^3 in a closed box of 6 x 6 x 6 cells of 1/4 m (d 1/8; solids 0 domain, 1 cube): a corner edge along
-# Y at x 1/2, z 1/2: the face on the cube is (class 3), the cube's face through Q is the wall, the read face is the low one.
-cube_corner_u_x       floating_cube  0 1 2 1  Y 3  X  solved in_free_solid  1  0.125  -4  0 0 0
-cube_corner_u_z       floating_cube  0 1 2 1  Y 3  Z  solved in_free_solid  1  0.125  -4  0 0 0
-# A pair on the cube's side plane x 1/2 (edge at z 3/4): both faces are (class 3), rule (b).
-cube_side_u_x         floating_cube  0 1 2 2  Y 3  X  in_free_solid in_free_solid  -1  0  0  0 0 0
-cube_side_u_z         floating_cube  0 1 2 2  Y 3  Z  solved in_free_solid  1  0.125  -4  0 0 0
+# Y at x 1/2, z 1/2: the face on the cube is (class 3), the cube's face through Q is the solid, the read face is the low one.
+cube_corner_u_x       floating_cube  0 1 2 1  Y 3  X  solved in_free_solid  1  0.125  -4  0 0 0  ok -
+cube_corner_u_z       floating_cube  0 1 2 1  Y 3  Z  solved in_free_solid  1  0.125  -4  0 0 0  ok -
+# A pair on the cube's side plane x 1/2 (edge at z 3/4): both faces are (class 3), rule (b). The cells around the edge
+# are {1,2,2} and {1,2,3} (liquid, q 0 and 2, joined by the z face at {1,2,3}) and {2,2,2} and {2,2,3} (in the cube).
+# The nominal lower face is in {2,2,2}. Candidates from the wet cells: the pair of x faces at x 1/4 in the z cells 2 and
+# 3 (lower face in {1,2,2}, squared offset 1), the pairs of z cells 1 and 2 (offset 1 + 1 = 2) and of z cells 3 and 4
+# ({1,2,3}: 2), and the pairs on x 1/2 (inside the cube: missing). The smallest is 1: lower face {1,2,2}.
+cube_side_u_x         floating_cube  0 1 2 2  Y 3  X  in_free_solid in_free_solid  -1  0  0  0 0 0  ok 1,2,2
+cube_side_u_z         floating_cube  0 1 2 2  Y 3  Z  solved in_free_solid  1  0.125  -4  0 0 0  ok -
 #
 # Near material faces (liquid block n 8, w 1/8, h 1/8, d 1/16): the material stick, -/+ 1 / h = -/+ 8 1/m, no solid.
-near_u_x_plus         near_layer_low 0 3 3 2  Y 3  X  near_material solved  -1  0.0625  8  0 0 0
-near_u_x_minus        near_layer_mid 0 3 3 3  Y 3  X  solved near_material  -1  0.0625  -8  0 0 0
+near_u_x_plus         near_layer_low 0 3 3 2  Y 3  X  near_material solved  -1  0.0625  8  0 0 0  ok -
+near_u_x_minus        near_layer_mid 0 3 3 3  Y 3  X  solved near_material  -1  0.0625  -8  0 0 0  ok -
 #
 # Cylinder along Z (radius 3/8 at x 1/2, y 1/2, from z 1/4 to 1/2; 8 x 8 x 6 cells of 1/8 m, d 1/16; solids 0 domain, 1
 # cylinder): the edge is along Y at x 1/2, z 1/2, cell {3,3,4}, on the cap plane: rule (a) takes the cap. Fixed: velocity 0.
-cylinder_fixed_u_x    cylinder_cap_fixed  0 3 3 4  Y 1  X  not_read solved  1  0.0625  8  0 0 0
+cylinder_fixed_u_x    cylinder_cap_fixed  0 3 3 4  Y 1  X  not_read solved  1  0.0625  8  0 0 0  ok -
 # Free, spinning at (0.3, -0.2, 0.5) rad/s: (class 3) on the face in the cylinder, velocity omega x (Q - centre) with Q =
 # (1/2, 7/16, 1/2) and the centre (1/2, 1/2, 3/8): (0.00625, -0.0375, -0.01875).
-cylinder_free_u_x     cylinder_cap_free   0 3 3 4  Y 1  X  in_free_solid solved  1  0.0625  8  0.00625 -0.0375 -0.01875
+cylinder_free_u_x     cylinder_cap_free   0 3 3 4  Y 1  X  in_free_solid solved  1  0.0625  8  0.00625 -0.0375 -0.01875  ok -
 #
-# Air faces. Liquid below z 1/2 in a closed box (4 x 4 x 10 cells of 0.1 m, h 0.1): the face above the surface has no
-# liquid at either end (class 4), no wall on the plane: rule (b) (the pair of rule (b) has the nominal coefficient 0.5 / h =
-# 5 1/m, -/+ 5 on its faces).
-air_surface_u_x       air_face       0 1 1 4  Y 3  X  solved not_read  -1  0  0  0 0 0
+# Air faces. Liquid below z 1/2 in a closed box (4 x 4 x 10 cells of 0.1 m, h 0.1), the edge along Y at x 0.2, z 0.5 of
+# cell {1,1,4}, corner 3. The four cells around it are {1,1,4} and {2,1,4} (liquid) and {1,1,5} and {2,1,5} (air): the
+# wet quarters are q 0 and 1, joined by the x face at {2,1,4}, which is open between liquid cells: connected.
+# u_x: the nominal faces are the x faces at x 0.2 of the z cells 4 (solved) and 5 (no liquid at either end: class 4), no
+# solid on the plane: rule (b). The nominal pair's lower face is in the cell {2,1,4}. Candidates, from the wet cells
+# {1,1,4} and {2,1,4}: upward the neighbour is air (the z face has an air end, no open connection) so none; downward
+# the neighbours {1,1,3} and {2,1,3} are liquid and the z faces at {1,1,4} and {2,1,4} are open. Pairs of the cells z 3
+# and 4 on the planes x 0.1 (lower face in {1,1,3}: squared offset 1 + 1 = 2), x 0.2 ({2,1,3}: 0 + 1 = 1) and x 0.3
+# ({3,1,3}: 1 + 1 = 2); all their faces are solved. The smallest is 1: the pair on x 0.2 in the z cells 3 and 4,
+# coefficient 0.5 / h = 5, so -5 on the lower face and +5 on the upper face. (The pair on x 0.3 is found from the cell
+# {2,1,4} only with the faces one cell further along x.)
+air_surface_u_x       air_face       0 1 1 4  Y 3  X  solved not_read  -1  0  0  0 0 0  ok 2,1,3
+# u_z: the nominal faces are the z faces at the cells {1,1,5} and {2,1,5}, on the plane z 0.5: each has liquid below
+# and air above, open: solved. Both read: no replacement.
+air_surface_u_z       air_face       0 1 1 4  Y 3  Z  solved solved  -1  0  0  0 0 0  ok -
+# The same, with the x face of {2,1,3} a near material face (class 2, missing): the pair on x 0.2 is no pair of read
+# faces. The two pairs left have the squared offset 2, on x 0.1 (lower face in {1,1,3}, found from the wet cell {1,1,4}
+# and its downward neighbour) and on x 0.3 ({3,1,3}, found from {2,1,4}): a tie. Both lower faces are in block 0 (the
+# grid is 4 cells wide), at the same y and z, and a block numbers its x faces with x fastest, so the face on x 0.1 has the
+# lower face place: the pair with the lower face in {1,1,3}.
+air_tie_u_x           air_face_tie   0 1 1 4  Y 3  X  solved not_read  -1  0  0  0 0 0  ok 1,1,3
+# The same air surface on a fixed box x 0.1 to 0.3, z 0 to 0.4 (the cells x 1 and 2, z 0 to 3 are solid), the x ends of
+# the grid open. The wet cells are {1,1,4} and {2,1,4}, which lie on the box. No candidate: upward is air, downward the
+# neighbours are solid (the z faces at {1,1,4} and {2,1,4} are closed: no open connection). A pair of read faces does
+# exist on x 0.1 (a solid-flow face on the box side at z cell 3, a solved face at z cell 4), but no wet cell opens a
+# connection to it, so there is no pair: kNoFacePairForShear.
+air_on_box_u_x        air_face_on_box  0 1 1 4  Y 3  X  solved not_read  -1  0  0  0 0 0  no_pair -
+# Liquid in two cells that touch only along the edge line. A closed box of 4 x 4 x 8 cells of 0.1 m full of liquid; a
+# fixed box fills the cell {2,*,4} and another the cell {1,*,5}. Around the edge x 0.2, z 0.5 of cell {1,1,4} (corner 3)
+# only q 0 ({1,1,4}) and q 3 ({2,1,5}) are wet: they are not neighbours along an axis, so no open face joins them:
+# kLiquidAtEdgeNotConnected.
+diagonal_u_x          diagonal_liquid  0 1 1 4  Y 3  X  solved solved  -1  0  0  0 0 0  not_connected -
 # An air face on a closed side (16 x 2 x 16 cells of 1/16 m, liquid below z 1/2): the x end above the surface is closed
-# with no liquid end (class 4, not a solid-flow face); no wall on the plane z 1/2: rule (b).
-closed_side_u_x       closed_side_layer  0 0 0 7  Y 2  X  solid_flow not_read  -1  0  0  0 0 0
-# u_z there: the face beyond the x end has no place, the domain box's x side is the wall (slip length 0: 0.5 / (1/32) = 16).
-closed_side_u_z       closed_side_layer  0 0 0 7  Y 2  Z  no_place solved  0  0.03125  16  0 0 0
+# with no liquid end (class 4, not a solid-flow face); no solid on the plane z 1/2: rule (b). The cells at x -1 do not
+# exist, the only wet cell around the edge is {0,0,7}, alone: connected. Upward the neighbour {0,0,8} is air: no open
+# connection. Downward {0,0,6}: open. The pair at x 0 (the grid's end faces, closed solid-flow faces) in the z cells 6
+# and 7: squared offset 1 from the nominal lower face {0,0,7}; the pair at x 1/16 ({1,0,6}): 2. Lower face {0,0,6}.
+closed_side_u_x       closed_side_layer  0 0 0 7  Y 2  X  solid_flow not_read  -1  0  0  0 0 0  ok 0,0,6
+# u_z there: the face beyond the x end has no place, the domain box's x side is the solid (slip length 0: 0.5 / (1/32) = 16).
+closed_side_u_z       closed_side_layer  0 0 0 7  Y 2  Z  no_place solved  0  0.03125  16  0 0 0  ok -

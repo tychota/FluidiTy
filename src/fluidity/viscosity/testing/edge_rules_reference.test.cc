@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -24,6 +25,7 @@
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/testing/nearby_face_positions_reference.h"
+#include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_error.h"
 
 #ifndef FLUIDITY_EDGE_RULE_CASES_PATH
@@ -36,71 +38,18 @@ namespace {
 // A solid that stays where it is.
 constexpr contact::SolidMotion kNoMotion = {};
 
-constexpr double kCaseTolerance = 1e-14;
-
-// The cases of the hand table whose scene is one of `scene_names`.
-std::vector<EdgeRuleCase> FindCasesOf(const std::vector<std::string_view>& scene_names) {
-  const std::expected<std::vector<EdgeRuleCase>, std::string> loaded = ReadEdgeRuleCases(FLUIDITY_EDGE_RULE_CASES_PATH);
-  if (!loaded.has_value()) {
-    ADD_FAILURE() << loaded.error();
-    return {};
-  }
-  std::vector<EdgeRuleCase> chosen;
-  for (const EdgeRuleCase& one_case : *loaded) {
-    if (std::ranges::find(scene_names, one_case.scene_name) != scene_names.end()) {
-      chosen.push_back(one_case);
-    }
-  }
-  return chosen;
+// Whether two results are the same: the same classes, solid, distance, coefficient, velocity and replacement pair.
+bool ComputeAreSameResult(const EdgeRuleResult& first, const EdgeRuleResult& second) {
+  return first.face_class == second.face_class && first.solid_index == second.solid_index
+      && first.stick_distance == second.stick_distance && first.coefficient == second.coefficient
+      && first.velocity.x == second.velocity.x && first.velocity.y == second.velocity.y
+      && first.velocity.z == second.velocity.z && first.replacement_faces[0].value == second.replacement_faces[0].value
+      && first.replacement_faces[1].value == second.replacement_faces[1].value;
 }
 
-bool ComputeAreClose(double actual, double expected) {
-  return std::abs(actual - expected) <= (kCaseTolerance * std::abs(expected)) + 1e-15;
-}
-
-// Whether `actual` is the result of the table: classes and solid index equal, distance, coefficient and velocity close.
-bool ComputeIsAsTabled(const EdgeRuleResult& actual, const EdgeRuleResult& expected) {
-  return actual.face_class == expected.face_class && actual.solid_index == expected.solid_index
-      && ComputeAreClose(actual.stick_distance, expected.stick_distance)
-      && ComputeAreClose(actual.coefficient, expected.coefficient)
-      && ComputeAreClose(actual.velocity.x, expected.velocity.x)
-      && ComputeAreClose(actual.velocity.y, expected.velocity.y)
-      && ComputeAreClose(actual.velocity.z, expected.velocity.z);
-}
-
-// How many cases of `scene_names` give another result than the table when the reference follows `variant`. Each scene
-// is built once. With the default variant the answer is 0.
+// How many cases of `scene_names` give another answer than the table when the reference follows `variant`.
 int ComputeCaseCountOffTable(const std::vector<std::string_view>& scene_names, EdgeRuleVariant variant) {
-  int off_table_count = 0;
-  for (const std::string_view scene_name : scene_names) {
-    const std::unique_ptr<EdgeRuleSceneData> data = BuildNamedEdgeRuleScene(scene_name);
-    if (data == nullptr) {
-      return -1;
-    }
-    const EdgeRuleScene scene = data->Scene();
-    for (const EdgeRuleCase& one_case : FindCasesOf({scene_name})) {
-      const std::expected<EdgeRuleResult, ViscosityFailure> result =
-          ComputeEdgeRuleResult(scene, one_case.edge, one_case.derivative, variant);
-      if (!result.has_value()) {
-        ADD_FAILURE() << one_case.name << ": the reference failed with error "
-                      << static_cast<int>(result.error().error);
-        ++off_table_count;
-        continue;
-      }
-      const bool is_as_tabled = ComputeIsAsTabled(*result, one_case.expected);
-      const bool is_rule = !variant.class_from_face_inertia_alone && !variant.cylinder_cap_slides
-          && !variant.nearest_solid_from_q && !variant.extent_without_tolerance;
-      if (!is_as_tabled && is_rule) {
-        ADD_FAILURE() << one_case.name << ": the table gives solid " << one_case.expected.solid_index << " coefficient "
-                      << one_case.expected.coefficient << " d " << one_case.expected.stick_distance
-                      << ", the reference gives solid " << result->solid_index << " coefficient " << result->coefficient
-                      << " d " << result->stick_distance << " classes " << static_cast<int>(result->face_class[0])
-                      << " " << static_cast<int>(result->face_class[1]);
-      }
-      off_table_count += is_as_tabled ? 0 : 1;
-    }
-  }
-  return off_table_count;
+  return ComputeOffTableCaseCount(FLUIDITY_EDGE_RULE_CASES_PATH, scene_names, variant);
 }
 
 // The face of `axis` whose cell on the high side is the cell {x, y, z} of size level 0.
@@ -123,19 +72,19 @@ TEST(EdgeRulesReference, ClosedBoxCorner_GivesTheRateOfOnePerSecond) {
   };
   const std::expected<EdgeRuleResult, ViscosityFailure> result = ComputeEdgeRuleResult(data->Scene(), corner, Axis::kX);
   ASSERT_TRUE(result.has_value());
-  constexpr double kFaceVelocity = 0.1;  // m/s: a read face at 0.1 m/s gives a rate of 1 1/s at the wall.
+  constexpr double kFaceVelocity = 0.1;  // m/s: a read face at 0.1 m/s gives a rate of 1 1/s at the closed side.
   EXPECT_NEAR(result->coefficient * kFaceVelocity, 1.0, 1e-14);
 }
 
-TEST(EdgeRulesReference, TwoFixedBoxesTouching_TakeTheLowerIndexWall) {
+TEST(EdgeRulesReference, TwoFixedBoxesTouching_TakeTheLowerIndexSolid) {
   EXPECT_EQ(ComputeCaseCountOffTable({"boxes_seam"}, {}), 0);
 }
 
-TEST(EdgeRulesReference, TwoFixedBoxesOverlapping_TakeTheLowerIndexWall) {
+TEST(EdgeRulesReference, TwoFixedBoxesOverlapping_TakeTheLowerIndexSolid) {
   EXPECT_EQ(ComputeCaseCountOffTable({"boxes_overlap"}, {}), 0);
 }
 
-TEST(EdgeRulesReference, BoxEndingJustShortOfQ_StillGivesItsWall) {
+TEST(EdgeRulesReference, BoxEndingJustShortOfQ_StillCounts) {
   EXPECT_EQ(ComputeCaseCountOffTable({"box_border"}, {}), 0);
 }
 
@@ -151,38 +100,30 @@ TEST(EdgeRulesReference, NearMaterialFaceBelowTheLayer_TakesTheMaterialStick) {
   EXPECT_EQ(ComputeCaseCountOffTable({"near_layer_mid"}, {}), 0);
 }
 
-TEST(EdgeRulesReference, FixedCylinderCap_IsTheWallOfRuleA) {
-  EXPECT_EQ(ComputeCaseCountOffTable({"cylinder_cap_fixed"}, {}), 0);
+TEST(EdgeRulesReference, DrivenPlate_GivesItsVelocityAtQ) {
+  EXPECT_EQ(ComputeCaseCountOffTable({"channel_n4_top_speed"}, {}), 0);
 }
 
-TEST(EdgeRulesReference, FreeCylinderCap_IsTheWallOfRuleAAtItsOwnVelocity) {
-  EXPECT_EQ(ComputeCaseCountOffTable({"cylinder_cap_free"}, {}), 0);
-}
-
-TEST(EdgeRulesReference, AirFace_IsMissingWithNoWallOnItsPlane) {
+TEST(EdgeRulesReference, AirFace_TakesTheNearestPairByTheSquaredOffset) {
   EXPECT_EQ(ComputeCaseCountOffTable({"air_face"}, {}), 0);
 }
 
-TEST(EdgeRulesReference, ClosedSideAboveTheSurface_IsNotAFaceThatIsRead) {
-  EXPECT_EQ(ComputeCaseCountOffTable({"closed_side_layer"}, {}), 0);
+TEST(EdgeRulesReference, AirFaceWithTwoPairsAtTheSameOffset_TakesTheLowerFacePlace) {
+  EXPECT_EQ(ComputeCaseCountOffTable({"air_face_tie"}, {}), 0);
+}
+
+TEST(EdgeRulesReference, AirFaceOnABoxWithNoOpenConnection_HasNoFacePair) {
+  EXPECT_EQ(ComputeCaseCountOffTable({"air_face_on_box"}, {}), 0);
+}
+
+TEST(EdgeRulesReference, WetQuartersThatMeetOnlyAtTheEdge_AreNotConnected) {
+  EXPECT_EQ(ComputeCaseCountOffTable({"diagonal_liquid"}, {}), 0);
 }
 
 TEST(EdgeRulesReference, ClassFromFaceInertiaAlone_MakesTheEndFacesMissingAndFailsTheChannelCases) {
   EdgeRuleVariant variant;
   variant.class_from_face_inertia_alone = true;
   EXPECT_GE(ComputeCaseCountOffTable({"channel_n4"}, variant), 3);
-}
-
-TEST(EdgeRulesReference, CylinderCapThatSlides_FailsTheFixedCylinderCase) {
-  EdgeRuleVariant variant;
-  variant.cylinder_cap_slides = true;
-  EXPECT_EQ(ComputeCaseCountOffTable({"cylinder_cap_fixed"}, variant), 1);
-}
-
-TEST(EdgeRulesReference, CylinderCapThatSlides_FailsTheFreeCylinderCase) {
-  EdgeRuleVariant variant;
-  variant.cylinder_cap_slides = true;
-  EXPECT_EQ(ComputeCaseCountOffTable({"cylinder_cap_free"}, variant), 1);
 }
 
 TEST(EdgeRulesReference, NearestSolidFromQ_FailsTheChannelCornerCase) {
@@ -231,7 +172,7 @@ TEST(EdgeRulesReference, EdgeNamedByAnyOfItsFourCells_GivesOneResult) {
   for (const Axis derivative : {Axis::kX, Axis::kZ}) {
     const EdgeRuleResult first = FindResultOfNaming(scene, namings[0], derivative);
     for (const Naming& naming : namings) {
-      EXPECT_TRUE(ComputeIsAsTabled(FindResultOfNaming(scene, naming, derivative), first))
+      EXPECT_TRUE(ComputeAreSameResult(FindResultOfNaming(scene, naming, derivative), first))
           << "derivative " << static_cast<int>(derivative);
     }
   }
@@ -265,6 +206,34 @@ TEST(EdgeRulesReference, CornerNumberOutsideZeroToThree_IsBadInput) {
   );
 }
 
+// The size change of the channel at n 4: cells of 1/4 m below z 1/2 (size level 1) and of 1/2 m above (size level 0).
+TEST(EdgeRulesReference, EdgeBesideASizeChange_IsBadInput) {
+  testing::ShearChannelSettings settings;
+  settings.layout = testing::SceneLayout::kSizeChange;
+  settings.n = 4;
+  auto built = testing::BuildViscousScene(settings);
+  ASSERT_TRUE(built.has_value());
+  const std::unique_ptr<EdgeRuleSceneData> data = BuildEdgeRuleScene(**built);
+  // The small cell {0,1,1} of size level 1 spans z 1/4 to 1/2; its corner 3 along Y is the edge at x 1/4, z 1/2, whose
+  // cells above are 1/2 m cells.
+  const grid::CellId top_cell = grid::ToCellId(grid::SizeLevel{1}, {.x = 0, .y = 1, .z = 1});
+  const std::expected<EdgeRuleResult, ViscosityFailure> beside_change = ComputeEdgeRuleResult(
+      data->Scene(),
+      {.lowest_cell = top_cell, .edge_axis = Axis::kY, .corner_number = 3},
+      Axis::kX
+  );
+  ASSERT_FALSE(beside_change.has_value());
+  EXPECT_EQ(beside_change.error().error, ViscosityError::kBadInput);
+  // The same corner of the cell below it: the four cells around the edge x 1/4, z 1/4 are all small.
+  const grid::CellId low_cell = grid::ToCellId(grid::SizeLevel{1}, {.x = 0, .y = 1, .z = 0});
+  const std::expected<EdgeRuleResult, ViscosityFailure> among_small = ComputeEdgeRuleResult(
+      data->Scene(),
+      {.lowest_cell = low_cell, .edge_axis = Axis::kY, .corner_number = 3},
+      Axis::kX
+  );
+  EXPECT_TRUE(among_small.has_value());
+}
+
 TEST(EdgeRulesReference, CellBeyondTheGrid_IsBadInput) {
   const grid::CellId absent = grid::ToCellId(grid::SizeLevel{0}, {.x = 5, .y = 0, .z = 0});
   EXPECT_EQ(
@@ -285,7 +254,7 @@ TEST(EdgeRulesReference, CheckEdgeRules_AcceptsTheReferenceAndNamesADisagreement
   const EdgeRuleScene scene = data->Scene();
   const auto follow = [&scene](EdgeRuleVariant variant) {
     return [&scene, variant](RateEdge edge, Axis derivative) {
-      return *ComputeEdgeRuleResult(scene, edge, derivative, variant);
+      return ComputeEdgeRuleResult(scene, edge, derivative, variant);
     };
   };
   EXPECT_TRUE(CheckEdgeRules(scene, follow({})).has_value());
@@ -294,6 +263,59 @@ TEST(EdgeRulesReference, CheckEdgeRules_AcceptsTheReferenceAndNamesADisagreement
   const std::expected<void, std::string> disagreement = CheckEdgeRules(scene, follow(variant));
   ASSERT_FALSE(disagreement.has_value());
   EXPECT_NE(disagreement.error().find("derivative of u_"), std::string::npos) << disagreement.error();
+}
+
+// Runs CheckEdgeRules on the scene named `scene_name` with builders that follow the reference, then with one that
+// changes its answer by `change` where it can; returns the text of the first disagreement of the changed builder ("" if
+// it agreed). The faithful builder must agree.
+std::string FindDisagreementWithChange(
+    std::string_view scene_name,
+    const std::function<
+        std::expected<EdgeRuleResult, ViscosityFailure>(std::expected<EdgeRuleResult, ViscosityFailure>)>& change
+) {
+  const std::unique_ptr<EdgeRuleSceneData> data = BuildNamedEdgeRuleScene(scene_name);
+  if (data == nullptr) {
+    return "no scene";
+  }
+  const EdgeRuleScene scene = data->Scene();
+  const auto follow = [&scene](RateEdge edge, Axis derivative) {
+    return ComputeEdgeRuleResult(scene, edge, derivative);
+  };
+  EXPECT_TRUE(CheckEdgeRules(scene, follow).has_value());
+  const std::expected<void, std::string> changed = CheckEdgeRules(scene, [&](RateEdge edge, Axis derivative) {
+    return change(follow(edge, derivative));
+  });
+  return changed.has_value() ? "" : changed.error();
+}
+
+TEST(EdgeRulesReference, CheckEdgeRules_RejectsAPairThatIsNotTheReferences) {
+  // A pair one face place further on: the next face of the same axis, as a pair of another offset would be.
+  const std::string disagreement = FindDisagreementWithChange("air_face_tie", [](auto answer) {
+    if (answer.has_value() && answer->replacement_faces[0].value != grid::kNoIndex) {
+      answer->replacement_faces[0].value += 1;
+      answer->replacement_faces[1].value += 1;
+    }
+    return answer;
+  });
+  EXPECT_NE(disagreement.find("replacement faces"), std::string::npos) << disagreement;
+  EXPECT_NE(disagreement.find("size level"), std::string::npos) << disagreement;
+}
+
+TEST(EdgeRulesReference, CheckEdgeRules_RejectsAMissingOrWrongStatus) {
+  const std::string missing = FindDisagreementWithChange("air_face_on_box", [](auto answer) {
+    return answer.has_value() ? answer : std::expected<EdgeRuleResult, ViscosityFailure>{EdgeRuleResult{}};
+  });
+  EXPECT_NE(missing.find("build gives classes"), std::string::npos) << missing;
+  EXPECT_NE(missing.find("reference gives status"), std::string::npos) << missing;
+  const std::string wrong = FindDisagreementWithChange("air_face_on_box", [](auto answer) {
+    if (!answer.has_value()) {
+      return std::expected<EdgeRuleResult, ViscosityFailure>{
+          std::unexpected(ViscosityFailure{.error = ViscosityError::kLiquidAtEdgeNotConnected})
+      };
+    }
+    return answer;
+  });
+  EXPECT_NE(wrong.find("build gives status"), std::string::npos) << wrong;
 }
 
 bool ComputeIsListed(const std::vector<grid::FacePlaceIndex>& faces, grid::FacePlaceIndex face) {
@@ -332,9 +354,9 @@ std::size_t CheckReadFacesAgainstTheHandRule(
 
 // The box x 0.4125 to 3/4, y 1/8 to 3/8, z 1/4 to 1/2 in a closed grid of 8 x 4 x 8 cells of 1/8 m: its plane x 0.4125
 // is 0.3 of a cell width above the cell plane x 3/8 (inside the cells x 3). A cell is solid when all 8
-// of its corners are on or inside a solid (the domain box counts, so the corners on the walls y 0 and y 1/2 do). By
+// of its corners are on or inside a solid (the domain box counts, so the corners on the sides y 0 and y 1/2 do). By
 // hand, for the cell {2,1,3}, whose x faces are the 3 x 3 x 3 candidates on the planes x 1/4, 3/8 and 1/2:
-//   the cells x 4, y 0 to 3, z 2 and 3 are solid (corners y from the wall to the box's y planes, z 1/4 to 1/2);
+//   the cells x 4, y 0 to 3, z 2 and 3 are solid (corners y from the domain side to the box's y planes, z 1/4 to 1/2);
 //   the cells x 3 are crossed by the box plane, so they hold liquid, and the faces on x 1/4 and x 3/8 are all solved
 //   (18); on x 1/2 the faces of the z cells 2 and 3 (z centres 5/16 and 7/16) have a solid cell at one end and lie
 //   0.0875 m inside the box: not a solid-flow face, not read (3 y cells x 2 z cells = 6); the other 3 are solved.
@@ -345,6 +367,11 @@ TEST(EdgeRulesReference, FittedCellBesideBoxOffTheCellPlanes_ReadsNoFaceInsideTh
   const EdgeRuleScene scene = data->Scene();
   EXPECT_TRUE(ComputeIsAnyCellCrossedBySolid(scene));
   const grid::CellId cell = grid::ToCellId(grid::SizeLevel{0}, {.x = 2, .y = 1, .z = 3});
+  // The edge along Y at x 3/8, z 3/8 of this cell (corner 1) has the crossed cell {3,1,3} at it: no edge point.
+  const std::expected<EdgeRuleResult, ViscosityFailure> beside_crossed_cell =
+      ComputeEdgeRuleResult(scene, {.lowest_cell = cell, .edge_axis = Axis::kY, .corner_number = 1}, Axis::kX);
+  ASSERT_FALSE(beside_crossed_cell.has_value());
+  EXPECT_EQ(beside_crossed_cell.error().error, ViscosityError::kBadInput);
   const std::vector<grid::FacePlaceIndex> read_faces = ComputeReadFaces(scene, cell, Axis::kX);
   const std::size_t expected_read_count = CheckReadFacesAgainstTheHandRule(scene, cell, read_faces);
   EXPECT_EQ(expected_read_count, 21U);
@@ -438,7 +465,9 @@ TEST(EdgeRulesReference, BoxPlaneTwoTolerancesAboveAFacePlane_IsOffTheCellPlanes
 }
 
 TEST(EdgeRulesReference, SettlingCubePlaneAt004WithCellsOf001_IsOnTheCellPlanesAfterTheSnap) {
-  // The plane 0.03 + 0.01 differs from the lattice value 4 x 0.01 by about 1e-18: not a binary fraction.
+  // The box's centre and half size give its high plane 0.04 exactly (0.5 (0.02 + 0.04) + 0.5 (0.04 - 0.02) is 4 x 0.01
+  // in doubles) and its low plane 0.019999999999999997, 3.5e-18 off 2 x 0.01. The face checked lies on the exact plane,
+  // so this case shows that a plane at a decimal fraction of the cell width stays closed, not the snap.
   const std::unique_ptr<EdgeRuleSceneData> data =
       BuildSquareBox({6, 6, 6}, 0.01, {.x = 0.02, .y = 0.02, .z = 0.02}, {.x = 0.04, .y = 0.04, .z = 0.04});
   ASSERT_NE(data, nullptr);

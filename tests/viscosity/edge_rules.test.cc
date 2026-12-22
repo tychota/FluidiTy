@@ -5,11 +5,15 @@
 // Checks: every edge's two faces get one class, the same for a face seen from every edge that holds it; every rule (a)
 //   solid has a face through Q with d = h / 2 and exactly one read face; and the crossed-cell test of the rate points
 //   and the solid-plane test (design 06 5.7) agree at the box.
-// Uses:    ComputeEdgeRuleResult, FindEdgePair, ComputeFaceClass, CheckEdgeRules, BuildEdgeRuleScene,
+//   The hand cases of the table whose scenes build slowly (the cylinder scenes and the stretched closed-side layer, 46
+//   to 50 ms in debug) run here, not in the unit file (the 50 ms limit of a unit test).
+// Uses:    ComputeOffTableCaseCount, ComputeEdgeRuleResult, FindEdgePair, ComputeFaceClass, CheckEdgeRules,
+// BuildEdgeRuleScene,
 //          BuildRandomGridEdgeRuleScene (viscosity/testing/edge_rules_reference.h)
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -37,6 +41,10 @@
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_error.h"
 
+#ifndef FLUIDITY_EDGE_RULE_CASES_PATH
+#error "the build defines FLUIDITY_EDGE_RULE_CASES_PATH, the hand table of the edge rules"
+#endif
+
 namespace fluidity::viscosity {
 namespace {
 
@@ -52,8 +60,10 @@ struct Totals {
   std::size_t derivative_count = 0;
   std::size_t both_read_count = 0;
   std::size_t both_missing_count = 0;
-  std::size_t rule_a_count = 0;  // One face missing, a wall found.
-  std::size_t no_wall_count = 0;  // One face missing, no wall: rule (b).
+  std::size_t rule_a_count = 0;  // One face missing, a solid found.
+  std::size_t no_solid_count = 0;  // One face missing, no solid: rule (b).
+  std::size_t not_connected_count = 0;  // The edge answers kLiquidAtEdgeNotConnected.
+  std::size_t no_pair_count = 0;  // The edge answers kNoFacePairForShear.
   std::size_t solid_flow_face_count = 0;
   std::size_t no_place_count = 0;
 };
@@ -93,6 +103,21 @@ void CheckRuleASolid(
   EXPECT_EQ(result.coefficient == 0.0, std::isinf(scene.solids[solid_index].slip_length)) << label;
 }
 
+// Checks a rule (b) result: no solid, distance or coefficient, and a replacement pair of two faces that are read.
+void CheckRuleBPair(
+    const EdgeRuleScene& scene,
+    const EdgePair& pair,
+    const EdgeRuleResult& result,
+    const std::string& label
+) {
+  const bool has_no_solid = result.solid_index == -1 && result.stick_distance == 0.0 && result.coefficient == 0.0;
+  EXPECT_TRUE(has_no_solid) << label;
+  const bool is_pair_read = std::ranges::all_of(result.replacement_faces, [&](grid::FacePlaceIndex face) {
+    return face.value != grid::kNoIndex && ComputeIsRead(ComputeFaceClass(scene, face, pair.cell_width));
+  });
+  EXPECT_TRUE(is_pair_read) << label << ": a replacement pair of two faces that are read";
+}
+
 // What the classes of one pair say about the rule that gives its solid, coefficient and distance.
 void CheckSolidOfPair(
     const EdgeRuleScene& scene,
@@ -103,16 +128,19 @@ void CheckSolidOfPair(
 ) {
   const bool is_lower_read = ComputeIsRead(result.face_class[0]);
   const bool is_upper_read = ComputeIsRead(result.face_class[1]);
-  if (is_lower_read == is_upper_read) {
-    totals.both_read_count += is_lower_read ? 1 : 0;
-    totals.both_missing_count += is_lower_read ? 0 : 1;
-    EXPECT_EQ(result.solid_index, -1) << label;
+  const bool is_pair_replaced = result.replacement_faces[0].value != grid::kNoIndex;
+  const bool is_both_missing = !is_lower_read && !is_upper_read;
+  const bool is_rule_b = is_both_missing || (result.solid_index < 0 && is_lower_read != is_upper_read);
+  EXPECT_EQ(is_pair_replaced, is_rule_b) << label;
+  totals.both_read_count += is_lower_read && is_upper_read ? 1 : 0;
+  totals.both_missing_count += is_both_missing ? 1 : 0;
+  totals.no_solid_count += is_rule_b && !is_both_missing ? 1 : 0;
+  if (is_rule_b) {
+    CheckRuleBPair(scene, pair, result, label);
     return;
   }
-  if (result.solid_index < 0) {
-    ++totals.no_wall_count;
-    EXPECT_EQ(result.stick_distance, 0.0) << label;
-    EXPECT_EQ(result.coefficient, 0.0) << label;
+  if (is_lower_read && is_upper_read) {
+    EXPECT_EQ(result.solid_index, -1) << label;
     return;
   }
   ++totals.rule_a_count;
@@ -141,6 +169,38 @@ void CheckFaceOfPair(
   EXPECT_EQ(entry->second, face_class) << label << ": a face has two classes, place " << entry->first;
 }
 
+// Counts the status an edge point answered, which must be one of the two the build stops with.
+void CheckStatus(ViscosityError status, const std::string& label, grid::CellId cell, Totals& totals) {
+  EXPECT_TRUE(status == ViscosityError::kLiquidAtEdgeNotConnected || status == ViscosityError::kNoFacePairForShear)
+      << label << " cell " << cell.value << " status " << static_cast<int>(status);
+  totals.not_connected_count += status == ViscosityError::kLiquidAtEdgeNotConnected ? 1 : 0;
+  totals.no_pair_count += status == ViscosityError::kNoFacePairForShear ? 1 : 0;
+}
+
+// Checks one derivative of one edge: its faces, its classes and its solid or pair, or counts its status.
+void CheckDerivative(
+    const EdgeRuleScene& scene,
+    const RateEdge& edge,
+    Axis derivative,
+    const std::string& label,
+    std::unordered_map<std::uint32_t, FaceClass>& class_of_face,
+    Totals& totals
+) {
+  const std::expected<EdgePair, ViscosityFailure> pair = FindEdgePair(scene, edge, derivative);
+  const std::expected<EdgeRuleResult, ViscosityFailure> result = ComputeEdgeRuleResult(scene, edge, derivative);
+  ASSERT_TRUE(pair.has_value()) << label << " cell " << edge.lowest_cell.value;
+  if (!result.has_value()) {
+    CheckStatus(result.error().error, label, edge.lowest_cell, totals);
+    return;
+  }
+  for (std::size_t face_number = 0; face_number < 2; ++face_number) {
+    CheckFaceOfPair(*pair, face_number, result->face_class[face_number], scene, label, class_of_face);
+    totals.solid_flow_face_count += result->face_class[face_number] == FaceClass::kSolidFlowFace ? 1 : 0;
+    totals.no_place_count += result->face_class[face_number] == FaceClass::kMissingNoPlace ? 1 : 0;
+  }
+  CheckSolidOfPair(scene, *pair, *result, label, totals);
+}
+
 // Checks every derivative of every edge shear point of `scene` and adds to `totals`.
 void CheckEveryEdge(const EdgeRuleScene& scene, const std::string& label, Totals& totals) {
   std::unordered_map<std::uint32_t, FaceClass> class_of_face;
@@ -149,18 +209,9 @@ void CheckEveryEdge(const EdgeRuleScene& scene, const std::string& label, Totals
       continue;
     }
     ++totals.edge_count;
-    const RateEdge edge = ToRateEdge(point);
     for (const Axis derivative : {point.first_axis, point.second_axis}) {
       ++totals.derivative_count;
-      const std::expected<EdgePair, ViscosityFailure> pair = FindEdgePair(scene, edge, derivative);
-      const std::expected<EdgeRuleResult, ViscosityFailure> result = ComputeEdgeRuleResult(scene, edge, derivative);
-      ASSERT_TRUE(pair.has_value() && result.has_value()) << label << " cell " << point.cell.value;
-      for (std::size_t face_number = 0; face_number < 2; ++face_number) {
-        CheckFaceOfPair(*pair, face_number, result->face_class[face_number], scene, label, class_of_face);
-        totals.solid_flow_face_count += result->face_class[face_number] == FaceClass::kSolidFlowFace ? 1 : 0;
-        totals.no_place_count += result->face_class[face_number] == FaceClass::kMissingNoPlace ? 1 : 0;
-      }
-      CheckSolidOfPair(scene, *pair, *result, label, totals);
+      CheckDerivative(scene, ToRateEdge(point), derivative, label, class_of_face, totals);
     }
   }
 }
@@ -168,7 +219,7 @@ void CheckEveryEdge(const EdgeRuleScene& scene, const std::string& label, Totals
 // The reference against itself through CheckEdgeRules: every edge agrees.
 void CheckAgainstItself(const EdgeRuleScene& scene, const std::string& label) {
   const auto follow = [&scene](RateEdge edge, Axis derivative) {
-    return *ComputeEdgeRuleResult(scene, edge, derivative);
+    return ComputeEdgeRuleResult(scene, edge, derivative);
   };
   const std::expected<void, std::string> agreement = CheckEdgeRules(scene, follow);
   EXPECT_TRUE(agreement.has_value()) << label << ": " << (agreement.has_value() ? "" : agreement.error());
@@ -177,9 +228,34 @@ void CheckAgainstItself(const EdgeRuleScene& scene, const std::string& label) {
 void WriteTotals(const std::string& label, const Totals& totals) {
   std::cout << label << ": " << totals.edge_count << " edge points, " << totals.derivative_count
             << " derivatives: " << totals.both_read_count << " both read, " << totals.rule_a_count << " rule (a), "
-            << totals.no_wall_count << " no wall (rule (b)), " << totals.both_missing_count << " both missing; "
-            << totals.solid_flow_face_count << " solid-flow faces, " << totals.no_place_count
+            << totals.no_solid_count << " one missing and no solid (rule (b)), " << totals.both_missing_count
+            << " both missing (rule (b)); " << totals.not_connected_count << " not connected, " << totals.no_pair_count
+            << " no pair; " << totals.solid_flow_face_count << " solid-flow faces, " << totals.no_place_count
             << " faces with no place\n";
+}
+
+TEST(EdgeRules, FixedCylinderCap_IsTheSolidOfRuleA) {
+  EXPECT_EQ(ComputeOffTableCaseCount(FLUIDITY_EDGE_RULE_CASES_PATH, {"cylinder_cap_fixed"}), 0);
+}
+
+TEST(EdgeRules, FreeCylinderCap_IsTheSolidOfRuleAAtItsOwnVelocity) {
+  EXPECT_EQ(ComputeOffTableCaseCount(FLUIDITY_EDGE_RULE_CASES_PATH, {"cylinder_cap_free"}), 0);
+}
+
+TEST(EdgeRules, ClosedSideAboveTheSurface_IsNotAFaceThatIsRead) {
+  EXPECT_EQ(ComputeOffTableCaseCount(FLUIDITY_EDGE_RULE_CASES_PATH, {"closed_side_layer"}), 0);
+}
+
+TEST(EdgeRules, CylinderCapThatSlides_FailsTheFixedCylinderCase) {
+  EdgeRuleVariant variant;
+  variant.cylinder_cap_slides = true;
+  EXPECT_EQ(ComputeOffTableCaseCount(FLUIDITY_EDGE_RULE_CASES_PATH, {"cylinder_cap_fixed"}, variant), 1);
+}
+
+TEST(EdgeRules, CylinderCapThatSlides_FailsTheFreeCylinderCase) {
+  EdgeRuleVariant variant;
+  variant.cylinder_cap_slides = true;
+  EXPECT_EQ(ComputeOffTableCaseCount(FLUIDITY_EDGE_RULE_CASES_PATH, {"cylinder_cap_free"}, variant), 1);
 }
 
 TEST(EdgeRules, ShearChannel_EveryEdgeFollowsTheRules) {

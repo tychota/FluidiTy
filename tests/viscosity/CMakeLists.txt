@@ -63,3 +63,8 @@ fluidity_add_test(
   LINKS
   fluidity_viscosity_test_support
 )
+target_compile_definitions(
+  edge_rules_functional_test
+  PRIVATE
+    FLUIDITY_EDGE_RULE_CASES_PATH="${CMAKE_SOURCE_DIR}/tests/viscosity/data/edge_rule_cases.txt"
+)
