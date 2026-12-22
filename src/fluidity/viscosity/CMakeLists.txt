@@ -49,6 +49,7 @@ fluidity_add_test_library(
   fluidity_viscosity_test_support
   SOURCES
   testing/nearby_face_positions_reference.cc
+  testing/rate_point_sets_reference.cc
   testing/viscosity_scenes.cc
   LINKS
   fluidity_pressure_test_support
@@ -57,6 +58,13 @@ fluidity_add_test_library(
 fluidity_add_test(
   viscosity_nearby_face_positions_reference_test
   SOURCES testing/nearby_face_positions_reference.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  viscosity_rate_point_sets_reference_test
+  SOURCES testing/rate_point_sets_reference.test.cc
   LABEL cpu
   LINKS fluidity_viscosity_test_support
 )
