@@ -85,7 +85,7 @@ FLUIDITY_CPU_AND_GPU inline double ComputeStretchWeight(double viscosity, double
 // over the quarters that hold liquid. A quarter without liquid (volume 0) counts for nothing, whatever its viscosity.
 //
 // Example: volumes {1, 3, 0, 0} x 1e-6 m3 and viscosities {1, 10, 5, 5} Pa s give 4 (4 / 1.3) 4e-6 = 4.923e-5. The
-// arithmetic mean, 7.75 Pa s, would give 1.24e-4.
+// volume-weighted arithmetic mean, 7.75 Pa s, would give 1.24e-4.
 //
 // Returns 0 when no quarter holds liquid, and when a quarter that holds liquid has viscosity 0: that liquid has no
 // viscous stress to carry, and the shear point is not made.
@@ -117,8 +117,9 @@ FLUIDITY_CPU_AND_GPU inline double ComputeShearWeight(const double filled_volume
 // Computes the viscosity of the liquid of one cell (Pa s): the mean of the ingredients' viscosities weighted by their
 // volumes, sum(volume viscosity) / sum(volume). Returns 0 for no ingredient or no volume.
 //
-// Requires: ingredient_volume (m3) and ingredient_viscosity (Pa s) point to ingredient_count non-negative finite
-//   values each; ingredient_count is not negative. The pointers may be null when ingredient_count is 0.
+// Requires: ingredient_volume (m3, or volume fractions: only their ratios count) and ingredient_viscosity (Pa s)
+//   point to ingredient_count non-negative finite values each; ingredient_count is not negative.
+//   The pointers may be null when ingredient_count is 0.
 FLUIDITY_CPU_AND_GPU inline double
 ComputeMixtureViscosity(const double* ingredient_volume, const double* ingredient_viscosity, int ingredient_count) {
   assert(ingredient_count >= 0);

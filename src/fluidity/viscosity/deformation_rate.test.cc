@@ -61,7 +61,7 @@ TEST(ComputeShearWeight, UnequalVolumes_WeightTheHarmonicMeanByVolume) {
   const std::array<double, 4> volume = {1e-6, 3e-6, 0, 0};
   const std::array<double, 4> viscosity = {1, 10, 5, 5};
   // Harmonic mean 4 / (1 + 0.3) = 4 / 1.3 Pa s over 4e-6 m3; the empty quarters do not count.
-  // The arithmetic mean, 7.75 Pa s, would give 1.24e-4.
+  // The volume-weighted arithmetic mean, 7.75 Pa s, would give 1.24e-4.
   EXPECT_NEAR(ComputeShearWeight(volume.data(), viscosity.data()), 4.923076923e-5, 1e-9 * 4.923076923e-5);
   EXPECT_GT(std::abs(ComputeShearWeight(volume.data(), viscosity.data()) - 4 * 7.75 * 4e-6), 1e-5);
 }
@@ -107,6 +107,8 @@ TEST(ComputeMixtureViscosity, NoIngredients_IsZero) {
 TEST(ComputeViscousEffectPerStep, MatchesDefinition) {
   // 1e-3 Pa s x 0.01 s / (1000 kg/m3 x (0.01 m)^2) = 1e-4.
   EXPECT_NEAR(ComputeViscousEffectPerStep(1e-3, 0.01, 1000, 0.01), 1e-4, 1e-15 * 1e-4);
+  // 2e-3 Pa s x 0.02 s / (1000 kg/m3 x (0.01 m)^2) = 4e-4; the step duration and the cell width differ.
+  EXPECT_NEAR(ComputeViscousEffectPerStep(2e-3, 0.02, 1000, 0.01), 4e-4, 1e-15 * 4e-4);
 }
 
 }  // namespace

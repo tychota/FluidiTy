@@ -14,7 +14,7 @@ namespace fluidity::viscosity {
 namespace {
 
 // Writes the sum of every shared formula's result, computed from the four numbers in `output`, to `output[0]`, and
-// the weight to a rate point.
+// two weights to the rate point's two double fields.
 __global__ void ComputeWithEverySharedRatePointFunction(double* output, DeformationRatePoint* point) {
   const double volume[4] = {output[0], output[1], output[2], output[3]};
   const double viscosity[4] = {output[1], output[2], output[3], output[0]};
