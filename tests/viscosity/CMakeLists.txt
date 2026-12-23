@@ -217,3 +217,15 @@ target_compile_definitions(
   PRIVATE
     FLUIDITY_JOINT_SOLVE_WORDS_PATH="${CMAKE_SOURCE_DIR}/tests/viscosity/data/joint_solve_uncoupled_words.txt"
 )
+
+fluidity_add_test(
+  joint_solve_coupled_functional_test
+  SOURCES
+  joint_solve_coupled.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
