@@ -666,6 +666,152 @@ TEST(BuildRatePoints, PartlyBlockingNearFace_CrossesItsCellsAndMakesNoEdgePointT
   EXPECT_EQ(joined_cell_count, 2);
 }
 
+// The same scene, built to the end. A fitted cell that owns a near material face, blocking or not, is at the material,
+// so the fits of the crossed cells and of the neighbours whose quarters join them read the unknown w of their own near
+// faces, and the build succeeds. The cells have no covered surface of a solid and no solid in reach.
+TEST(BuildRatePoints, PartlyBlockingNearFace_FittedCellsReadTheirOwnNearFaces) {
+  std::optional<SolidsScene> scene = BuildSolidsScene(ComputeTranslation, {.x = 0.0, .y = 0.0, .z = 0.0}, true);
+  ASSERT_TRUE(scene.has_value());
+  RatePointFixture& fixture = *scene->fixture;
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  grid::FacePlaceIndex blocked_face{.value = grid::kNoIndex};
+  for (std::size_t entry = 0; entry < scene->layer_faces.size(); ++entry) {
+    const grid::FacePlaceIndex face = scene->layer_faces[entry];
+    pressure::FacePieceGeometry& piece =
+        pressure::ToPressureArrays(fixture.pressure_buffers()).face_piece_geometry.data()[face.value];
+    if (piece.open_area > 0.0 && piece.ends == pressure::FacePieceEnds::kLiquidToLiquid) {
+      piece.open_area = 0.5 * grid::ComputeFaceArea(tables, face);
+      fixture.scene->material_faces[entry].blocking_face_index = 0;
+      blocked_face = face;
+      break;
+    }
+  }
+  ASSERT_NE(blocked_face.value, grid::kNoIndex);
+  const std::expected<void, ViscosityFailure> built = testing::ApplyRatePointsAndWorkArrays(fixture);
+  ASSERT_TRUE(built.has_value()) << "BuildRatePoints failed with " << static_cast<int>(built.error().error)
+                                 << " at cell place " << built.error().cell_index.value;
+  const RatePointsSnapshot snapshot = ReadRatePoints(fixture.buffers());
+  const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  const auto find_cell_place = [&](grid::CellId cell_id) {
+    for (std::uint32_t place = 0; place < cell_places; ++place) {
+      const grid::CellPlaceIndex candidate{.value = place};
+      if (grid::ComputeIsActiveCellPlace(tables, candidate)
+          && grid::ToCellId(tables, candidate).value == cell_id.value) {
+        return candidate;
+      }
+    }
+    return grid::CellPlaceIndex{.value = grid::kNoIndex};
+  };
+  const auto is_own_face = [&](grid::CellPlaceIndex cell, std::uint32_t face_place) {
+    const grid::CellFacePieces pieces = grid::FindFacePieces(tables, cell);
+    for (int piece = 0; piece < pieces.count; ++piece) {
+      if (pieces.faces[piece].value == face_place) {
+        return true;
+      }
+    }
+    return false;
+  };
+  std::vector<std::uint32_t> cells_with_material_term;
+  int fitted_point_count = 0;
+  for (const DeformationRatePoint& point : snapshot.points) {
+    if (point.kind != RatePointKind::kFittedShear) {
+      continue;
+    }
+    ++fitted_point_count;
+    const grid::CellPlaceIndex cell = find_cell_place(point.cell);
+    ASSERT_NE(cell.value, grid::kNoIndex);
+    for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
+      const FaceCoefficient& stored =
+          snapshot.coefficients[static_cast<std::size_t>(point.first_coefficient) + static_cast<std::size_t>(entry)];
+      if (stored.face_piece_index.value < kFirstMaterialUnknown) {
+        continue;
+      }
+      const std::size_t material_entry = stored.face_piece_index.value - kFirstMaterialUnknown;
+      ASSERT_LT(material_entry, scene->layer_faces.size());
+      // The fit reads only a near face of the point's own cell.
+      EXPECT_TRUE(is_own_face(cell, scene->layer_faces[material_entry].value));
+      if (stored.coefficient != 0.0) {
+        cells_with_material_term.push_back(cell.value);
+      }
+    }
+  }
+  EXPECT_GT(fitted_point_count, 0);
+  // Each of the two crossed cells, the cells that own the half-blocked face, has a nonzero material term.
+  int crossed_cell_count = 0;
+  for (std::uint32_t place = 0; place < cell_places; ++place) {
+    const grid::CellPlaceIndex cell{.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell) || !is_own_face(cell, blocked_face.value)) {
+      continue;
+    }
+    ++crossed_cell_count;
+    EXPECT_NE(std::ranges::find(cells_with_material_term, place), cells_with_material_term.end()) << "cell " << place;
+  }
+  EXPECT_EQ(crossed_cell_count, 2);
+}
+
+// The material position of each axis is the cell's own near face of that axis with the lowest face place, blocking or
+// not. In the scene of the test above, cell 42 owns the half-blocked face and cell 46, its y neighbour, owns only near
+// faces without a blocking entry. Each has two near faces of every axis, so the lowest and the highest face place
+// differ and the pick is pinned.
+TEST(FindFittedSolidPoint, AtAMaterial_TakesTheOwnNearFaceOfEachAxisWithTheLowestFacePlace) {
+  std::optional<SolidsScene> scene = BuildSolidsScene(ComputeTranslation, {.x = 0.0, .y = 0.0, .z = 0.0}, true);
+  ASSERT_TRUE(scene.has_value());
+  RatePointFixture& fixture = *scene->fixture;
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  bool is_blocked = false;
+  for (std::size_t entry = 0; entry < scene->layer_faces.size() && !is_blocked; ++entry) {
+    const grid::FacePlaceIndex face = scene->layer_faces[entry];
+    pressure::FacePieceGeometry& piece =
+        pressure::ToPressureArrays(fixture.pressure_buffers()).face_piece_geometry.data()[face.value];
+    if (piece.open_area > 0.0 && piece.ends == pressure::FacePieceEnds::kLiquidToLiquid) {
+      piece.open_area = 0.5 * grid::ComputeFaceArea(tables, face);
+      fixture.scene->material_faces[entry].blocking_face_index = 0;
+      is_blocked = true;
+    }
+  }
+  ASSERT_TRUE(is_blocked);
+  std::vector<double> cell_viscosity;
+  const EdgeShearInputs inputs = fixture.ToStepInputs(cell_viscosity);
+  const auto face_place_of = [&](std::size_t material_entry) {
+    return inputs.records.material_faces[material_entry].face_piece_index.value;
+  };
+  constexpr std::array<std::uint32_t, 2> kCellPlaces = {42, 46};
+  for (const std::uint32_t cell_place : kCellPlaces) {
+    SCOPED_TRACE(cell_place);
+    const grid::CellPlaceIndex cell{.value = cell_place};
+    const FittedSolidPoint point = FindFittedSolidPoint(inputs, cell);
+    ASSERT_TRUE(point.is_found);
+    ASSERT_TRUE(point.is_material);
+    const grid::CellFacePieces pieces = grid::FindFacePieces(tables, cell);
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    const double cell_width =
+        grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+    for (int axis_number = 0; axis_number < 3; ++axis_number) {
+      std::vector<std::size_t> own_entries;
+      for (int piece_number = 0; piece_number < pieces.count; ++piece_number) {
+        const int own_entry = FindMaterialFaceEntry(inputs.records, pieces.faces[piece_number]);
+        if (own_entry >= 0 && static_cast<int>(grid::ToAxis(pieces.faces[piece_number])) == axis_number) {
+          own_entries.push_back(static_cast<std::size_t>(own_entry));
+        }
+      }
+      ASSERT_EQ(own_entries.size(), 2U);
+      const int picked_entry = point.material_points[axis_number].entry;
+      ASSERT_GE(picked_entry, 0);
+      const std::uint32_t lowest_place = face_place_of(*std::ranges::min_element(own_entries, {}, face_place_of));
+      const std::uint32_t highest_place = face_place_of(*std::ranges::max_element(own_entries, {}, face_place_of));
+      ASSERT_NE(lowest_place, highest_place);
+      EXPECT_EQ(face_place_of(static_cast<std::size_t>(picked_entry)), lowest_place);
+      // The position is the centre of the picked face, from the cell centre, in cell widths.
+      const Vec3 face_centre = grid::ComputeFacePosition(tables, grid::FacePlaceIndex{.value = lowest_place});
+      const Vec3 offset = point.material_points[axis_number].position.offset;
+      EXPECT_NEAR(offset.x, (face_centre.x - centre.x) / cell_width, 1e-12);
+      EXPECT_NEAR(offset.y, (face_centre.y - centre.y) / cell_width, 1e-12);
+      EXPECT_NEAR(offset.z, (face_centre.z - centre.z) / cell_width, 1e-12);
+      EXPECT_EQ(point.material_points[axis_number].position.face_piece_index.value, grid::kNoIndex);
+    }
+  }
+}
+
 // The blocking clause of an open connection: with the open area 0, a near material face whose entry has a
 // blocking_face_index joins the two wet cells beside it, and one without (kNoBlockingFace), or no near face, does not.
 // The same function serves the pair search of rule (b).

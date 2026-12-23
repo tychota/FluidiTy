@@ -14,8 +14,8 @@
 //   order. It is 0 for a rigid motion that no solid or material touches, and never negative. A rigid translation with a
 //   near material face or a free solid in the rate points is 0 too, and so is a rigid turn with a free solid that turns
 //   with the liquid; a rigid turn with a near material face is not 0, because the stick takes the velocity of the
-//   nearest near face at half a cell width as the surface velocity, which is exact for a translation and not for a
-//   turn. The passes run on the processor of the
+//   cell's own near face at half a cell width as the surface velocity, which is exact for a translation and not for
+//   a turn. The passes run on the processor of the
 //   buffers, the CPU or the GPU, with the same numbers in the same order: on the GPU one thread writes each rate
 //   point's rate, each face's momentum and each cell block's partial, and a failing item offers its failure key, the
 //   smallest of which names the failure the CPU would report first. The partials are kept in the buffers'
