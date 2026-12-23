@@ -31,7 +31,9 @@
 //   plane, by squared distance of the open centre of the face in cell widths (ties by face place), over the faces of
 //   the cell's window that rule M reads. A solid at most one cell width from the centre of the liquid's contact
 //   with solids, with a finite slip length, adds a position of its own: its surface point moved into the solid by the
-//   slip length, with the solid's velocity there, and the sort key of the surface point.
+//   slip length, with the solid's velocity there, and the sort key of the surface point. Where the liquid touches a
+//   surface that no solid is near, the surface is a material's: the centre of the covered surface is a position of its
+//   own, and the fit of each axis reads there the unknown of the nearest near face of that axis.
 //   A stretch point reads the face pieces of its cell; one with no face inertia is given at the velocity before
 //   pressure, so its stored coefficient is 0 and coefficient x velocity goes into rate_from_solids. Last, each stored
 //   coefficient is scaled by sqrt(step duration x point weight), the form the viscous operator reads.
@@ -53,10 +55,10 @@
 //          ComputeIsEdgeConnected, EdgeDerivativeResult, ComputeHasNoFacePair, ComputeEdgeDerivative, EdgeShearPoint,
 //          BuildEdgeShearPoint, kMaxEdgeShearPointsPerCell, CellShearPoints, BuildShearPointsOfCell,
 //          CellAmountsOnProcessor, kEdgeAxisAlignmentTolerance, WorldAxisOfColumn, FindWorldAxisOfColumn,
-//          kMaxFittedShearCoefficients, FittedSolidPoint, ComputeOffsetInWidths, FindFittedSolidPoint,
-//          FittedShearPoint, CellFittedPoints, FindFittedFaces, FittedPositionReader, ComputeIsQuarterFitted, AxisFit,
-//          FindAxisFit, FittedShearTerms, ApplyFitTerms, ComputeJoinedQuarterVolume, CellAxisFits, FindFitsOfPair,
-//          CheckAndSortFittedTerms, BuildFittedPointsOfCell, ComputeHasFaceInertia,
+//          kMaxFittedShearCoefficients, FittedSolidPoint, ComputeOffsetInWidths, FindNearestNearFace,
+//          FindFittedSolidPoint, FittedShearPoint, CellFittedPoints, FindFittedFaces, FittedPositionReader,
+//          ComputeIsQuarterFitted, AxisFit, FindAxisFit, FittedShearTerms, ApplyFitTerms, ComputeJoinedQuarterVolume,
+//          CellAxisFits, FindFitsOfPair, CheckAndSortFittedTerms, BuildFittedPointsOfCell, ComputeHasFaceInertia,
 //          ApplyGivenStretchFaces, ApplyCoefficientScale, SolidFacePlane, ReadAxesColumn, ReadHalfSize,
 //          ComputeSolidFacePlaneCount, FindAxisAlignedFacePlane, FindBoxFacePlane, FindDomainBoxFacePlane,
 //          FindSolidFacePlane, ComputeIsInsideSolidFaceExtent, FindStickSolid, FindEdgeAxis, FindEdgeCellViscosity,
@@ -1561,10 +1563,16 @@ BuildShearPointsOfCell(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell,
 
 // ---- Fitted shear points ----
 
-// The solid point of the fit of a cell: the point of the nearest solid of finite slip length, with its velocity.
+// The solid point of the fit of a cell: the point of the nearest solid of finite slip length, with its velocity, or,
+// where the liquid touches a material and no solid, the centre of the covered surface, which takes the nearest near
+// face of each axis.
 struct FittedSolidPoint {
   bool is_found = false;  // False: no solid point, and the fit uses faces only.
-  int solid_index = -1;  // The solid it lies on, or -1.
+  int solid_index = -1;  // The solid it lies on, or -1 (none, or the material's point: is_material).
+  // True: no solid lies within a cell width of the covered surface and the cell has near faces, so the surface is a
+  // material's. The velocity there is the unknown w of the near face of the fit's axis nearest to surface_point (first
+  // order, FindNearestNearFace); an axis with no near face has no solid position in its fit.
+  bool is_material = false;
   // The position the fit reads, in cell widths from the cell centre: the surface point moved by the slip length into
   // the solid, with the sort key of the surface point. face_piece_index is grid::kNoIndex.
   NearbyFacePosition position{};
@@ -1581,6 +1589,27 @@ FLUIDITY_CPU_AND_GPU inline Vec3 ComputeOffsetInWidths(Vec3 point, Vec3 centre, 
   };
 }
 
+// The index of the entry of records.material_faces whose face, of axis `axis`, has its centre nearest to `point` (m,
+// world), or -1 when no near face has that axis. Of two entries on one face place, the one FindMaterialFaceEntry gives;
+// ties go to the lower entry.
+FLUIDITY_CPU_AND_GPU inline int FindNearestNearFace(const EdgeShearInputs& inputs, Vec3 point, Axis axis) {
+  int nearest_entry = -1;
+  double nearest_squared_distance = 0.0;
+  for (int entry = 0; entry < inputs.records.material_face_count; ++entry) {
+    const grid::FacePlaceIndex face = inputs.records.material_faces[entry].face_piece_index;
+    if (grid::ToAxis(face) != axis || FindMaterialFaceEntry(inputs.records, face) != entry) {
+      continue;
+    }
+    const Vec3 offset = grid::ComputeFacePosition(inputs.tables, face) - point;
+    const double squared_distance = math::Dot(offset, offset);
+    if (nearest_entry < 0 || squared_distance < nearest_squared_distance) {
+      nearest_entry = entry;
+      nearest_squared_distance = squared_distance;
+    }
+  }
+  return nearest_entry;
+}
+
 // Finds the solid point of the fit of the active cell at `cell` (decision 46 of design 06).
 //
 // Method: only a cell whose liquid touches a solid surface in the cell (liquid_covered_area above 0) has one, found
@@ -1589,6 +1618,9 @@ FLUIDITY_CPU_AND_GPU inline Vec3 ComputeOffsetInWidths(Vec3 point, Vec3 centre, 
 //   smallest ComputeDistanceToSolid from c at its start pose, at most one cell width away, ties to the lowest solid
 //   index. The surface point is c moved by that distance against the normal out of the solid; the fit reads it moved
 //   by the slip length into the solid. The sort key is that of the surface point.
+//   When no solid of any slip length lies within a cell width of c, the surface is a material's, and the cell has a
+//   solid point only if the step has near faces: the point is c itself (is_material), with the sort key of c. The fit
+//   of each axis then reads the nearest near face of that axis there (design 06 "Stick": first order).
 // Units: positions in m and in cell widths as stated; velocity in m/s.
 // Requires: `cell` is an active place of the tables; solids and the geometry cover it.
 FLUIDITY_CPU_AND_GPU inline FittedSolidPoint
@@ -1603,15 +1635,17 @@ FindFittedSolidPoint(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell) {
       grid::ComputeCellWidth(inputs.tables.frame, grid::ToSizeLevel(inputs.tables, grid::ToCellBlockIndex(cell)));
   contact::DistanceToSolid nearest{};
   double nearest_slip_length = 0.0;
+  bool is_any_solid_in_reach = false;
   for (int solid_index = 0; solid_index < inputs.solid_count; ++solid_index) {
-    const double slip_length = inputs.solid_slip_length == nullptr ? 0.0 : inputs.solid_slip_length[solid_index];
-    if (!math::IsFinite(slip_length)) {
-      continue;
-    }
     const contact::Solid& solid = inputs.solids[solid_index];
     const contact::DistanceToSolid candidate =
         contact::ComputeDistanceToSolid(solid, solid.pose_at_step_start, covered_centre);
     if (!(candidate.distance <= cell_width)) {
+      continue;
+    }
+    is_any_solid_in_reach = true;
+    const double slip_length = inputs.solid_slip_length == nullptr ? 0.0 : inputs.solid_slip_length[solid_index];
+    if (!math::IsFinite(slip_length)) {
       continue;
     }
     if (!result.is_found || candidate.distance < nearest.distance) {
@@ -1621,10 +1655,20 @@ FindFittedSolidPoint(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell) {
       nearest_slip_length = slip_length;
     }
   }
+  const Vec3 cell_centre = grid::ComputeCellCenter(inputs.tables, cell);
   if (!result.is_found) {
+    if (is_any_solid_in_reach || inputs.records.material_face_count == 0) {
+      return result;
+    }
+    const Vec3 centre_offset = ComputeOffsetInWidths(covered_centre, cell_centre, cell_width);
+    result.is_found = true;
+    result.is_material = true;
+    result.surface_point = covered_centre;
+    result.position.face_piece_index = {.value = grid::kNoIndex};
+    result.position.offset = centre_offset;
+    result.position.sort_key = math::Dot(centre_offset, centre_offset);
     return result;
   }
-  const Vec3 cell_centre = grid::ComputeCellCenter(inputs.tables, cell);
   result.surface_point = covered_centre - (nearest.distance * nearest.normal_out_of_solid);
   const Vec3 fit_point = result.surface_point - (nearest_slip_length * nearest.normal_out_of_solid);
   const Vec3 surface_offset = ComputeOffsetInWidths(result.surface_point, cell_centre, cell_width);
@@ -1742,7 +1786,8 @@ struct AxisFit {
 };
 
 // Finds the fit of the velocity of `axis` around the centre of the active cell at `cell`: the read faces of the cell's
-// window, the solid point when `solid_point` has one, and ComputeFittedChangeFrom over them.
+// window, the solid point when `solid_point` has one for `axis` (a material's point only when some near face has that
+// axis), and ComputeFittedChangeFrom over them.
 // Fails: kInternalFault (FindFittedFaces); kTooFewNearbyFaces when the positions have no four independent ones.
 FLUIDITY_CPU_AND_GPU inline RatePointItemResult FindAxisFit(
     const EdgeShearInputs& inputs,
@@ -1765,7 +1810,9 @@ FLUIDITY_CPU_AND_GPU inline RatePointItemResult FindAxisFit(
       .cell_centre = cell_centre,
       .cell_width = cell_width,
   };
-  const int position_count = fit.faces.count + (solid_point.is_found ? 1 : 0);
+  const bool has_solid_position = solid_point.is_found
+      && (!solid_point.is_material || FindNearestNearFace(inputs, solid_point.surface_point, axis) >= 0);
+  const int position_count = fit.faces.count + (has_solid_position ? 1 : 0);
   // Assigned, not a designated initializer, for the reason at FittedPositionReader.
   RatePointItemResult fitted{};
   fitted.error = ComputeFittedChangeFrom(position_count, reader, cell_width, &fit.change);
@@ -1783,9 +1830,11 @@ struct FittedShearTerms {
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): the two axes are named at every call.
 // Adds the four picks of `fit` along `derivative_axis`, with half the coefficient, to `terms`: a solved face adds its
 // entry; a solid-flow face adds the entry with coefficient 0 and half the coefficient times the solid's flow through it
-// (solid_volume_rate over its area) to rate_from_solids; the solid point adds no entry, only half the coefficient
-// times its velocity along the fit's axis `velocity_axis` (ApplySolidTerm: a free solid's is the unknown R xi, kept in
-// terms.solids; any other solid's known velocity is in rate_from_solids).
+// (solid_volume_rate over its area) to rate_from_solids; the solid point of a solid adds no entry, only half the
+// coefficient times its velocity along the fit's axis `velocity_axis` (ApplySolidTerm: a free solid's is the unknown R
+// xi, kept in terms.solids; any other solid's known velocity is in rate_from_solids); the material's point adds the
+// entry of the unknown of the nearest near face of `velocity_axis` (kFirstMaterialUnknown + its entry) with half the
+// coefficient.
 FLUIDITY_CPU_AND_GPU inline void ApplyFitTerms(
     const EdgeShearInputs& inputs,
     double cell_width,
@@ -1798,6 +1847,14 @@ FLUIDITY_CPU_AND_GPU inline void ApplyFitTerms(
   for (int pick = 0; pick < 4; ++pick) {
     const FaceCoefficient& picked = fit.change.per_axis[static_cast<int>(derivative_axis)][pick];
     const double half_coefficient = 0.5 * picked.coefficient;
+    if (picked.face_piece_index.value == grid::kNoIndex && solid_point.is_material) {
+      const int near_entry = FindNearestNearFace(inputs, solid_point.surface_point, velocity_axis);
+      FaceCoefficient& entry = terms.entries[terms.entry_count];
+      entry.face_piece_index.value = kFirstMaterialUnknown + static_cast<std::uint32_t>(near_entry);
+      entry.coefficient = half_coefficient;
+      ++terms.entry_count;
+      continue;
+    }
     if (picked.face_piece_index.value == grid::kNoIndex) {
       ApplySolidTerm(
           inputs,

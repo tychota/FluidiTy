@@ -24,9 +24,14 @@
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/pressure/geometry_snapshot.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
+#include "fluidity/pressure/viscosity_geometry.h"
+#include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/rate_point_steps.h"
 #include "fluidity/viscosity/testing/edge_rules_reference.h"
+#include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
@@ -195,6 +200,88 @@ TEST(RatePointsSolids, LayerAndFreeBox_EveryEdgeFollowsTheReference) {
   data->near_face_places = layer_scene->near_face_places;
   ASSERT_FALSE(data->near_face_places.empty());
   CheckScene(data->Scene(), (**built).cell_viscosity, "layer and free box");
+}
+
+// The point of a cell where the liquid touches a material: the fitted points of the cell read the unknown of the
+// nearest near face of each axis at the centre of the covered surface (design 06 "Stick", fitted points). The cell is
+// the first liquid cell above the springy layer; its bottom face is the covered surface, and a half-blocked face of its
+// own makes it a crossed cell, so its quarters join its fitted points. A uniform velocity, the liquid's and every near
+// face's, reads rate 0 at every point, which holds only when the material's entry is there.
+TEST(RatePointsSolids, FittedPointAtAMaterial_TakesTheNearestNearFaceOfEachAxis) {
+  std::unique_ptr<testing::RatePointFixture> fixture = testing::BuildRatePointFixture(
+      testing::LiquidBlockInAirSettings{.layout = testing::SceneLayout::kSameSize, .n = 8, .solids = {}}
+  );
+  ASSERT_NE(fixture, nullptr);
+  const std::unique_ptr<EdgeRuleSceneData> data = BuildEdgeRuleScene(*fixture->scene);
+  ASSERT_NE(data, nullptr);
+  const std::vector<grid::FacePlaceIndex> layer_faces = FindNearFacesInLayer(data->Scene(), 0.25, 0.375);
+  ASSERT_FALSE(layer_faces.empty());
+  for (const grid::FacePlaceIndex face : layer_faces) {
+    fixture->scene->material_faces.push_back({.face_piece_index = face, .material_set = 0, .face_mass = 1.0});
+  }
+  const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
+  const Vec3 cell_centre = {.x = 0.4375, .y = 0.4375, .z = 0.4375};
+  const Vec3 covered_centre = {.x = 0.4375, .y = 0.4375, .z = 0.375};
+  grid::CellPlaceIndex cell{.value = grid::kNoIndex};
+  const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < cell_places; ++place) {
+    const grid::CellPlaceIndex candidate{.value = place};
+    if (grid::ComputeIsActiveCellPlace(tables, candidate)
+        && math::Length(grid::ComputeCellCenter(tables, candidate) - cell_centre) < 1e-9) {
+      cell = candidate;
+    }
+  }
+  ASSERT_NE(cell.value, grid::kNoIndex);
+  pressure::CellEighthGeometry& eighths =
+      pressure::ToPressureArrays(fixture->pressure_buffers()).cell_eighths.data()[cell.value];
+  eighths.liquid_covered_area = 0.125 * 0.125;
+  eighths.liquid_covered_solid_centre = covered_centre;
+  const grid::CellFacePieces pieces = grid::FindFacePieces(tables, cell);
+  ASSERT_GT(pieces.count, 0);
+  pressure::ToPressureArrays(fixture->pressure_buffers()).face_piece_geometry.data()[pieces.faces[0].value].open_area *=
+      0.5;
+  std::vector<double> cell_viscosity;
+  const EdgeShearInputs inputs = fixture->ToStepInputs(cell_viscosity);
+  CellFittedPoints points;
+  const RatePointItemResult built = BuildFittedPointsOfCell(inputs, cell, points);
+  ASSERT_EQ(built.error, ViscosityError::kNone);
+  ASSERT_GT(points.point_count, 0);
+  const std::vector<ViscousMaterialFace>& material_faces = fixture->scene->material_faces;
+  const Vec3 uniform = {.x = 0.3, .y = -0.2, .z = 0.1};
+  int material_entry_count = 0;
+  for (int point_number = 0; point_number < points.point_count; ++point_number) {
+    const FittedShearPoint& made = points.points[point_number];
+    double rate = made.point.rate_from_solids;
+    for (std::int32_t entry = 0; entry < made.point.coefficient_count; ++entry) {
+      const FaceCoefficient& stored = made.coefficients[entry];
+      grid::FacePlaceIndex face = stored.face_piece_index;
+      if (stored.face_piece_index.value >= kFirstMaterialUnknown) {
+        const std::size_t near_entry = stored.face_piece_index.value - kFirstMaterialUnknown;
+        ASSERT_LT(near_entry, material_faces.size());
+        face = material_faces[near_entry].face_piece_index;
+        // The nearest near face of its axis to the covered centre, the lower entry on a tie.
+        std::size_t expected_entry = material_faces.size();
+        double expected_squared_distance = 0.0;
+        for (std::size_t other = 0; other < material_faces.size(); ++other) {
+          const grid::FacePlaceIndex other_face = material_faces[other].face_piece_index;
+          if (grid::ToAxis(other_face) != grid::ToAxis(face)) {
+            continue;
+          }
+          const Vec3 offset = grid::ComputeFacePosition(tables, other_face) - covered_centre;
+          const double squared_distance = math::Dot(offset, offset);
+          if (expected_entry == material_faces.size() || squared_distance < expected_squared_distance) {
+            expected_entry = other;
+            expected_squared_distance = squared_distance;
+          }
+        }
+        EXPECT_EQ(near_entry, expected_entry);
+        ++material_entry_count;
+      }
+      rate += stored.coefficient * math::ComputeAlongAxis(uniform, grid::ToAxis(face));
+    }
+    EXPECT_NEAR(rate, 0.0, 1e-12);
+  }
+  EXPECT_GT(material_entry_count, 0);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

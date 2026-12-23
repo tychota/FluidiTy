@@ -20,7 +20,9 @@
 //   fitted shear point for the axis pair: a local linear fit of the face velocities around the cell centre gives the
 //   derivative of each velocity component along each axis, from four face positions chosen by distance, and the point
 //   is the half sum of two of them; a solid within a cell width adds its own surface point, moved into the solid by
-//   its slip length, with the solid's velocity. A face of a stretch point that has no face inertia is given at the
+//   its slip length, with the solid's velocity; where the liquid touches a surface that no solid is near, a
+//   material's, the centre of that surface is a position of its own, and the fit of each axis reads there the unknown
+//   w of the nearest near face of that axis. A face of a stretch point that has no face inertia is given at the
 //   velocity before pressure. The stored coefficients are scaled: each is sqrt(step_duration x point weight) times
 //   the plain value in 1/m, and ReadRatePoints divides the scale out again. Every failed call leaves the rate point
 //   mark of the buffers at 0, a failed input check included, so a later reader fails kWrongStageOrder.
@@ -148,9 +150,12 @@ struct RatePointInputs {
 //   fit of one velocity axis takes the faces of that axis that rule M reads, the faces of the cell's window whose
 //   place is read as solved or as a solid-flow face, never a closed face of a fixed box. The faces are picked by
 //   squared distance of their open centre from the cell centre, ties by face place, with the solid point of
-//   a solid whose slip length is finite. A pick on a solid-flow face is given (stored coefficient 0, the solid's flow
-//   in rate_from_solids), a pick on the solid point only adds to rate_from_solids; the other picks keep an entry, a
-//   zero fit coefficient included. The coefficients are by ascending face place; at most 8 each.
+//   a solid whose slip length is finite. Where the liquid touches a surface that no solid is near, a material's, the
+//   centre of that surface is a position of its own, and the fit of each axis reads there the unknown w of the
+//   nearest near face of that axis (the entry kFirstMaterialUnknown + its index in material_faces). A pick on a
+//   solid-flow face is given (stored coefficient 0, the solid's flow in rate_from_solids), a pick on the solid point
+//   only adds to rate_from_solids; the other picks keep an entry, a zero fit coefficient included. The coefficients
+//   are by ascending face place, the near face unknowns last; at most 8 each.
 //   Step 4 also folds in the given stretch faces: a stretch face without face inertia is given at the velocity before
 //   pressure, so its stored coefficient becomes 0 and coefficient x velocity goes into rate_from_solids. This is done
 //   for each cell right after its stretch points, before any scale.
