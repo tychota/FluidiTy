@@ -57,6 +57,12 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
 - Ruling 90: a free solid's stretch part read at the motion before pressure (lag; spurious inertia 2 mu dt V/h^2
   per stretch point, 2 kg at 1000 Pa s). Ruling 93: a blocking material face must join wet quarters (departs from
   Ruling 69's open connection). Design D sign/name lines and the centre-of-mass condition go to as-built section 12.
+- Ruling 92 (a) with 101-103: a partly blocking material face crosses its cells; a fitted cell owning any near face
+  sticks to the lowest-place own near face of each axis (face centre, its own velocity). Owner may prefer the
+  blocked part's centre.
+- N4 (Task 27): a material surface on a size change from the fine side fails kTooFewNearbyFaces (pinned as an
+  unsupported layout, rate_points.h). Options: wider fit window at a size change, a neighbour's face, or the
+  edge-style stick at h/2.
 
 ## Rules that are easy to get wrong
 
@@ -168,3 +174,8 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   scene); fix round 4 (Opus, escalation) running per Ruling 93 (reference with face 13 fully blocked, builder check
   on an open twin of the scene; full check disabled until near faces reach the rate points). After it: a scoped
   Opus re-review; round 5 is the last before the breaker. Carry file holds Task 25/27/29/34/38 items. Rulings to 93.
+- 2026-12-23 (session 2, handover 12): Tasks 0-27 complete (24: 24e9e257; 25: 3ff9f02e; 26: dbd32bf6; 27:
+  0e10a1c8 after 5 fix rounds, Rulings 100-104, N4 pinned as unsupported). HEAD 0e10a1c8, LOCAL, NOT PUSHED
+  (origin/rebuild c4f976ff). CUDA checks to 18 pass. Task 28 (velocity solve with solids) implementer running,
+  BASE 0e10a1c8; first commit Task 27 N2 + N7. Fix agents must compile viscosity/ with clang -Wshadow-all (the
+  container GCC fails lambda shadowing; check 16). Carry file: Tasks 29, 34, 35, 38. Rulings to 104.
