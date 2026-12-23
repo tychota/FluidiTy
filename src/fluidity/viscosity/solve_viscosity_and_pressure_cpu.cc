@@ -26,15 +26,26 @@
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/failure_mapping.h"
 #include "fluidity/viscosity/pressure_failure_mapping.h"
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
+#include "fluidity/viscosity/solve_viscosity_and_pressure_loop.h"
+#include "fluidity/viscosity/solve_viscosity_and_pressure_steps.h"
 #include "fluidity/viscosity/velocity_solve.h"
+#include "fluidity/viscosity/velocity_solve_device_steps.h"
+#include "fluidity/viscosity/velocity_solve_loop.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_passes.h"
 #include "fluidity/viscosity/viscous_push.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/viscosity/solve_viscosity_and_pressure_gpu.h"
+#include "fluidity/viscosity/velocity_solve_gpu.h"
+#endif
 
 namespace fluidity::viscosity {
 namespace {
@@ -77,6 +88,8 @@ struct SolveContext {
   // public call.
   const OnInnerSolveStarting* on_inner_solve_starting = nullptr;
   const OnInnerSolveFinished* on_inner_solve_finished = nullptr;
+  // The replay of the launch loop on CPU buffers (the private form of the tests); null for every other call.
+  const JointLoopReplay* replay = nullptr;
   std::uint32_t free_solid_count = 0;
   std::uint32_t block_count = 0;
   std::uint32_t face_place_count = 0;
@@ -234,11 +247,15 @@ ViscosityFailure CheckInputs(
   }
   const RatePointInputs& liquid = inputs.rate_point_inputs;
   const grid::StaggeredGrid& grid = *liquid.grid;
-  const bool is_every_part_on_the_cpu = grid.run_on() == RunOn::kCpu && buffers.run_on() == RunOn::kCpu
-      && inputs.pressure_buffers->run_on() == RunOn::kCpu && outputs.pressure->run_on() == RunOn::kCpu
-      && outputs.velocity_after_pressure->run_on() == RunOn::kCpu
-      && liquid.velocity_before_pressure->run_on() == RunOn::kCpu;
-  if (!is_every_part_on_the_cpu) {
+  // Every part is on the processor of the buffers, the CPU or the GPU; a build without GPU code holds no GPU array.
+  const RunOn run_on = buffers.run_on();
+  bool is_every_part_on_one_processor = grid.run_on() == run_on && inputs.pressure_buffers->run_on() == run_on
+      && outputs.pressure->run_on() == run_on && outputs.velocity_after_pressure->run_on() == run_on
+      && liquid.velocity_before_pressure->run_on() == run_on;
+#if !defined(FLUIDITY_HAS_GPU)
+  is_every_part_on_one_processor = is_every_part_on_one_processor && run_on == RunOn::kCpu;
+#endif
+  if (!is_every_part_on_one_processor) {
     return BuildFailure(ViscosityError::kRunOnCallFailed);
   }
   const bool is_every_part_bound = inputs.pressure_equations->grid_version.value == grid.version().value
@@ -250,6 +267,19 @@ ViscosityFailure CheckInputs(
     return BuildFailure(ViscosityError::kWrongStageOrder);
   }
   return {};
+}
+
+// Whether the call has a term that the GPU solve does not have yet: a sealed gas blob, a blocking material face, a push
+// on a free solid, a near material face or a free solid. The GPU solve gives such a call kRunOnCallFailed (Task 35 adds
+// the terms).
+bool IsAnyCouplingTerm(const ViscosityInputs& inputs) {
+  const pressure::PressureEquations& equations = *inputs.pressure_equations;
+  const RatePointInputs& liquid = inputs.rate_point_inputs;
+  const bool is_pressure_coupled = equations.sealed_gas_blob_count > 0 || equations.blocking_material_face_count > 0
+      || !equations.free_solid_pushes.empty();
+  const bool is_liquid_coupled =
+      !liquid.material_faces.empty() || !liquid.free_solids.empty() || !inputs.blocking_material_faces.empty();
+  return is_pressure_coupled || is_liquid_coupled;
 }
 
 // Whether two doubles hold the same bits.
@@ -424,20 +454,13 @@ std::expected<void, ViscosityFailure> BindWorkArrays(ViscosityBuffers& buffers, 
   return {};
 }
 
-// The partial of the dot product of two cell arrays over one cell block: the products of the block's cell places, in
-// place order, one running sum from +0.0.
+// The partial of the dot product of two cell arrays over one cell block (ComputeCellDotOfBlock, the step the GPU runs).
 struct CellDotPartialOfBlock {
   const double* first = nullptr;
   const double* second = nullptr;
 
   double operator()(std::size_t block) const {
-    const std::size_t first_place = block * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
-    const std::size_t end_place = first_place + static_cast<std::size_t>(grid::kCellPlacesPerBlock);
-    double block_dot = 0.0;
-    for (std::size_t place = first_place; place < end_place; ++place) {
-      block_dot += first[place] * second[place];
-    }
-    return block_dot;
+    return ComputeCellDotOfBlock(first, second, static_cast<std::uint32_t>(block));
   }
 };
 
@@ -846,7 +869,7 @@ std::expected<void, ViscosityFailure> ApplyOrthonormalPair(const SolveContext& c
   return {};
 }
 
-// Copies `count` values from a host vector into a blob Buffer.
+// Copies `count` values from a vector in CPU memory into a blob Buffer.
 void ApplyBlobCopy(const double* source, std::uint32_t count, Buffer<double>& target) {
   for (std::uint32_t blob = 0; blob < count; ++blob) {
     target.data()[blob] = source[blob];
@@ -1026,6 +1049,178 @@ std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
   }
 }
 
+#if defined(FLUIDITY_HAS_GPU)
+
+// The launcher of ApplyJointSolveLoop for the GPU: the stages of the inner solve and of the joint steps start GPU
+// functions, and the control record is the buffers' solve_control, in GPU memory.
+class GpuJointLaunches {
+ public:
+  GpuJointLaunches(const JointState& state, Buffer<InnerSolveControl>& control_buffer)
+      : device_(state), control_buffer_(control_buffer) {
+  }
+
+  [[nodiscard]] RunOnCallStatus
+  Launch(InnerSolveStage stage, const InnerStageArgs& args, std::uint32_t thread_count) const {
+    return ApplyInnerSolveStageOnGpu(device_.inner, stage, args, thread_count);
+  }
+
+  [[nodiscard]] RunOnCallStatus
+  LaunchJoint(JointStage stage, const JointStageArgs& args, std::uint32_t thread_count) const {
+    return ApplyJointStageOnGpu(device_, stage, args, thread_count);
+  }
+
+  // Writes the control record's start (no failure, no count).
+  std::expected<void, ViscosityFailure> WriteControl(const InnerSolveControl& start_control) {
+    const std::expected<void, BufferError> written =
+        WriteBuffer<InnerSolveControl>(std::span<const InnerSolveControl>(&start_control, 1), control_buffer_);
+    if (!written.has_value()) {
+      return std::unexpected(ToViscosityFailure(written.error(), sizeof(InnerSolveControl)));
+    }
+    return {};
+  }
+
+  // Reads the control record; the copy waits for the GPU, so it also reports an error of the launches before it.
+  std::expected<void, ViscosityFailure> ReadControl(InnerSolveControl& control) {
+    const std::expected<void, BufferError> read =
+        ReadBuffer<InnerSolveControl>(control_buffer_, std::span<InnerSolveControl>(&control, 1));
+    if (!read.has_value()) {
+      return std::unexpected(ToViscosityFailure(read.error(), sizeof(InnerSolveControl)));
+    }
+    return {};
+  }
+
+ private:
+  const JointState& device_;
+  Buffer<InnerSolveControl>& control_buffer_;
+};
+
+#endif  // defined(FLUIDITY_HAS_GPU)
+
+// Steps 3 to 7 through the launch loop (viscosity/solve_viscosity_and_pressure_loop.h): `run_loop` runs the loop over
+// the state built here, with the control record at `control`. The counts of inner solves are the loop's.
+template <typename RunLoop>
+std::expected<OuterResult, ViscosityFailure> RunStepsThroughLaunchLoop(
+    const SolveContext& context,
+    const ViscositySettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    InnerSolveControl* control,
+    const RunLoop& run_loop,
+    SolveCounts& counts
+) {
+  const BlobWork& blob_work = *context.blobs;
+  const JointBlobBuffers blobs = {
+      .zero_pressure = blob_work.zero_pressure,
+      .pressure = blob_work.pressure,
+      .volume_error = blob_work.volume_error,
+      .diagonal = blob_work.diagonal,
+      .direction = blob_work.direction,
+      .response = blob_work.response,
+  };
+  const JointState state = BuildJointState(*context.buffers, *context.equations, settings.velocity_solve, control);
+  const JointSolveRun run = {
+      .equations = *context.equations,
+      .pressure_buffers = *context.pressure_buffers,
+      .buffers = *context.buffers,
+      .blobs = blobs,
+      .state = state,
+      .settings = settings,
+      .cancel_requested = cancel_requested,
+      .on_inner_solve_starting = context.on_inner_solve_starting,
+      .on_inner_solve_finished = context.on_inner_solve_finished,
+  };
+  const std::expected<JointResult, ViscosityFailure> outcome = run_loop(run);
+  if (!outcome.has_value()) {
+    return std::unexpected(outcome.error());
+  }
+  counts.velocity_solve_count = outcome->velocity_solve_count;
+  counts.velocity_iteration_count = outcome->velocity_iteration_count;
+  return OuterResult{
+      .flow_imbalance = outcome->flow_imbalance,
+      .pressure_iteration_count = outcome->pressure_iteration_count,
+      .largest_momentum_error = outcome->largest_momentum_error,
+  };
+}
+
+#if defined(FLUIDITY_HAS_GPU)
+// Steps 3 to 7 on the GPU: the loop with the GPU's launcher.
+std::expected<OuterResult, ViscosityFailure> RunStepsOnGpu(
+    const SolveContext& context,
+    const ViscositySettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    SolveCounts& counts
+) {
+  InnerSolveControl* control = context.buffers->arrays().solve_control.data();
+  // The launcher holds the state of the loop, so it is built over the same arrays as the loop's own.
+  const JointState launch_device =
+      BuildJointState(*context.buffers, *context.equations, settings.velocity_solve, control);
+  GpuJointLaunches launches(launch_device, context.buffers->arrays().solve_control);
+  return RunStepsThroughLaunchLoop(
+      context,
+      settings,
+      cancel_requested,
+      control,
+      [&launches](const JointSolveRun& run) {
+        return ApplyJointSolveLoop(launches, run);
+      },
+      counts
+  );
+}
+#endif  // defined(FLUIDITY_HAS_GPU)
+
+// Steps 3 to 7 through the replay of the tests: the loop with the test's runner over a control record in CPU memory.
+std::expected<OuterResult, ViscosityFailure> RunStepsOnReplay(
+    const SolveContext& context,
+    const ViscositySettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    SolveCounts& counts
+) {
+  return RunStepsThroughLaunchLoop(
+      context,
+      settings,
+      cancel_requested,
+      context.replay->control,
+      context.replay->run_steps,
+      counts
+  );
+}
+
+// Steps 3 to 7 on the processor of the buffers: the diagonals, the base momentum and the outer loop.
+std::expected<OuterResult, ViscosityFailure> RunSteps(
+    const SolveContext& context,
+    const ViscositySettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    SolveCounts& counts
+) {
+#if defined(FLUIDITY_HAS_GPU)
+  if (context.buffers->run_on() == RunOn::kGpu) {
+    return RunStepsOnGpu(context, settings, cancel_requested, counts);
+  }
+#endif
+  if (context.replay != nullptr) {
+    return RunStepsOnReplay(context, settings, cancel_requested, counts);
+  }
+  const std::expected<void, ViscosityFailure> diagonals_found = ApplyDiagonals(context);
+  if (!diagonals_found.has_value()) {
+    return std::unexpected(diagonals_found.error());
+  }
+  const std::expected<void, ViscosityFailure> base_found = ApplyBaseMomentum(context);
+  if (!base_found.has_value()) {
+    return std::unexpected(base_found.error());
+  }
+  return RunOuterLoop(context, settings, cancel_requested, counts);
+}
+
+// Copies the first `count` values of `from` into `to`, both on the processor of the buffers, for the outputs of step 9
+// on the GPU. Fails with the buffer failure of the copy.
+std::expected<void, ViscosityFailure>
+CopyOutputValues(const Buffer<double>& from, std::size_t count, Buffer<double>& to) {
+  const std::expected<void, BufferError> copied = CopyBuffer(from, 0, count, to, 0);
+  if (!copied.has_value()) {
+    return std::unexpected(ToViscosityFailure(copied.error(), 0));
+  }
+  return {};
+}
+
 // Binds the blobs' vectors to the viscosity buffers' sealed_gas_blob_vectors and zeroes the first `blob_count` entries
 // of each, so a call starts from the same values whatever the call before left. Allocates nothing. Fails
 // kBuffersTooSmall (magnitude the blob count, limit the buffers' blob count) when the equations hold more sealed gas
@@ -1063,6 +1258,46 @@ std::expected<BlobWork, ViscosityFailure> BindBlobWork(ViscosityBuffers& buffers
   };
 }
 
+// Step 9's first two outputs: the accepted pressure, then the velocity, each copied to the caller's array (a copy on
+// the GPU, a loop on the CPU), with `on_output_array_written` told 1 then 2 after each. Fails with the buffer failure
+// of a copy on the GPU.
+std::expected<void, ViscosityFailure> WritePressureAndVelocity(
+    const SolveContext& context,
+    const pressure::SolvedArrays& outputs,
+    const OnOutputArrayWritten& on_output_array_written
+) {
+  ViscosityArrays& arrays = context.buffers->arrays();
+  const bool is_gpu = context.buffers->run_on() == RunOn::kGpu;
+  if (is_gpu) {
+    const std::expected<void, ViscosityFailure> copied =
+        CopyOutputValues(arrays.pressure_candidate.buffer(), context.cell_place_count, outputs.pressure->buffer());
+    if (!copied.has_value()) {
+      return copied;
+    }
+  } else {
+    std::copy_n(arrays.pressure_candidate.data(), context.cell_place_count, outputs.pressure->data());
+  }
+  if (on_output_array_written) {
+    on_output_array_written(1);
+  }
+  if (is_gpu) {
+    const std::expected<void, ViscosityFailure> copied = CopyOutputValues(
+        arrays.candidate_velocity.buffer(),
+        context.face_place_count,
+        outputs.velocity_after_pressure->buffer()
+    );
+    if (!copied.has_value()) {
+      return copied;
+    }
+  } else {
+    std::copy_n(arrays.candidate_velocity.data(), context.face_place_count, outputs.velocity_after_pressure->data());
+  }
+  if (on_output_array_written) {
+    on_output_array_written(2);
+  }
+  return {};
+}
+
 // The joint solve with the callbacks of the private forms; both may be empty. The public call and the private forms
 // are this function with their callbacks.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): the two callbacks are named at the three calls below.
@@ -1075,13 +1310,18 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
     ViscousCouplingArrays extra,
     const OnOutputArrayWritten& on_output_array_written,
     const OnInnerSolveStarting& on_inner_solve_starting,
-    const OnInnerSolveFinished& on_inner_solve_finished
+    const OnInnerSolveFinished& on_inner_solve_finished,
+    const JointLoopReplay* replay
 ) {
   // Step 1: the mark is 0 from the start, then the checks in the order of Fails.
   outputs.step_try = 0;
   const ViscosityFailure problem = CheckInputs(inputs, settings, buffers, outputs, extra);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
+  }
+  // The GPU solve has no coupling term yet: it stops before any launch, with every output and the mark untouched.
+  if (buffers.run_on() == RunOn::kGpu && IsAnyCouplingTerm(inputs)) {
+    return std::unexpected(BuildFailure(ViscosityError::kRunOnCallFailed));
   }
   SolveContext context;
   context.equations = inputs.pressure_equations;
@@ -1092,6 +1332,7 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
   context.blocking_faces = inputs.blocking_material_faces;
   context.on_inner_solve_starting = &on_inner_solve_starting;
   context.on_inner_solve_finished = &on_inner_solve_finished;
+  context.replay = replay;
   context.free_solid_count = static_cast<std::uint32_t>(inputs.rate_point_inputs.free_solids.size());
   context.block_count = context.grid->counts().cell_blocks;
   context.face_place_count = context.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
@@ -1130,20 +1371,9 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
     return std::unexpected(one_source.error());
   }
 
-  // Steps 3 and 4: the diagonals and the base momentum.
-  const std::expected<void, ViscosityFailure> diagonals_found = ApplyDiagonals(context);
-  if (!diagonals_found.has_value()) {
-    return std::unexpected(diagonals_found.error());
-  }
-  const std::expected<void, ViscosityFailure> base_found = ApplyBaseMomentum(context);
-  if (!base_found.has_value()) {
-    return std::unexpected(base_found.error());
-  }
-
-  // Steps 5 to 7: the outer loop.
+  // Steps 3 to 7: the diagonals, the base momentum and the outer loop.
   SolveCounts counts;
-  const std::expected<OuterResult, ViscosityFailure> outcome =
-      RunOuterLoop(context, settings, cancel_requested, counts);
+  const std::expected<OuterResult, ViscosityFailure> outcome = RunSteps(context, settings, cancel_requested, counts);
   if (!outcome.has_value()) {
     return std::unexpected(outcome.error());
   }
@@ -1162,17 +1392,21 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
   }
   // The buffers' push array holds max_solids entries, and the BuildRatePoints of step 2 failed with kBuffersTooSmall
   // for more solids than that, so the array holds an entry for every solid here.
-  const std::size_t solid_count = inputs.rate_point_inputs.solids.size();
+  // The GPU solve gives no push on the solids until Task 35: its result's span is empty.
+  const bool is_gpu = buffers.run_on() == RunOn::kGpu;
+  const std::size_t solid_count = is_gpu ? 0 : inputs.rate_point_inputs.solids.size();
   const std::span<ViscousPushOnSolid> push_on_solids(arrays.push_on_solids_cpu.data(), solid_count);
-  const std::expected<void, ViscosityFailure> push_found = ComputeViscousPushOnSolidsOnValues(
-      buffers,
-      arrays.candidate_velocity,
-      near_face_velocity,
-      free_solid_motion,
-      push_on_solids
-  );
-  if (!push_found.has_value()) {
-    return std::unexpected(push_found.error());
+  if (!is_gpu) {
+    const std::expected<void, ViscosityFailure> push_found = ComputeViscousPushOnSolidsOnValues(
+        buffers,
+        arrays.candidate_velocity,
+        near_face_velocity,
+        free_solid_motion,
+        push_on_solids
+    );
+    if (!push_found.has_value()) {
+      return std::unexpected(push_found.error());
+    }
   }
   const std::expected<void, ViscosityFailure> offset_applied = MapPressureResult(
       pressure::ApplyPressureOffset(*context.equations, arrays.pressure_candidate, *context.pressure_buffers)
@@ -1181,18 +1415,12 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
     return std::unexpected(offset_applied.error());
   }
 
-  // Step 9: the outputs, the mark last. Nothing can fail from here on.
-  for (std::uint32_t place = 0; place < context.cell_place_count; ++place) {
-    outputs.pressure->data()[place] = arrays.pressure_candidate.data()[place];
-  }
-  if (on_output_array_written) {
-    on_output_array_written(1);
-  }
-  for (std::uint32_t place = 0; place < context.face_place_count; ++place) {
-    outputs.velocity_after_pressure->data()[place] = arrays.candidate_velocity.data()[place];
-  }
-  if (on_output_array_written) {
-    on_output_array_written(2);
+  // Step 9: the outputs, the mark last. Nothing can fail from here on, except a copy on the GPU (a fault of the GPU,
+  // not of the call: the mark is still 0 then).
+  const std::expected<void, ViscosityFailure> written =
+      WritePressureAndVelocity(context, outputs, on_output_array_written);
+  if (!written.has_value()) {
+    return std::unexpected(written.error());
   }
   // The accepted q of each blob: this step's value, never the carried one of the step before.
   for (std::uint32_t blob = 0; blob < context.blobs->count; ++blob) {
@@ -1230,6 +1458,25 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
 
 }  // namespace
 
+JointState BuildJointState(
+    ViscosityBuffers& buffers,
+    const pressure::PressureEquations& equations,
+    const VelocitySolveSettings& settings,
+    InnerSolveControl* control
+) {
+  ViscosityArrays& arrays = buffers.arrays();
+  JointState state;
+  state.inner = BuildInnerSolveState(buffers, arrays.momentum, arrays.candidate_velocity, settings, control);
+  state.velocity_before_pressure = equations.velocity_before_pressure->data();
+  state.base_momentum = arrays.base_momentum.data();
+  state.momentum = arrays.momentum.data();
+  state.imbalance = arrays.imbalance.data();
+  state.pressure_diagonal = arrays.pressure_diagonal.data();
+  state.pressure_candidate = arrays.pressure_candidate.data();
+  state.cell_place_count = arrays.cell_viscosity.block_count() * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  return state;
+}
+
 std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReportingWrites(
     const ViscosityInputs& inputs,
     const ViscositySettings& settings,
@@ -1248,7 +1495,8 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
       extra,
       on_output_array_written,
       {},
-      {}
+      {},
+      nullptr
   );
 }
 
@@ -1271,7 +1519,8 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
       extra,
       {},
       on_inner_solve_starting,
-      on_inner_solve_finished
+      on_inner_solve_finished,
+      nullptr
   );
 }
 
@@ -1283,7 +1532,32 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressure(
     pressure::SolvedArrays& outputs,
     ViscousCouplingArrays extra
 ) {
-  return SolveWithCallbacks(inputs, settings, cancel_requested, buffers, outputs, extra, {}, {}, {});
+  return SolveWithCallbacks(inputs, settings, cancel_requested, buffers, outputs, extra, {}, {}, {}, nullptr);
+}
+
+std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureThroughLoop(
+    const ViscosityInputs& inputs,
+    const ViscositySettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    ViscosityBuffers& buffers,
+    pressure::SolvedArrays& outputs,
+    ViscousCouplingArrays extra,
+    const OnInnerSolveStarting& on_inner_solve_starting,
+    const OnInnerSolveFinished& on_inner_solve_finished,
+    const JointLoopReplay& replay
+) {
+  return SolveWithCallbacks(
+      inputs,
+      settings,
+      cancel_requested,
+      buffers,
+      outputs,
+      extra,
+      {},
+      on_inner_solve_starting,
+      on_inner_solve_finished,
+      &replay
+  );
 }
 
 }  // namespace fluidity::viscosity

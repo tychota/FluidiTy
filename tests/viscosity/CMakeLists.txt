@@ -166,11 +166,59 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  velocity_solve_steps_in_every_thread_order_functional_test
+  SOURCES
+  velocity_solve_steps_in_every_thread_order.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  solve_viscosity_and_pressure_steps_in_every_thread_order_functional_test
+  SOURCES
+  solve_viscosity_and_pressure_steps_in_every_thread_order.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
   viscosity_passes_steps_in_every_thread_order_functional_test
   SOURCES
   viscosity_passes_steps_in_every_thread_order.test.cc
   LABEL
   cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  velocity_solve_on_gpu_functional_test
+  SOURCES
+  velocity_solve_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  solve_viscosity_and_pressure_on_gpu_functional_test
+  SOURCES
+  solve_viscosity_and_pressure_on_gpu.test.cc
+  LABEL
+  gpu
   TIER
   functional
   LINKS

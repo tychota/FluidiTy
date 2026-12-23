@@ -8,7 +8,13 @@ fluidity_add_headers(
   rate_points.h
   rate_points_gpu.h
   solve_viscosity_and_pressure.h
+  solve_viscosity_and_pressure_gpu.h
+  solve_viscosity_and_pressure_loop.h
+  solve_viscosity_and_pressure_steps.h
   velocity_solve.h
+  velocity_solve_device_steps.h
+  velocity_solve_gpu.h
+  velocity_solve_loop.h
   velocity_solve_steps.h
   viscosity_advice.h
   viscosity_buffers.h
@@ -16,6 +22,7 @@ fluidity_add_headers(
   viscosity_error.h
   viscosity_error_message.h
   viscosity_memory_estimate.h
+  viscosity_pass_call.h
   viscosity_pass_steps.h
   viscosity_passes.h
   viscosity_passes_gpu.h
@@ -40,13 +47,21 @@ target_sources(
     viscosity_passes_cpu.cc
     viscous_push_cpu.cc
 )
-fluidity_add_gpu_sources(rate_points_gpu.cu viscosity_passes_gpu.cu viscosity_stack_gpu.cu)
+fluidity_add_gpu_sources(
+  rate_points_gpu.cu
+  solve_viscosity_and_pressure_gpu.cu
+  velocity_solve_gpu.cu
+  viscosity_passes_gpu.cu
+  viscosity_stack_gpu.cu
+)
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
 # with CUDA shows the stack the GPU functions keep against the driver's default (rate_points_gpu.h,
 # viscosity_passes_gpu.h). Source properties are seen only in the folder that made the target, so the line names the
 # library's folder.
 set_source_files_properties(
   rate_points_gpu.cu
+  solve_viscosity_and_pressure_gpu.cu
+  velocity_solve_gpu.cu
   viscosity_passes_gpu.cu
   TARGET_DIRECTORY fluidity
   PROPERTIES COMPILE_OPTIONS "-Xptxas=-v"
@@ -91,6 +106,16 @@ fluidity_add_test(
   SOURCES velocity_solve_steps.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
+fluidity_add_test(
+  viscosity_velocity_solve_device_steps_shared_gpu_compile_test
+  SOURCES velocity_solve_device_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(
+  viscosity_solve_viscosity_and_pressure_steps_shared_gpu_compile_test
+  SOURCES solve_viscosity_and_pressure_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
 fluidity_add_test(viscosity_rate_point_build_steps_test SOURCES rate_point_build_steps.test.cc LABEL cpu)
 fluidity_add_test(
   viscosity_rate_point_build_steps_shared_gpu_compile_test
@@ -106,6 +131,23 @@ fluidity_add_test(
 fluidity_add_test(
   viscosity_passes_no_gpu_test
   SOURCES viscosity_passes.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_viscosity_test_support
+)
+fluidity_add_test(
+  viscosity_memory_estimate_no_gpu_test
+  SOURCES viscosity_memory_estimate.no_gpu.test.cc
+  LABEL no_gpu
+)
+fluidity_add_test(
+  viscosity_velocity_solve_no_gpu_test
+  SOURCES velocity_solve.no_gpu.test.cc
+  LABEL no_gpu
+  LINKS fluidity_viscosity_test_support
+)
+fluidity_add_test(
+  viscosity_solve_viscosity_and_pressure_no_gpu_test
+  SOURCES solve_viscosity_and_pressure.no_gpu.test.cc
   LABEL no_gpu
   LINKS fluidity_viscosity_test_support
 )

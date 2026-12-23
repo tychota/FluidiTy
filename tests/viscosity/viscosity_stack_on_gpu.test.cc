@@ -21,6 +21,8 @@
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/base/testing/base_support.h"
 #include "fluidity/viscosity/rate_points_gpu.h"
+#include "fluidity/viscosity/solve_viscosity_and_pressure_gpu.h"
+#include "fluidity/viscosity/velocity_solve_gpu.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_memory_estimate.h"
 #include "fluidity/viscosity/viscosity_passes_gpu.h"
@@ -39,6 +41,8 @@ std::vector<FileFrame> BuildFileFrames() {
   return {
       {.name = "rate points", .read_largest_bytes = ReadRatePointStackOnGpu},
       {.name = "passes", .read_largest_bytes = ReadViscosityPassStackOnGpu},
+      {.name = "velocity solve", .read_largest_bytes = ReadVelocitySolveStackOnGpu},
+      {.name = "joint solve", .read_largest_bytes = ReadJointSolveStackOnGpu},
   };
 }
 

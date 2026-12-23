@@ -14,6 +14,7 @@
 #include "fluidity/viscosity/failure_mapping.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscosity_pass_call.h"
 #include "fluidity/viscosity/viscosity_pass_steps.h"
 #include "fluidity/viscosity/viscosity_passes.h"
 
@@ -31,6 +32,36 @@ namespace fluidity::viscosity {
 static_assert(kSolidPointValues == 6, "the pass steps read six coefficients R for each point");
 static_assert(kFreeSolidMotionValues == 6, "the pass steps read six motion values for each free solid");
 static_assert(kFreeSolidBlockLength == 36, "the pass steps read a 6 x 6 mass block for each free solid");
+
+// Gathers the plain pointers of the passes' call (declared in viscosity/viscosity_pass_call.h).
+ViscosityPassCall
+BuildPassCall(ViscosityBuffers& buffers, const double* velocity, double* momentum, const RecordValues& records) {
+  ViscosityArrays& arrays = buffers.arrays();
+  const std::uint32_t block_count = arrays.cell_viscosity.block_count();
+  ViscosityPassCall call;
+  call.points = arrays.points.data();
+  call.coefficients = arrays.coefficients.data();
+  call.point_uses = arrays.point_uses.data();
+  call.first_use_of_face = arrays.first_use_of_face.data();
+  call.first_point_of_block = arrays.first_point_of_block.data();
+  call.face_inertia = arrays.face_inertia.data();
+  call.velocity = velocity;
+  call.material_face_velocity = records.material_face_velocity;
+  call.free_solid_motion = records.free_solid_motion;
+  call.solid_index_of_point = arrays.solid_index_of_point.data();
+  call.solid_point_coefficients = arrays.solid_point_coefficients.data();
+  call.free_solid_blocks = arrays.free_solid_blocks.data();
+  call.free_solid_entries = arrays.free_solid_entries.data();
+  call.free_solid_count = static_cast<std::uint32_t>(buffers.free_solid_count());
+  call.point_rate = arrays.point_rate.data();
+  call.momentum = momentum;
+  call.block_power = arrays.power_partials.data();
+  call.step_duration = buffers.rate_point_step_duration();
+  call.point_count = static_cast<std::uint32_t>(buffers.rate_point_count());
+  call.face_place_count = block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  call.block_count = block_count;
+  return call;
+}
 
 namespace {
 
@@ -74,12 +105,6 @@ ViscosityFailure CheckBuffersAndFaceArrays(
   return {};
 }
 
-// The material face and free solid values a call is given: null both when the rate points hold none.
-struct RecordValues {
-  const double* material_face_velocity = nullptr;
-  const double* free_solid_motion = nullptr;
-};
-
 // Whether an array of the caller is as the rate points need it: null when they hold `count` of none, else `count`
 // values of the array's own. `values_per_entry` is 1 for a material face and 6 for a free solid.
 bool IsRecordArrayRight(const Buffer<double>* array, std::int32_t count, std::size_t values_per_entry) {
@@ -110,37 +135,6 @@ ChooseRecordValues(std::span<const double> given, const Buffer<double>& before_p
     return given.data();
   }
   return has_records ? before_pressure.data() : nullptr;
-}
-
-// The call of the passes over the arrays of `buffers` and the caller's `velocity` and `momentum` (null for the power
-// lost, which writes none), with the material face velocity and free solid motion of `records`.
-ViscosityPassCall
-BuildPassCall(ViscosityBuffers& buffers, const double* velocity, double* momentum, const RecordValues& records = {}) {
-  ViscosityArrays& arrays = buffers.arrays();
-  const std::uint32_t block_count = arrays.cell_viscosity.block_count();
-  ViscosityPassCall call;
-  call.points = arrays.points.data();
-  call.coefficients = arrays.coefficients.data();
-  call.point_uses = arrays.point_uses.data();
-  call.first_use_of_face = arrays.first_use_of_face.data();
-  call.first_point_of_block = arrays.first_point_of_block.data();
-  call.face_inertia = arrays.face_inertia.data();
-  call.velocity = velocity;
-  call.material_face_velocity = records.material_face_velocity;
-  call.free_solid_motion = records.free_solid_motion;
-  call.solid_index_of_point = arrays.solid_index_of_point.data();
-  call.solid_point_coefficients = arrays.solid_point_coefficients.data();
-  call.free_solid_blocks = arrays.free_solid_blocks.data();
-  call.free_solid_entries = arrays.free_solid_entries.data();
-  call.free_solid_count = static_cast<std::uint32_t>(buffers.free_solid_count());
-  call.point_rate = arrays.point_rate.data();
-  call.momentum = momentum;
-  call.block_power = arrays.power_partials.data();
-  call.step_duration = buffers.rate_point_step_duration();
-  call.point_count = static_cast<std::uint32_t>(buffers.rate_point_count());
-  call.face_place_count = block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
-  call.block_count = block_count;
-  return call;
 }
 
 // The point pass on the CPU (step 2 of ComputeScaledPointRates): writes the scaled rate of every written rate point

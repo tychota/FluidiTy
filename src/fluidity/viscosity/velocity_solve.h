@@ -24,7 +24,9 @@
 //   must be symmetric to the bit and positive definite, as the solid's inertia is, else kBadInput with the solid's
 //   index. (The check on the block itself was chosen over a bit comparison with pressure's FreeSolidInertia, which the
 //   viscosity module does not receive.) The arrays of the material faces and of the free solids are null where the rate
-//   points hold none. The solve runs on the CPU only.
+//   points hold none. SolveVelocity runs on the processor of the buffers, the CPU or the GPU (a GPU solve enqueues
+//   every launch of the solve and reads one 160-byte control record at its end); SolveVelocityWithOperator and
+//   ComputeVelocityDiagonal run on the CPU only.
 //
 // Words:
 //   solved face      a face whose face inertia (the buffers' face_inertia) is above 0; the solve gives it a velocity
@@ -168,9 +170,10 @@ std::expected<void, ViscosityFailure> ComputeVelocityDiagonal(ViscosityBuffers& 
 //   entries are a maximum, which does not depend on the order. Two calls on equal inputs give equal bits. A use of K
 //   is the passes of ComputeMomentumFromVelocityOnValues. The mixed units of the entries make "largest momentum entry"
 //   a number without one meaning: the tolerance is read the same on every unknown.
-// Requires: `buffers`, `momentum` and `velocity` are on the CPU, and the rate points were built (BuildRatePoints) for
-//   the grid `momentum` is bound to. The buffers' face_inertia holds the inertia the rate points were built with (see
-//   ComputeMomentumFromVelocity), and face_inertia, velocity_diagonal, error, scaled_error, direction and
+// Requires: `buffers`, `momentum` and `velocity` are on one processor, the CPU or the GPU, and the rate points were
+//   built (BuildRatePoints) for the grid `momentum` is bound to. On the GPU the material face and free solid arrays are
+//   null (the GPU rate points hold neither). The buffers' face_inertia holds the inertia the rate points were built
+//   with (see ComputeMomentumFromVelocity), and face_inertia, velocity_diagonal, error, scaled_error, direction and
 //   operator_output are bound to that grid too. `velocity` and `momentum` are two arrays of the same grid and neither
 //   is one of those six arrays (the buffers' momentum, base_momentum and candidate_velocity are allowed). The four
 //   material face and free solid arrays are null where the rate points hold none of the kind (BuildRatePoints'
@@ -187,7 +190,8 @@ std::expected<void, ViscosityFailure> ComputeVelocityDiagonal(ViscosityBuffers& 
 //                           they hold none, or shorter than one value for each near face or six for each free
 //                           solid; a velocity array is its momentum array or one of the buffers' arrays listed above;
 //                           `velocity` is `momentum` or one of the six arrays above, or `momentum` is one of them
-//        kRunOnCallFailed   `buffers`, `momentum`, `velocity` or one of the six arrays is not on the CPU
+//        kRunOnCallFailed   `buffers`, `momentum`, `velocity` or one of the six arrays is on another processor than the
+//                           buffers, or the GPU cannot run, or a GPU call failed
 //        kWrongStageOrder   the rate point mark of `buffers` is 0
 //        kWrongGridVersion  `momentum`, `velocity` or one of the six arrays is not bound to the grid version and block
 //                           count of the rate points

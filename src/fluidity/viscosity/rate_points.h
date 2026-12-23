@@ -62,6 +62,7 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <span>
@@ -303,5 +304,20 @@ struct RatePointsSnapshot {
 // Requires: `buffers` are on the CPU; a snapshot of buffers on the GPU is empty.
 // Read: docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
 RatePointsSnapshot ReadRatePoints(const ViscosityBuffers& buffers);
+
+// The private form of the exclusive prefix sum that BuildRatePoints runs on the GPU over the first point of each cell
+// and the first coefficient of each cell, for the test of its failure: scans the first `count` entries of `values`
+// (which holds count + 1, GPU memory) in place with the order buffers of `buffers`, and gives the failure of the call
+// when it fails, else a failure with error kNone. A total above 2^32 - 1 is kBuffersTooSmall with magnitude 2^32 and
+// limit `held_count`, as BuildRatePoints gives for more points or coefficients than any buffer holds.
+// Requires: a build with GPU code and buffers on the GPU; `values` is an array of those buffers.
+// Fails: kBuffersTooSmall  the total overflows 32 bits; the failure of the buffer otherwise (mapped as
+// ToViscosityFailure)
+ViscosityFailure ApplyRatePointPrefixSumForTest(
+    Buffer<std::uint32_t>& values,
+    std::size_t count,
+    std::size_t held_count,
+    ViscosityBuffers& buffers
+);
 
 }  // namespace fluidity::viscosity

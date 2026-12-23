@@ -326,6 +326,29 @@ TEST(BuildRatePoints, OnGpuWithMoreSolidsOrIngredientsThanTheBuffersHold_IsBuffe
   EXPECT_EQ(no_ingredients->buffers->rate_point_step_try(), 0U);
 }
 
+// The scan of the first point of each cell and the first coefficient of each cell fails when the counts it sums pass
+// 2^32 - 1: two counts of 2^31 into buffers of a few entries. No scene can reach that total (the buffers could not hold
+// the points), so this runs the scan on its own, through its private form: kBuffersTooSmall with magnitude 2^32 and the
+// limit the entries held, as the CPU form gives for a total that overflows.
+TEST(BuildRatePoints, OnGpuWithCountsThatSumPast2To32_IsBuffersTooSmallAtTheScan) {
+  const std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(testing::ClosedBoxSettings{.n = 4});
+  ASSERT_NE(fixture, nullptr);
+  const std::unique_ptr<testing::GpuRatePointMirror> mirror = testing::BuildGpuRatePointMirror(*fixture);
+  ASSERT_NE(mirror, nullptr);
+  Buffer<std::uint32_t>& values = mirror->buffers->arrays().first_point_of_cell;
+  ASSERT_GE(values.size(), 3U);
+  const std::vector<std::uint32_t> counts = {std::uint32_t{1} << 31U, std::uint32_t{1} << 31U, 0};
+  ASSERT_TRUE(WriteBuffer<std::uint32_t>(std::span<const std::uint32_t>(counts), values).has_value());
+  const ViscosityFailure failure = ApplyRatePointPrefixSumForTest(values, 2, 7, *mirror->buffers);
+  EXPECT_EQ(failure.error, ViscosityError::kBuffersTooSmall);
+  EXPECT_EQ(failure.magnitude, 4294967296.0);
+  EXPECT_EQ(failure.limit, 7.0);
+  // Two counts that sum to 2^32 - 1 do not overflow.
+  const std::vector<std::uint32_t> fitting = {std::uint32_t{1} << 31U, (std::uint32_t{1} << 31U) - 1U, 0};
+  ASSERT_TRUE(WriteBuffer<std::uint32_t>(std::span<const std::uint32_t>(fitting), values).has_value());
+  EXPECT_EQ(ApplyRatePointPrefixSumForTest(values, 2, 7, *mirror->buffers).error, ViscosityError::kNone);
+}
+
 // The driver's default stack for a GPU function is 1,024 bytes. The GPU functions of the build keep more than that, so
 // the viscosity module reserves its stack at setup; kRatePointStackBytes is what they need, so this pins the constant
 // against the compiler's own figure.

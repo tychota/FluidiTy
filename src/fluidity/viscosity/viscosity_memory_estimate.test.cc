@@ -14,6 +14,8 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
 #include "fluidity/viscosity/rate_points_gpu.h"
+#include "fluidity/viscosity/solve_viscosity_and_pressure_gpu.h"
+#include "fluidity/viscosity/velocity_solve_gpu.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_passes_gpu.h"
@@ -142,9 +144,9 @@ TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheGpu) {
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(BuildTenBlockSettings(RunOn::kGpu));
   const std::vector<ExpectedEntry> expected = BuildExpectedEntries();
   // The GPU adds the two scan arrays of the rate point build (one entry more than the cells each), the GPU copies of
-  // the solids, their slip lengths and the ingredient viscosities, the status record, the sum buffers and the order
-  // buffers.
-  ASSERT_EQ(estimate.size(), expected.size() + 8);
+  // the solids, their slip lengths and the ingredient viscosities, the status record, the solve control record, the
+  // sum buffers and the order buffers.
+  ASSERT_EQ(estimate.size(), expected.size() + 9);
   for (std::size_t index = 0; index < expected.size(); ++index) {
     CheckEntryIs(estimate[index], expected[index]);
   }
@@ -166,10 +168,14 @@ TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheGpu) {
       BuildExpectedEntry("viscosity: input ingredient viscosities", 2, 8, 1, kInRunMemory)
   );
   CheckEntryIs(estimate[expected.size() + 5], BuildExpectedEntry("viscosity: status record", 1, 40, 1, kInRunMemory));
+  CheckEntryIs(
+      estimate[expected.size() + 6],
+      BuildExpectedEntry("viscosity: solve control record", 1, 160, 1, kInRunMemory)
+  );
   const SumBuffersSize sum_size = ComputeSumBuffersSize(RunOn::kGpu);
   const OrderBuffersSize order_size = ComputeOrderBuffersSize(RunOn::kGpu);
   CheckEntryIs(
-      estimate[expected.size() + 6],
+      estimate[expected.size() + 7],
       BuildExpectedEntry(
           "viscosity: sum buffers",
           sum_size.bytes_per_item * 10ULL + sum_size.fixed_bytes,
@@ -179,7 +185,7 @@ TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheGpu) {
       )
   );
   CheckEntryIs(
-      estimate[expected.size() + 7],
+      estimate[expected.size() + 8],
       BuildExpectedEntry(
           "viscosity: order buffers",
           order_size.bytes_per_item * 2400ULL + order_size.fixed_bytes,
@@ -231,13 +237,13 @@ TEST(ComputeViscosityBufferBytes, EqualsSumOfMemoryEstimate) {
   }
 }
 
-// The unrounded bytes of the arrays the design's table lists: every entry but the sum buffers, the order buffers and
-// the status record.
+// The unrounded bytes of the arrays the design's table lists: every entry but the sum buffers, the order buffers, the
+// status record and the solve control record.
 std::uint64_t ComputeTableBytes(const std::vector<MemoryEstimateEntry>& estimate) {
   std::uint64_t table_bytes = 0;
   for (const MemoryEstimateEntry& entry : estimate) {
     const bool is_in_table = entry.name != "viscosity: sum buffers" && entry.name != "viscosity: order buffers"
-        && entry.name != "viscosity: status record";
+        && entry.name != "viscosity: status record" && entry.name != "viscosity: solve control record";
     if (is_in_table) {
       table_bytes += entry.given_count * entry.bytes_each * entry.copies;
     }
@@ -267,10 +273,11 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
   // 500,033 entries of 4 bytes each, the scan of the rate point build): 4,000,264 bytes, and the GPU copies of the
   // caller's spans: one solid (200 bytes), its slip length (8) and one ingredient viscosity (8): 216 bytes.
   // 1,238,995,892 in all.
-  // Beyond the table: the status record (40), the sum buffers (14 x 7,813 + 128 = 109,510) and the order buffers
-  // (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,646 bytes, 1,317,109,538 unrounded. Each piece rounds up to 256
-  // bytes (the first point of block rounds 31,256 up to 31,488, the power lost partials 62,504 up to 62,720, each scan
-  // array 2,000,132 up to 2,000,384, each of the three copies of spans up to 256), which gives 1,317,113,088. On the
+  // Beyond the table: the status record (40), the solve control record (160), the sum buffers (14 x 7,813 + 128 =
+  // 109,510) and the order buffers (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,806 bytes, 1,317,109,698
+  // unrounded. Each piece rounds up to 256 bytes (the first point of block rounds 31,256 up to 31,488, the power lost
+  // partials 62,504 up to 62,720, each scan array 2,000,132 up to 2,000,384, each of the three copies of spans up to
+  // 256, the control record up to 256), which gives 1,317,113,344. On the
   // CPU, which has no scan array, the order buffers take 4 bytes an item: 1,287,005,696.
   constexpr std::int64_t kBlockCount = 7813;
   ViscosityBufferSettings settings = {
@@ -288,7 +295,7 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
   };
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
   EXPECT_EQ(ComputeTableBytes(estimate), 1238995892U);
-  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1317113088U);
+  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1317113344U);
   settings.run_on = RunOn::kCpu;
   EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1287005696U);
 
@@ -360,6 +367,10 @@ TEST(ViscosityStack, EntryIsAtLeastTheFrameOfEveryGpuFile) {
   const std::vector<MeasuredFileFrame> frames = {
       {.file = "rate_points_gpu", .constant_bytes = kRatePointStackBytes, .measured_bytes = 7776},
       {.file = "viscosity_passes_gpu", .constant_bytes = kViscosityPassStackBytes, .measured_bytes = 0},
+      // The first values of the two solve files, 512 bytes each, are estimates (the frame of math::TreeSumOf); the CUDA
+      // check measures them and this table and the constants are then set to the measurement.
+      {.file = "velocity_solve_gpu", .constant_bytes = kVelocitySolveStackBytes, .measured_bytes = 512},
+      {.file = "solve_viscosity_and_pressure_gpu", .constant_bytes = kJointSolveStackBytes, .measured_bytes = 512},
   };
   std::uint64_t largest_measured_bytes = 0;
   for (const MeasuredFileFrame& frame : frames) {

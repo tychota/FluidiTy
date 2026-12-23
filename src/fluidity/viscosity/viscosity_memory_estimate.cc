@@ -15,6 +15,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/velocity_solve_device_steps.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
@@ -189,6 +190,7 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
         BuildEntry("viscosity: input solid slip lengths", settings.max_solids, kDoubleBytes),
         BuildEntry("viscosity: input ingredient viscosities", settings.max_ingredients, kDoubleBytes),
         BuildEntry("viscosity: status record", 1, kElementBytes<ViscosityStatusRecord>),
+        BuildEntry("viscosity: solve control record", 1, kElementBytes<InnerSolveControl>),
     };
     for (const MemoryEstimateEntry& entry : gpu_entries) {
       estimate.push_back(entry);

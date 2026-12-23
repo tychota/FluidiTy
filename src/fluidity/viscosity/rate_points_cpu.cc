@@ -1053,6 +1053,17 @@ std::expected<WrittenCounts, ViscosityFailure> BuildPointsOnGpu(
 
 }  // namespace
 
+#if defined(FLUIDITY_HAS_GPU)
+ViscosityFailure ApplyRatePointPrefixSumForTest(
+    Buffer<std::uint32_t>& values,
+    std::size_t count,
+    std::size_t held_count,
+    ViscosityBuffers& buffers
+) {
+  return ApplyPrefixSum({.values = values, .count = count, .held_count = held_count}, *buffers.arrays().order_buffers);
+}
+#endif  // defined(FLUIDITY_HAS_GPU)
+
 std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inputs, ViscosityBuffers& buffers) {
   // Steps: 1 clear the mark and the counts  2 check the inputs  3 bind the viscosity and write the cell viscosity
   //        4 the points of every cell  5 scale the coefficients, then the list of points by face, record the counts,

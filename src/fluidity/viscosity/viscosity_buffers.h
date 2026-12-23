@@ -54,6 +54,7 @@
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/velocity_solve_device_steps.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
@@ -258,6 +259,9 @@ struct ViscosityArrays {
   Buffer<double> input_solid_slip_length;
   Buffer<double> input_ingredient_viscosity;
   Buffer<ViscosityStatusRecord> status_record;  // One record on the GPU; empty on the CPU.
+  // The control record of the GPU solves (velocity_solve_device_steps.h): one on the GPU, written by the GPU's
+  // one-thread steps and read by the CPU once for each outer iteration; empty on the CPU.
+  Buffer<InnerSolveControl> solve_control;
   std::optional<SumBuffers> sum_buffers;
   std::optional<OrderBuffers> order_buffers;
 };

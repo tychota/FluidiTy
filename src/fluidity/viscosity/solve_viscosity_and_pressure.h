@@ -1,4 +1,5 @@
-// The joint solve of viscosity and pressure on the CPU: the velocity and the pressure of one step of a viscous scene.
+// The joint solve of viscosity and pressure on the CPU or the GPU: the velocity and the pressure of one step of a
+// viscous scene.
 //
 // Purpose: find, in one call, the face velocity and the cell pressure of a scene whose liquid has a viscous
 //   ingredient, so that thick liquid resists shearing and every cell still keeps its volume. It is called in place of
@@ -219,7 +220,8 @@ struct ViscosityResult {
 // Units: pressure in Pa, velocity in m/s, momentum in kg m/s, power in W.
 // Order: as the steps above; every dot product by blocks, then the fixed tree. Two calls on equal inputs give equal
 //   bits.
-// Requires: the grid, the geometry, the cell amounts, the equations, the buffers and every array are on the CPU;
+// Requires: the grid, the geometry, the cell amounts, the equations, the buffers and every array are on one
+//   processor, the CPU or the GPU (the GPU solve has no coupling term until the coupling task: see kRunOnCallFailed);
 //   the geometry, the cell amounts and the equations carry one step try; `pressure_buffers` built `pressure_equations`;
 //   the viscosity buffers are built for the grid (cells, face places, rate points, solids, ingredients); the arrays of
 //   `outputs` are none of the arrays of the viscosity buffers or of the pressure buffers.
@@ -238,7 +240,11 @@ struct ViscosityResult {
 //                           extra.free_solid_motion six for each free solid; the pressure or the velocity after
 //                           pressure is the other, the equations' velocity before pressure or an array of the
 //                           viscosity buffers
-//        kRunOnCallFailed   the buffers, the grid or an array is not on the CPU
+//        kRunOnCallFailed   the buffers, the grid or an array is on another processor than the buffers, or the GPU
+//        cannot
+//                           run, or a GPU call failed; on the GPU also any call with a sealed gas blob, a
+//                           blocking-material face, a push on a free solid, a near material face or a free solid
+//                           (stopped before any launch: every output keeps its bytes and the mark is 0)
 //        kWrongGridVersion  the equations or an array of `outputs` is bound to another grid version or block count than
 //                           the grid
 //        kWrongStageOrder   the geometry and the equations do not carry one step try (the cell amounts are checked by

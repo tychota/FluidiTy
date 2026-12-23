@@ -16,7 +16,8 @@
 //
 // Owns:    kViscosityStackBytes, ReserveViscosityStackOnGpu, ComputeViscosityResidentThreadsOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), kRatePointStackBytes (viscosity/rate_points_gpu.h),
-//          kViscosityPassStackBytes (viscosity/viscosity_passes_gpu.h)
+//          kViscosityPassStackBytes (viscosity/viscosity_passes_gpu.h), kVelocitySolveStackBytes
+//          (viscosity/velocity_solve_gpu.h), kJointSolveStackBytes (viscosity/solve_viscosity_and_pressure_gpu.h)
 // Used by: viscosity/viscosity_memory_estimate.cc, viscosity/viscosity_buffers.cc, the GPU test of the stack, and
 //          viscosity/viscosity_stack_gpu.cu, which defines the two calls
 // Read:    docs/method-paper/fluidity-method.typ <sec-memory-estimate>
@@ -28,6 +29,8 @@
 
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/viscosity/rate_points_gpu.h"
+#include "fluidity/viscosity/solve_viscosity_and_pressure_gpu.h"
+#include "fluidity/viscosity/velocity_solve_gpu.h"
 #include "fluidity/viscosity/viscosity_passes_gpu.h"
 
 namespace fluidity::viscosity {
@@ -37,6 +40,8 @@ namespace fluidity::viscosity {
 inline constexpr std::uint64_t kViscosityStackBytes = std::max({
     kRatePointStackBytes,
     kViscosityPassStackBytes,
+    kVelocitySolveStackBytes,
+    kJointSolveStackBytes,
 });
 
 // Raises the per-thread stack of the current GPU to at least bytes_per_thread (cudaDeviceSetLimit with

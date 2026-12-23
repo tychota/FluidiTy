@@ -23,6 +23,7 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/failure_mapping.h"
+#include "fluidity/viscosity/velocity_solve_device_steps.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_memory_estimate.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
@@ -312,6 +313,7 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
     arrays.input_solid_slip_length = taker.TakeBuffer<double>(settings.max_solids);
     arrays.input_ingredient_viscosity = taker.TakeBuffer<double>(settings.max_ingredients);
     arrays.status_record = taker.TakeBuffer<ViscosityStatusRecord>(1);
+    arrays.solve_control = taker.TakeBuffer<InnerSolveControl>(1);
   }
   arrays.sum_buffers = taker.TakeSumBuffers(block_count);
   arrays.order_buffers = taker.TakeOrderBuffers(coefficients > faces ? coefficients : faces);
@@ -329,6 +331,13 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
     );
     if (!written.has_value()) {
       return std::unexpected(ToViscosityFailure(written.error(), sizeof(ViscosityStatusRecord)));
+    }
+    // The control record starts as the defaults say, key included.
+    const InnerSolveControl start_control = {};
+    const std::expected<void, BufferError> control_written =
+        WriteBuffer<InnerSolveControl>(std::span<const InnerSolveControl>(&start_control, 1), arrays.solve_control);
+    if (!control_written.has_value()) {
+      return std::unexpected(ToViscosityFailure(control_written.error(), sizeof(InnerSolveControl)));
     }
   }
 

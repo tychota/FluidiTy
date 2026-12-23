@@ -57,7 +57,8 @@ namespace fluidity::viscosity {
 //   6 only when settings.run_on is RunOn::kGpu: the two work arrays of the GPU build, first point of cell and first
 //     coefficient of cell (cells + 1 entries, 4 bytes each); the GPU copies of the caller's spans: input solids
 //     (solids, sizeof(contact::Solid) = 200 bytes), input solid slip lengths (solids, 8) and input ingredient
-//     viscosities (ingredients, 8); then the status record (1, sizeof(ViscosityStatusRecord) = 40 bytes).
+//     viscosities (ingredients, 8); then the status record (1, sizeof(ViscosityStatusRecord) = 40 bytes) and the solve
+//     control record (1, sizeof(InnerSolveControl) = 160 bytes).
 //   7 the sum buffers and the order buffers of settings.run_on, one entry each: kGivenCount, bytes_each 1, given_count
 //     the bytes of ComputeSumBuffersSize at one value for each cell block and of ComputeOrderBuffersSize at one item
 //     for each coefficient or face place, whichever is more.

@@ -14,10 +14,19 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/viscosity/velocity_solve.h"
+#include "fluidity/viscosity/velocity_solve_device_steps.h"
+#include "fluidity/viscosity/velocity_solve_loop.h"
 #include "fluidity/viscosity/velocity_solve_steps.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscosity_pass_call.h"
 #include "fluidity/viscosity/viscosity_passes.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/viscosity/failure_mapping.h"
+#include "fluidity/viscosity/velocity_solve_gpu.h"
+#endif
 
 namespace fluidity::viscosity {
 namespace {
@@ -162,23 +171,24 @@ bool IsAnyRecordAliased(const ViscosityArrays& arrays, const RecordArrays& recor
   return is_material_pair_one || is_solid_pair_one || std::ranges::any_of(given, is_inside);
 }
 
-// Whether every array of the caller's records is on the CPU (a null array is).
-bool IsEveryRecordArrayOnTheCpu(const RecordArrays& records) {
-  const auto is_on_cpu = [](const Buffer<double>* array) {
-    return array == nullptr || array->run_on() == RunOn::kCpu;
+// Whether every array of the caller's records is on the processor `run_on` (a null array is).
+bool IsEveryRecordArrayOn(const RecordArrays& records, RunOn run_on) {
+  const auto is_on_run_on = [run_on](const Buffer<double>* array) {
+    return array == nullptr || array->run_on() == run_on;
   };
-  return is_on_cpu(records.material_face_momentum) && is_on_cpu(records.material_face_velocity)
-      && is_on_cpu(records.free_solid_momentum) && is_on_cpu(records.free_solid_motion);
+  return is_on_run_on(records.material_face_momentum) && is_on_run_on(records.material_face_velocity)
+      && is_on_run_on(records.free_solid_momentum) && is_on_run_on(records.free_solid_motion);
 }
 
-// The first problem with the inputs, in the order of Fails (step 1), else kNone. The face inertia values are checked
-// in step 2.
+// The first problem with the inputs, in the order of Fails (step 1), else kNone. Every array must be on the processor
+// `run_on`: the CPU for the CPU's solve, the GPU for the GPU's. The face inertia values are checked in step 2.
 ViscosityFailure CheckInputs(
     const ViscosityBuffers& buffers,
     const VelocitySolveSettings& settings,
     const grid::FaceValues<double>& momentum,
     const grid::FaceValues<double>& velocity,
-    const RecordArrays& records
+    const RecordArrays& records,
+    RunOn run_on
 ) {
   const ViscosityArrays& arrays = buffers.arrays();
   const std::array<const grid::FaceValues<double>*, 6> work_arrays = {
@@ -197,12 +207,12 @@ ViscosityFailure CheckInputs(
       || !is_solid_right || IsAnyRecordAliased(arrays, records)) {
     return BuildFailure(ViscosityError::kBadInput);
   }
-  bool is_every_array_on_the_cpu = buffers.run_on() == RunOn::kCpu && momentum.run_on() == RunOn::kCpu
-      && velocity.run_on() == RunOn::kCpu && IsEveryRecordArrayOnTheCpu(records);
+  bool is_every_array_on_run_on = buffers.run_on() == run_on && momentum.run_on() == run_on
+      && velocity.run_on() == run_on && IsEveryRecordArrayOn(records, run_on);
   for (const grid::FaceValues<double>* work_array : work_arrays) {
-    is_every_array_on_the_cpu = is_every_array_on_the_cpu && work_array->run_on() == RunOn::kCpu;
+    is_every_array_on_run_on = is_every_array_on_run_on && work_array->run_on() == run_on;
   }
-  if (!is_every_array_on_the_cpu) {
+  if (!is_every_array_on_run_on) {
     return BuildFailure(ViscosityError::kRunOnCallFailed);
   }
   if (buffers.rate_point_step_try() == 0) {
@@ -678,7 +688,7 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveWithOperator(
     const UnknownsOperator& apply_operator
 ) {
   // Step 1: the checks, in the order of Fails.
-  const ViscosityFailure problem = CheckInputs(buffers, settings, momentum, velocity, records);
+  const ViscosityFailure problem = CheckInputs(buffers, settings, momentum, velocity, records, RunOn::kCpu);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
@@ -744,6 +754,55 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveWithOperator(
     error_product = next_error_product;
   }
 }
+
+#if defined(FLUIDITY_HAS_GPU)
+
+// The solve of SolveVelocity on the GPU: checks the call as the CPU does (every array on the GPU), writes the control
+// record its start, starts the launches of ApplyInnerSolveLaunches, and reads the control record once, which waits for
+// the GPU. A failure the GPU found is the record's failure; else the report is the record's counts. The solve handles
+// the face unknowns alone: the rate points of GPU buffers hold no near material face and no free solid.
+std::expected<VelocitySolveReport, ViscosityFailure> SolveOnGpu(
+    ViscosityBuffers& buffers,
+    const VelocitySolveSettings& settings,
+    const grid::FaceValues<double>& momentum,
+    grid::FaceValues<double>& velocity,
+    const RecordArrays& records
+) {
+  const ViscosityFailure problem = CheckInputs(buffers, settings, momentum, velocity, records, RunOn::kGpu);
+  if (problem.error != ViscosityError::kNone) {
+    return std::unexpected(problem);
+  }
+  ViscosityArrays& arrays = buffers.arrays();
+  const InnerSolveControl start_control = {};
+  const std::expected<void, BufferError> start_written =
+      WriteBuffer<InnerSolveControl>(std::span<const InnerSolveControl>(&start_control, 1), arrays.solve_control);
+  if (!start_written.has_value()) {
+    return std::unexpected(ToViscosityFailure(start_written.error(), sizeof(InnerSolveControl)));
+  }
+  const InnerSolveState state =
+      BuildInnerSolveState(buffers, momentum, velocity, settings, arrays.solve_control.data());
+  GpuInnerSolveLaunches launches;
+  launches.state = &state;
+  const RunOnCallStatus launched = ApplyInnerSolveLaunches(launches, state);
+  if (launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToViscosityFailure(ToBufferError(launched), 0));
+  }
+  InnerSolveControl control;
+  const std::expected<void, BufferError> control_read =
+      ReadBuffer<InnerSolveControl>(arrays.solve_control, std::span<InnerSolveControl>(&control, 1));
+  if (!control_read.has_value()) {
+    return std::unexpected(ToViscosityFailure(control_read.error(), sizeof(InnerSolveControl)));
+  }
+  if (control.is_failed != 0) {
+    return std::unexpected(control.status.failure);
+  }
+  return VelocitySolveReport{
+      .iteration_count = control.velocity_iteration_count,
+      .largest_momentum_error = control.largest_momentum_error,
+  };
+}
+
+#endif  // defined(FLUIDITY_HAS_GPU)
 
 }  // namespace
 
@@ -859,7 +918,39 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveVelocity(
         output_free_solids
     );
   };
+#if defined(FLUIDITY_HAS_GPU)
+  if (buffers.run_on() == RunOn::kGpu) {
+    return SolveOnGpu(buffers, settings, momentum, velocity, records);
+  }
+#endif
   return SolveWithOperator(buffers, settings, momentum, velocity, records, apply_to_all);
+}
+
+InnerSolveState BuildInnerSolveState(
+    ViscosityBuffers& buffers,
+    const grid::FaceValues<double>& momentum,
+    grid::FaceValues<double>& velocity,
+    const VelocitySolveSettings& settings,
+    InnerSolveControl* control
+) {
+  ViscosityArrays& arrays = buffers.arrays();
+  InnerSolveState state;
+  state.control = control;
+  state.direction_call = BuildPassCall(buffers, arrays.direction.data(), arrays.operator_output.data());
+  state.velocity_call = BuildPassCall(buffers, velocity.data(), arrays.operator_output.data());
+  state.momentum = momentum.data();
+  state.velocity = velocity.data();
+  state.diagonal = arrays.velocity_diagonal.data();
+  state.error = arrays.error.data();
+  state.scaled_error = arrays.scaled_error.data();
+  state.direction = arrays.direction.data();
+  state.operator_output = arrays.operator_output.data();
+  state.partials = arrays.power_partials.data();
+  state.block_count = arrays.cell_viscosity.block_count();
+  state.face_place_count = state.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  state.max_iterations = settings.max_iterations;
+  state.tolerance = settings.tolerance;
+  return state;
 }
 
 }  // namespace fluidity::viscosity

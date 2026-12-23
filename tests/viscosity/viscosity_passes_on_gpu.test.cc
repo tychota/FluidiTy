@@ -398,6 +398,52 @@ TwoFailures ComputeFailures(const TwoProcessors& both, const std::vector<double>
   return failures;
 }
 
+// The power lost is the stored block partials summed by base's fixed tree, on both processors, so the GPU's partials
+// and total are the CPU's bytes: every partial word and the total word are compared, not a bound.
+TEST(ViscosityPasses, OnGpu_PowerLostIsTheCpuBits) {
+  const std::unique_ptr<TwoProcessors> both = BuildTwoProcessors(BuildChannel());
+  ASSERT_NE(both, nullptr);
+  const std::vector<double> velocity = BuildRandomValues({.count = both->face_place_count, .seed = 33});
+  const Computed cpu = ComputeOnCpu(*both, velocity);
+  const Computed gpu = ComputeOnGpu(*both, velocity);
+  ASSERT_FALSE(cpu.partials.empty());
+  ASSERT_EQ(gpu.partials.size(), cpu.partials.size());
+  for (std::size_t block = 0; block < cpu.partials.size(); ++block) {
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(gpu.partials[block]), std::bit_cast<std::uint64_t>(cpu.partials[block]))
+        << "block " << block;
+  }
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(gpu.total), std::bit_cast<std::uint64_t>(cpu.total));
+}
+
+// The power lost of a velocity that is NaN at a face a rate point reads is kNotFinite at the first such point, with the
+// same cell and magnitude class on the GPU as on the CPU.
+TEST(ViscosityPasses, OnGpuWithNotFiniteVelocity_IsTheCpuPowerFailure) {
+  const std::unique_ptr<TwoProcessors> both = BuildTwoProcessors(BuildChannel());
+  ASSERT_NE(both, nullptr);
+  const ViscosityBuffers& cpu_buffers = both->fixture->buffers();
+  const ViscosityArrays& arrays = cpu_buffers.arrays();
+  const std::int32_t last_point = cpu_buffers.rate_point_count() - 1;
+  const std::uint32_t face =
+      arrays.coefficients.data()[arrays.points.data()[last_point].first_coefficient].face_piece_index.value;
+  std::vector<double> velocity_values = BuildRandomValues({.count = both->face_place_count, .seed = 34});
+  velocity_values[face] = std::numeric_limits<double>::quiet_NaN();
+  std::optional<pressure::HeldFaceValues<double>> cpu_velocity =
+      pressure::BuildHeldFaceValues<double>(both->fixture->staggered_grid(), 0.0);
+  ASSERT_TRUE(cpu_velocity.has_value());
+  for (std::size_t place = 0; place < both->face_place_count; ++place) {
+    cpu_velocity->values.data()[place] = velocity_values[place];
+  }
+  ASSERT_TRUE(WriteFaceValues(velocity_values, both->gpu_arrays->velocity));
+  const std::expected<double, ViscosityFailure> on_cpu =
+      ComputePowerLostToViscosity(both->fixture->buffers(), cpu_velocity->values);
+  const std::expected<double, ViscosityFailure> on_gpu =
+      ComputePowerLostToViscosity(*both->mirror->buffers, both->gpu_arrays->velocity);
+  ASSERT_FALSE(on_cpu.has_value());
+  ASSERT_FALSE(on_gpu.has_value());
+  EXPECT_EQ(on_cpu.error().error, ViscosityError::kNotFinite);
+  CheckSameFailure(on_gpu.error(), on_cpu.error());
+}
+
 TEST(ViscosityPasses, OnGpuWithNotFiniteVelocity_IsTheCpuRateFailure) {
   // The face of the last point's first coefficient is NaN: the first point that reads it fails its rate, and the faces
   // it is listed for fail their momentum. The rate comes first, on both processors.
