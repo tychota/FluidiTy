@@ -1,0 +1,25 @@
+docs/glossary.md
+  s_3c9d154010e85d::t_b3393459289029 427
+src/fluidity/viscosity/testing/viscosity_scenes.cc
+  s_3c9d154010e85d::t_21b185ff7cf332 40,65-68,80-82,170-172,200,242-243,703-1111,1463-1526
+src/fluidity/viscosity/testing/viscosity_scenes.h
+  s_3c9d154010e85d::t_828523795fb3d5 31-32,287-365,425-436
+tests/viscosity/viscosity_scenes.test.cc
+  s_3c9d154010e85d::t_2a197ed31e8a32 26,30,192-285
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a1a8ec8930edb2143a8ac222dcc80ac507638414",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
