@@ -19,8 +19,9 @@
 //   failure key      the number whose smallest value names the first failure of a GPU call
 // Owns:    ViscosityBufferSettings, ComputeViscosityBufferBytes, ViscosityBuffers, ViscosityArrays, MaterialFaceWords,
 // BuildViscosityBuffers, kKeptDirectionCount,
-//          kSealedGasBlobVectors, the kBlob...Vector positions, kMaterialFaceVectors, kFreeSolidVectors,
-//          kFreeSolidBlockLength, kFreeSolidMotionValues, kSolidPointValues, kPushValues
+//          kSealedGasBlobVectors, the kBlob...Vector positions, kMaterialFaceVectors, kFreeSolidVectors, the
+//          kMaterial...Vector and kFreeSolid...Vector positions of the inner solve, kFreeSolidBlockLength,
+//          kFreeSolidMotionValues, kSolidPointValues, kPushValues
 // Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), RunOn (base/run_on.h), Buffer
 //          (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers (base/stable_order.h), CellValues and
 //          FaceValues (grid/grid_values.h), DeformationRatePoint and FaceCoefficient (viscosity/deformation_rate.h),
@@ -81,6 +82,19 @@ inline constexpr int kMaterialFaceVectors = 12;
 
 // Doubles of one free solid's vectors: 12 vectors of 6 (A27).
 inline constexpr int kFreeSolidVectors = 12 * 6;
+
+// Where the inner velocity solve keeps its vectors among the kMaterialFaceVectors of ViscosityArrays::
+// material_face_vectors, one value for each material face, and among the 12 of free_solid_vectors, six for each free
+// solid. The others are for the joint solve. A free solid's diagonal is its 6 x 6 factor, in free_solid_factors.
+inline constexpr int kMaterialDiagonalVector = 0;  // Face mass plus the squared stored coefficients, kg.
+inline constexpr int kMaterialErrorVector = 1;
+inline constexpr int kMaterialScaledErrorVector = 2;
+inline constexpr int kMaterialDirectionVector = 3;
+inline constexpr int kMaterialOperatorOutputVector = 4;
+inline constexpr int kFreeSolidErrorVector = 0;
+inline constexpr int kFreeSolidScaledErrorVector = 1;
+inline constexpr int kFreeSolidDirectionVector = 2;
+inline constexpr int kFreeSolidOperatorOutputVector = 3;
 
 // Doubles of one free solid's 6 x 6 block, and of its factor (A27).
 inline constexpr int kFreeSolidBlockLength = 36;
@@ -178,15 +192,17 @@ struct ViscosityArrays {
   // kSealedGasBlobVectors arrays, one for each vector, each of max_sealed_gas_blobs values with blob b at b. Array v is
   // the vector named by the kBlob...Vector constants above. Each is a whole Buffer, as pressure's blob forms take.
   std::vector<Buffer<double>> sealed_gas_blob_vectors;
-  // kMaterialFaceVectors per material face: vector v (below kMaterialFaceVectors) of face f is at f x
-  // kMaterialFaceVectors + v.
+  // kMaterialFaceVectors vectors, one after the other, of one value for each material face (material_face_count(), not
+  // the limit): vector v (below kMaterialFaceVectors) of face f is at v x material_face_count() + f. So a vector is one
+  // run of the size that ComputeMomentumFromVelocityOnValues takes.
   Buffer<double> material_face_vectors;
   Buffer<MaterialFaceWords> material_face_words;  // One per material face: face f at f.
   // m/s along +axis, one per material face: face f at f. The velocity before pressure BuildRatePoints was given, which
   // ComputePowerLostToViscosity reads for an empty span.
   Buffer<double> material_face_velocity_before_pressure;
-  // kFreeSolidVectors per free solid: component k (below 6) of vector v (below 12) of free solid s is at s x
-  // kFreeSolidVectors + 6 v + k.
+  // 12 vectors, one after the other, of six values for each free solid (free_solid_count(), not the limit): value k
+  // (below 6) of vector v (below 12) of free solid s is at ((v x free_solid_count() + s) x 6) + k. So a vector is one
+  // run of the size that ComputeMomentumFromVelocityOnValues takes.
   Buffer<double> free_solid_vectors;
   // kFreeSolidBlockLength per free solid, the 6 x 6 block (and its factor) by matrix row: the entry in matrix row r and
   // column c of free solid s is at s x kFreeSolidBlockLength + 6 r + c.

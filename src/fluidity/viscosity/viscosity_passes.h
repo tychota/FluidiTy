@@ -34,7 +34,8 @@
 //   scaled rate   the sum of stored coefficient x face velocity of one rate point, sqrt(step duration x weight) times
 //                 the plain rate without the part from known velocities (viscosity/viscosity_pass_steps.h)
 //   given face    a face with face inertia 0: it is not solved, and the operator gives it momentum 0
-// Owns:    ComputeScaledPointRates, ComputeMomentumFromVelocity, ComputePowerLostToViscosity
+// Owns:    ComputeScaledPointRates, ComputeMomentumFromVelocity, ComputeMomentumFromVelocityOnValues,
+//          ComputePowerLostToViscosity
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), FaceValues (grid/grid_values.h),
 //          ViscosityBuffers (viscosity/viscosity_buffers.h), ViscosityFailure (viscosity/viscosity_error.h)
 // Implementation uses: the steps of viscosity/viscosity_pass_steps.h, ComputeTreeSum (base/ordered_sums.h) and, in a
@@ -136,6 +137,26 @@ std::expected<void, ViscosityFailure> ComputeMomentumFromVelocity(
     grid::FaceValues<double>& momentum,
     Buffer<double>* material_face_momentum,
     Buffer<double>* free_solid_momentum
+);
+
+// The form of ComputeMomentumFromVelocity over plain arrays of values in place of Buffers: the same two passes, the
+// same numbers in the same order, and the same failures. The velocity solve gives it parts of the buffers' working
+// vectors, which are not Buffers of the size the rate points hold.
+//
+// Method, Units, Order and Fails: as ComputeMomentumFromVelocity, with a span for each Buffer. A span is right when its
+//   size is the number of values the rate points hold for its kind: 0 when they hold none of the kind (an empty span
+//   stands for the null Buffer), else one value for each material face and six for each free solid. A span of the wrong
+//   size is kBadInput, as is an output span that starts where its input span starts.
+// Requires: as ComputeMomentumFromVelocity; the spans are on the CPU, and no output span overlaps an input span except
+//   by starting at the same address (which is kBadInput).
+std::expected<void, ViscosityFailure> ComputeMomentumFromVelocityOnValues(
+    ViscosityBuffers& buffers,
+    const grid::FaceValues<double>& velocity,
+    std::span<const double> material_face_velocity,
+    std::span<const double> free_solid_motion,
+    grid::FaceValues<double>& momentum,
+    std::span<double> material_face_momentum,
+    std::span<double> free_solid_momentum
 );
 
 // Computes the power lost to viscosity at `velocity`: the sum over the rate points of weight x (E u + g)^2, in W.

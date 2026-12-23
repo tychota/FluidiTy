@@ -1,11 +1,13 @@
 // Proves that the shared header viscosity/velocity_solve_steps.h compiles as GPU code: label no_gpu.
 //
-// The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler generate GPU
+// The GPU functions below are never launched. Compiling it in the CUDA container makes the CUDA compiler generate GPU
 // code for each step of the conjugate gradient solve: the diagonal of a face, its scaled error, the partial of a dot
-// product over a cell block, the dot product over the blocks and the next direction of a face. The CUDA compiler
-// generates GPU code for a shared function only where GPU code uses it, so each function is used here once. A shared
-// header that includes a CPU-only header fails to compile in the CUDA container. That compile is the proof; the test
-// only takes the function's address, which needs no GPU.
+// product over a cell block, the dot product over the blocks, the next direction of a face, and the steps of a free
+// solid's 6 x 6 block (an entry, the symmetry check, the factor, the solve with the factor, and the dot products over
+// the material faces and over the free solids). The CUDA compiler generates GPU code for a shared function only where
+// GPU code uses it, so each function is used here once. A shared header that includes a CPU-only header fails to
+// compile in the CUDA container. That compile is the proof; the tests only take the functions' addresses, which needs
+// no GPU.
 
 #include <gtest/gtest.h>
 
@@ -29,6 +31,30 @@ __global__ void ComputeWithEverySharedSolveStep(const RatePointUse* uses, const 
 
 TEST(ComputeWithEverySharedSolveStep, BuiltForTheGpu_HasAnAddress) {
   const auto function_address = &ComputeWithEverySharedSolveStep;
+  EXPECT_NE(function_address, nullptr);
+}
+
+// Runs the entry of a free solid's block, the symmetry check of a block, its factor, the solve with the factor and the
+// dot products over the material faces and the free solids, and writes a number that depends on each to `output`.
+// `values` holds at least 72 numbers.
+__global__ void ComputeWithEverySharedSolidBlockStep(
+    SolidPointCoefficients points,
+    const double* values,
+    double* factor,
+    double* output
+) {
+  output[0] = ComputeFreeSolidBlockEntry(points, 1, values[0], 0, 1);
+  output[1] = ComputeIsBlockSymmetric(values) ? 1.0 : 0.0;
+  double failed_pivot = 0.0;
+  output[2] = static_cast<double>(ComputeFreeSolidFactor(values, factor, &failed_pivot));
+  output[3] = failed_pivot;
+  ApplyFreeSolidFactor(factor, values + 36, output + 4);
+  output[10] = ComputeMaterialFaceDot(values, values + 36, 3);
+  output[11] = ComputeFreeSolidDot(values, values + 36, 2);
+}
+
+TEST(ComputeWithEverySharedSolidBlockStep, BuiltForTheGpu_HasAnAddress) {
+  const auto function_address = &ComputeWithEverySharedSolidBlockStep;
   EXPECT_NE(function_address, nullptr);
 }
 

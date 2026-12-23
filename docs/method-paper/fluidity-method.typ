@@ -5687,12 +5687,20 @@ velocity for a pressure that is given. With the pressure fixed, the first equati
 $K bold(u) = bold(f)$ with $K = M + Delta t thin E^T W E$. It is symmetric and positive definite on the solved faces,
 since $M$ is positive and $E^T W E$ is a sum of positive weights times squares. The inner loop solves it by the
 conjugate gradient method of @sec-pressure-solve, helped only by the diagonal of $K$: the `face_inertia` of a face plus
-the sum of the squares of its stored coefficients. One use of $K$ is two gathers over the lists of
+the sum of the squares of its stored coefficients. The unknowns are the velocities $bold(u)$ of the solved faces, the
+velocities $bold(w)$ of the near material faces and the six numbers $bold(xi)$ of each free solid
+(@sec-viscosity-coupled). A near face is scaled like a face, by its face mass plus the squares of its stored
+coefficients. A free solid is scaled by the inverse of its whole $6 times 6$ block of $K$, its mass block plus the sum,
+over the rate points that store it, of $R_p R_p^T$ ($R_p$ the six stored coefficients of the point), factored once
+by Cholesky: the stick at a point off the solid's origin couples its force and its torque, so the diagonal of the block
+would leave that coupling to the iteration. The mass block comes from the caller, so it is checked to be symmetric and
+positive definite. One use of $K$ is two gathers over the lists of
 @sec-viscosity-rate-points. The *point pass* gives each rate point its rate, the sum of its stored coefficients times
 the velocities of its faces, in face order. The *face pass* gives each face its `face_inertia` times its velocity plus,
 over the rate points of its list in rate point order, the stored coefficient times the rate of the point. No thread adds
 into the output of another, so no floating-point atomic is used. Every dot product is one partial sum for each cell
-block and then `math::TreeSum` over the blocks in block order (@sec-fixed-order-sums). The inner loop stops when the
+block and then `math::TreeSum` over the blocks in block order (@sec-fixed-order-sums); the near face part and the free
+solid part, each by `math::TreeSum`, are added to it once, in that order. The inner loop stops when the
 largest error is at most `velocity_solve.tolerance` (1e-10) times the largest entry of the momentum; it then recomputes
 the true error from the operator and accepts only if that also passes, else it goes on with a fresh direction. It fails
 with `kVelocitySolveDidNotConverge` when its iterations are used up (256 by default).

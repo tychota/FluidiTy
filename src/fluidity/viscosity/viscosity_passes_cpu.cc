@@ -309,7 +309,7 @@ namespace {
 ViscosityFailure ApplyMaterialFaceMomentum(
     const ViscosityBuffers& buffers,
     const ViscosityPassCall& call,
-    Buffer<double>& material_face_momentum
+    double* material_face_momentum
 ) {
   const ViscosityArrays& arrays = buffers.arrays();
   for (std::int32_t face = 0; face < buffers.material_face_count(); ++face) {
@@ -325,7 +325,7 @@ ViscosityFailure ApplyMaterialFaceMomentum(
         use_count,
         call.point_rate
     );
-    material_face_momentum.data()[face] = momentum;
+    material_face_momentum[face] = momentum;
     if (!math::IsFinite(momentum)) {
       ViscosityFailure failure = BuildFailure(ViscosityError::kNotFinite);
       failure.face_piece_index = {.value = static_cast<std::uint32_t>(words.first_word & 0xFFFFFFFFU)};
@@ -340,16 +340,12 @@ ViscosityFailure ApplyMaterialFaceMomentum(
 // order and the matrix rows ascending (so the first momentum that is not finite is the one of the smallest
 // ComputeFreeSolidMomentumFailureKey). Gives that failure, its magnitude the momentum (a free solid has no place to
 // name), else none.
-ViscosityFailure ApplyFreeSolidMomentum(
-    const ViscosityBuffers& buffers,
-    const ViscosityPassCall& call,
-    Buffer<double>& free_solid_momentum
-) {
+ViscosityFailure
+ApplyFreeSolidMomentum(const ViscosityBuffers& buffers, const ViscosityPassCall& call, double* free_solid_momentum) {
   for (std::int32_t free_solid = 0; free_solid < buffers.free_solid_count(); ++free_solid) {
     for (int matrix_row = 0; matrix_row < 6; ++matrix_row) {
       const double value = ComputeFreeSolidMomentum(call, static_cast<std::uint32_t>(free_solid), matrix_row);
-      free_solid_momentum.data()[(static_cast<std::size_t>(free_solid) * 6) + static_cast<std::size_t>(matrix_row)] =
-          value;
+      free_solid_momentum[(static_cast<std::size_t>(free_solid) * 6) + static_cast<std::size_t>(matrix_row)] = value;
       if (!math::IsFinite(value)) {
         ViscosityFailure failure = BuildFailure(ViscosityError::kNotFinite);
         failure.magnitude = value;
@@ -360,27 +356,43 @@ ViscosityFailure ApplyFreeSolidMomentum(
   return {};
 }
 
+// The values of a Buffer as a span, empty for a null Buffer.
+std::span<const double> ToConstValues(const Buffer<double>* array) {
+  return array == nullptr ? std::span<const double>() : std::span<const double>(array->data(), array->size());
+}
+std::span<double> ToValues(Buffer<double>* array) {
+  return array == nullptr ? std::span<double>() : std::span<double>(array->data(), array->size());
+}
+
+// Whether `value_count` values are as the rate points need them: none when they hold `count` of none, else exactly
+// `count` x `values_per_entry`.
+bool IsRecordSpanRight(std::size_t value_count, std::int32_t count, std::size_t values_per_entry) {
+  return value_count == static_cast<std::size_t>(count) * values_per_entry;
+}
+
 }  // namespace
 
-std::expected<void, ViscosityFailure> ComputeMomentumFromVelocity(
+std::expected<void, ViscosityFailure> ComputeMomentumFromVelocityOnValues(
     ViscosityBuffers& buffers,
     const grid::FaceValues<double>& velocity,
-    const Buffer<double>* material_face_velocity,
-    const Buffer<double>* free_solid_motion,
+    std::span<const double> material_face_velocity,
+    std::span<const double> free_solid_motion,
     grid::FaceValues<double>& momentum,
-    Buffer<double>* material_face_momentum,
-    Buffer<double>* free_solid_momentum
+    std::span<double> material_face_momentum,
+    std::span<double> free_solid_momentum
 ) {
   // Step 1: the checks, in the order of Fails. The output is one array of its own: the face pass reads the velocity
   // and the face inertia after the point pass, so neither may be overwritten.
-  const bool is_record_input_wrong =
-      CheckRecordArrays(buffers, material_face_velocity, free_solid_motion).error != ViscosityError::kNone;
-  const bool is_record_output_wrong =
-      CheckRecordArrays(buffers, material_face_momentum, free_solid_momentum).error != ViscosityError::kNone;
+  const std::int32_t material_count = buffers.material_face_count();
+  const std::int32_t free_count = buffers.free_solid_count();
+  const bool is_record_input_wrong = !IsRecordSpanRight(material_face_velocity.size(), material_count, 1)
+      || !IsRecordSpanRight(free_solid_motion.size(), free_count, 6);
+  const bool is_record_output_wrong = !IsRecordSpanRight(material_face_momentum.size(), material_count, 1)
+      || !IsRecordSpanRight(free_solid_momentum.size(), free_count, 6);
   // A material or solid output that shares memory with its input would be read after it was written.
   const bool is_record_output_aliased =
-      (material_face_momentum != nullptr && material_face_momentum == material_face_velocity)
-      || (free_solid_momentum != nullptr && free_solid_momentum == free_solid_motion);
+      (!material_face_momentum.empty() && material_face_momentum.data() == material_face_velocity.data())
+      || (!free_solid_momentum.empty() && free_solid_momentum.data() == free_solid_motion.data());
   // Two unbound arrays both hold null: that is a grid version problem, found by the checks below, not an alias.
   const bool is_momentum_aliased = momentum.data() != nullptr
       && (momentum.data() == velocity.data() || momentum.data() == buffers.arrays().face_inertia.data());
@@ -399,27 +411,56 @@ std::expected<void, ViscosityFailure> ComputeMomentumFromVelocity(
 
   // Steps 2 and 3: the point pass, then the face pass, then the material faces and the free solids.
   const RecordValues records = {
-      .material_face_velocity = material_face_velocity == nullptr ? nullptr : material_face_velocity->data(),
-      .free_solid_motion = free_solid_motion == nullptr ? nullptr : free_solid_motion->data(),
+      .material_face_velocity = material_face_velocity.empty() ? nullptr : material_face_velocity.data(),
+      .free_solid_motion = free_solid_motion.empty() ? nullptr : free_solid_motion.data(),
   };
   const ViscosityPassCall call = BuildPassCall(buffers, velocity.data(), momentum.data(), records);
   problem = ApplyPasses(buffers, call, true);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
-  if (material_face_momentum != nullptr) {
-    problem = ApplyMaterialFaceMomentum(buffers, call, *material_face_momentum);
+  if (!material_face_momentum.empty()) {
+    problem = ApplyMaterialFaceMomentum(buffers, call, material_face_momentum.data());
     if (problem.error != ViscosityError::kNone) {
       return std::unexpected(problem);
     }
   }
-  if (free_solid_momentum != nullptr) {
-    problem = ApplyFreeSolidMomentum(buffers, call, *free_solid_momentum);
+  if (!free_solid_momentum.empty()) {
+    problem = ApplyFreeSolidMomentum(buffers, call, free_solid_momentum.data());
     if (problem.error != ViscosityError::kNone) {
       return std::unexpected(problem);
     }
   }
   return {};
+}
+
+std::expected<void, ViscosityFailure> ComputeMomentumFromVelocity(
+    ViscosityBuffers& buffers,
+    const grid::FaceValues<double>& velocity,
+    const Buffer<double>* material_face_velocity,
+    const Buffer<double>* free_solid_motion,
+    grid::FaceValues<double>& momentum,
+    Buffer<double>* material_face_momentum,
+    Buffer<double>* free_solid_momentum
+) {
+  // A null Buffer is right only where the rate points hold none: the spans below cannot tell a null Buffer from an
+  // empty one.
+  const bool is_record_input_wrong =
+      CheckRecordArrays(buffers, material_face_velocity, free_solid_motion).error != ViscosityError::kNone;
+  const bool is_record_output_wrong =
+      CheckRecordArrays(buffers, material_face_momentum, free_solid_momentum).error != ViscosityError::kNone;
+  if (is_record_input_wrong || is_record_output_wrong) {
+    return std::unexpected(BuildFailure(ViscosityError::kBadInput));
+  }
+  return ComputeMomentumFromVelocityOnValues(
+      buffers,
+      velocity,
+      ToConstValues(material_face_velocity),
+      ToConstValues(free_solid_motion),
+      momentum,
+      ToValues(material_face_momentum),
+      ToValues(free_solid_momentum)
+  );
 }
 
 std::expected<double, ViscosityFailure> ComputePowerLostToViscosity(

@@ -130,6 +130,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  operator_with_solids_functional_test
+  SOURCES
+  operator_with_solids.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
   rate_points_steps_in_every_thread_order_functional_test
   SOURCES
   rate_points_steps_in_every_thread_order.test.cc

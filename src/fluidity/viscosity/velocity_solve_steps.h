@@ -1,6 +1,7 @@
 // The per-item steps of the conjugate gradient solve of the viscous velocity: the diagonal of one face, its scaled
-// error, the partial of a dot product over one cell block, and the next direction of one face, shared by the CPU and
-// the GPU.
+// error, the partial of a dot product over one cell block, the next direction of one face, and the steps of the free
+// solids' 6 x 6 blocks (an entry, the factor, the solve with the factor and the dot product), shared by the CPU and the
+// GPU.
 //
 // Purpose: give the CPU solve (viscosity/velocity_solve_cpu.cc) and the GPU solve that is to follow one function for
 //   each item, so both add the same numbers in the same order.
@@ -19,6 +20,14 @@
 //   error 54 its scaled error is 2.
 //   Precision: the products and sums are rounded one by one (no fused multiply-add), so the order is part of the
 //   result.
+//   A near material face is one more unknown with its own diagonal (its face mass plus the squared stored coefficients
+//   of its uses), scaled like a face. A free solid is six unknowns whose block of the operator is a 6 x 6 matrix: its
+//   mass block plus, over the rate points that store it, the outer product of the stored R with itself. The solve
+//   scales the solid's error by the inverse of that whole block, not by its diagonal: the block is factored once (L
+//   L^T, Cholesky) and each scaled error is two substitutions, so the solid's six unknowns, which the torque arm
+//   couples strongly, are solved exactly by the scaling. Example: a block {2, 1; 1, 2} (2 x 2 for short) has the error
+//   {3, 0} scaled to {2, -1}, where its diagonal gives {1.5, 0}. A dot product adds, once and in this order, the
+//   cell part, the material face part and the free solid part, each by math::TreeSum.
 //
 // Words:
 //   diagonal      kg, the face inertia plus the sum of the squares of the stored coefficients of the face's uses; the
@@ -28,8 +37,10 @@
 //   direction     the search direction of the conjugate gradient method, in m/s
 //   given face    a face with face inertia 0: it is not solved, and its diagonal, error and direction are 0
 // Owns:    ComputeDiagonalOfFace, ComputeScaledErrorOfFace, ComputeDotOfBlock, DotPartialOfBlock, ComputeDot,
-//          ComputeNextDirectionOfFace
-// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::TreeSumOf (base/tree_sum.h), RatePointUse
+//          ComputeNextDirectionOfFace, SolidPointCoefficients, ComputeFreeSolidBlockEntry, ComputeIsBlockSymmetric,
+//          ComputeFreeSolidFactor, ApplyFreeSolidFactor, ComputeMaterialFaceDot, ComputeFreeSolidDot
+// Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::TreeSumOf (base/tree_sum.h), math::IsFinite and
+//          math::Sqrt (base/scalar_math.h), RatePointUse
 //          (viscosity/deformation_rate.h), kFacePlacesPerBlock (grid/grid_ids.h)
 // Used by: the viscous velocity solve (viscosity/velocity_solve_cpu.cc) and the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-solve>
@@ -40,6 +51,7 @@
 #include <cstdint>
 
 #include "fluidity/base/cpu_and_gpu.h"
+#include "fluidity/base/scalar_math.h"
 #include "fluidity/base/tree_sum.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/viscosity/deformation_rate.h"
@@ -133,6 +145,162 @@ FLUIDITY_CPU_AND_GPU inline double
 ComputeNextDirectionOfFace(double scaled_error, double conjugacy_coefficient, double direction) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
   return scaled_error + (conjugacy_coefficient * direction);
+}
+
+// The rate points' stored solid coefficients that the 6 x 6 block of a free solid sums over: plain pointers, as the
+// passes read them (ViscosityPassCall).
+struct SolidPointCoefficients {
+  const std::int32_t* solid_index_of_point = nullptr;  // One per rate point: the stored solid_entry, or -1.
+  const double* coefficients = nullptr;  // Six per rate point: R, scaled by sqrt(step duration x weight).
+  const std::uint32_t* first_point_of_block = nullptr;  // block_count + 1 entries, non-decreasing.
+  std::uint32_t block_count = 0;
+};
+
+// Computes the entry in matrix row `matrix_row` and column `column` of a free solid's block of the operator: its mass
+// block entry plus, over the cell blocks by math::TreeSum, the partial of the block: the rate points of the cell block
+// that store the solid `solid_entry`, in ascending point order, of the stored R in the matrix row times the stored R in
+// the column, one running sum from +0.0. This is the entry that the face pass of ComputeMomentumFromVelocity applies,
+// summed the same way (mass part, then the tree over the blocks), so the block is the operator's own.
+//
+// Units: kg for matrix rows and columns 0 to 2 together, kg m for a mix, kg m2 for 3 to 5 together.
+// Example: a solid of mass entry 2 whose two points store R = {1, 0, 0, 0, 0, 0} and {1, 2, 0, 0, 0, 0}, both in one
+//   cell block, has the entry (0, 0) 2 + (1 + 1) = 4 and the entry (0, 1) 0 + (0 + 2) = 2.
+// Requires: `points` as its comments say; matrix_row and column below 6. Nothing is written.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the mass entry, the matrix row and the column are different quantities that the call sites name.
+FLUIDITY_CPU_AND_GPU inline double ComputeFreeSolidBlockEntry(
+    const SolidPointCoefficients& points,
+    std::int32_t solid_entry,
+    double mass_entry,
+    int matrix_row,
+    int column
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const double point_part =
+      math::TreeSumOf(points.block_count, [&points, solid_entry, matrix_row, column](std::size_t block) {
+        double block_partial = 0.0;
+        for (std::uint32_t point = points.first_point_of_block[block]; point < points.first_point_of_block[block + 1];
+             ++point) {
+          if (points.solid_index_of_point[point] == solid_entry) {
+            const double* point_coefficients = points.coefficients + (std::uint64_t{point} * 6U);
+            block_partial += point_coefficients[matrix_row] * point_coefficients[column];
+          }
+        }
+        return block_partial;
+      });
+  return mass_entry + point_part;
+}
+
+// Says whether a 6 x 6 block, by matrix row (entry in matrix row r and column c at 6 r + c), is symmetric to the bit:
+// every entry equals its mirror. A NaN is not equal to itself, so it is not symmetric.
+FLUIDITY_CPU_AND_GPU inline bool ComputeIsBlockSymmetric(const double* block) {
+  for (int matrix_row = 0; matrix_row < 6; ++matrix_row) {
+    for (int column = matrix_row + 1; column < 6; ++column) {
+      if (!(block[(6 * matrix_row) + column] == block[(6 * column) + matrix_row])) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Computes the lower Cholesky factor L of the symmetric 6 x 6 block `block` (L L^T = block) into `factor`, both by
+// matrix row, entries above the diagonal 0. Reads the lower triangle of the block only.
+//
+// Method: matrix row by matrix row, the entry (i, j) of L is (block(i, j) minus the sum over k below j of L(i, k) L(j,
+// k), the sum
+//   taken in ascending k from the block entry) over L(j, j); the diagonal entry is the square root of what is left.
+//   Each product and each difference is rounded one by one.
+// Example: {4, 2; 2, 5} (2 x 2 for short) has the factor {2, 0; 1, 2}.
+// Returns: -1 when every pivot, the number under a square root, is finite and above 0; else the matrix row of the first
+//   one that is not (the pivot is written to `failed_pivot`, which is left alone on success). The factor holds
+//   unspecified values from that matrix row on.
+// Requires: `block` and `factor` hold 36 numbers and do not overlap; `failed_pivot` is a valid address.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the block and the factor are different arrays that the call sites name.
+FLUIDITY_CPU_AND_GPU inline int ComputeFreeSolidFactor(const double* block, double* factor, double* failed_pivot) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  for (int matrix_row = 0; matrix_row < 6; ++matrix_row) {
+    for (int column = 0; column <= matrix_row; ++column) {
+      double remainder = block[(6 * matrix_row) + column];
+      for (int inner = 0; inner < column; ++inner) {
+        remainder -= factor[(6 * matrix_row) + inner] * factor[(6 * column) + inner];
+      }
+      if (column == matrix_row) {
+        if (!math::IsFinite(remainder) || !(remainder > 0.0)) {
+          *failed_pivot = remainder;
+          return matrix_row;
+        }
+        factor[(6 * matrix_row) + column] = math::Sqrt(remainder);
+      } else {
+        factor[(6 * matrix_row) + column] = remainder / factor[(6 * column) + column];
+      }
+    }
+    for (int column = matrix_row + 1; column < 6; ++column) {
+      factor[(6 * matrix_row) + column] = 0.0;
+    }
+  }
+  return -1;
+}
+
+// Computes the scaled error of one free solid: the error times the inverse of the whole 6 x 6 block, by the two
+// substitutions of the factor: L y = error, then L^T scaled_error = y, each in ascending (descending) matrix row with
+// each sum taken from the right-hand side in ascending k, rounded one by one.
+//
+// Example: with the factor {2, 0; 1, 2} of {4, 2; 2, 5} (2 x 2 for short) the error {2, 9} gives y = {1, 4} and the
+//   scaled error {-0.5, 2}: the block times it is {2, 9}. The diagonal alone would give {0.5, 1.8}.
+// Requires: `factor` holds the 36 numbers of ComputeFreeSolidFactor; `error` and `scaled_error` hold 6 numbers each and
+//   do not overlap. Writes the six numbers of `scaled_error`.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the factor and the error are different arrays that the call sites name.
+FLUIDITY_CPU_AND_GPU inline void ApplyFreeSolidFactor(const double* factor, const double* error, double* scaled_error) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  for (int matrix_row = 0; matrix_row < 6; ++matrix_row) {
+    double remainder = error[matrix_row];
+    for (int inner = 0; inner < matrix_row; ++inner) {
+      remainder -= factor[(6 * matrix_row) + inner] * scaled_error[inner];
+    }
+    scaled_error[matrix_row] = remainder / factor[(6 * matrix_row) + matrix_row];
+  }
+  for (int matrix_row = 5; matrix_row >= 0; --matrix_row) {
+    double remainder = scaled_error[matrix_row];
+    for (int inner = matrix_row + 1; inner < 6; ++inner) {
+      remainder -= factor[(6 * inner) + matrix_row] * scaled_error[inner];
+    }
+    scaled_error[matrix_row] = remainder / factor[(6 * matrix_row) + matrix_row];
+  }
+}
+
+// Computes the dot product of `first` and `second` over the `material_face_count` near material faces: math::TreeSum
+// of the products, face by face in index order.
+//
+// Requires: `first` and `second` hold material_face_count numbers. Nothing is written.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a dot product is symmetric, so the two arrays may be given in either order.
+FLUIDITY_CPU_AND_GPU inline double
+ComputeMaterialFaceDot(const double* first, const double* second, std::uint32_t material_face_count) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  return math::TreeSumOf(material_face_count, [first, second](std::size_t face) {
+    return first[face] * second[face];
+  });
+}
+
+// Computes the dot product of `first` and `second` over the `free_solid_count` free solids, six numbers each:
+// math::TreeSum over the solids in index order of the solid's six products, added in ascending order from +0.0.
+//
+// Requires: `first` and `second` hold 6 x free_solid_count numbers. Nothing is written.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: a dot product is symmetric, so the two arrays may be given in either order.
+FLUIDITY_CPU_AND_GPU inline double
+ComputeFreeSolidDot(const double* first, const double* second, std::uint32_t free_solid_count) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  return math::TreeSumOf(free_solid_count, [first, second](std::size_t free_solid) {
+    double solid_dot = 0.0;
+    for (std::size_t value = 6 * free_solid; value < 6 * (free_solid + 1); ++value) {
+      solid_dot += first[value] * second[value];
+    }
+    return solid_dot;
+  });
 }
 
 }  // namespace fluidity::viscosity

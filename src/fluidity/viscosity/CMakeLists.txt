@@ -222,6 +222,13 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  viscosity_velocity_solve_solids_test
+  SOURCES velocity_solve.solids.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
   viscosity_solve_viscosity_and_pressure_test
   SOURCES solve_viscosity_and_pressure.test.cc
   LABEL cpu
