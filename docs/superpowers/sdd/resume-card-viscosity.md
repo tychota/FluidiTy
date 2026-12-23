@@ -68,6 +68,14 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   Tasks 23 and 30; Ruling 113 applies it to Task 32. Owner: accept the size, or change the scenes' ends.
 - Task 30 (C1): a rate point stores the lowest-index solid with a nonzero coefficient (a +infinity side is read
   by no point); a Plan decision outside the touch list, in a shared header.
+- Ruling 115 (supersedes Ruling 90's owner item): a free solid's closed pieces and a near face's blocked part are
+  now columns in E (solved), not a source at the motion before pressure; the lag made the drag stop growing with mu.
+  Pieces only partly covered by a free solid still lag (D5 step 2 as amended): owner item.
+- Ruling 116: pressure's push on a free solid gives buoyancy (n+1)/n rho g V for a solid n cells deep (50% high at
+  2 cells, 12.5% at 8); tests derive their expected values from it. Pressure is closed: owner item.
+- Ruling 118: at a corner edge line where two stick solids meet, A60 stores one solid and folds the other at its
+  known velocity, so the other's force there is lost (the sheared plate reads 15/16); for a free solid it lags.
+- Ruling 113: free-slip x ends spoil 1D profiles within about 3 cells; several design sizes miss (Tasks 31, 32).
 
 ## Rules that are easy to get wrong
 
@@ -189,3 +197,8 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   checks to 21 pass (21 is the group check of Tasks 26-30). Task 32 (solids in syrup, force on solids) implementer
   running, BASE 13b741af; first commit Task 31 minors. Carry file: Tasks 34, 35, 38. As-built lines grow in the
   ledger (C1 storing rule, M11 unpinnable, decay test stop rules). Rulings to 113.
+- 2026-12-23 (session 3, handover 14): Tasks 0-32 complete (32: 13b741af..c9bd4e3b, including the Ruling 115
+  rule change 9ab0d8e3..3a0eb5df, reviewed apart, and 1 fix round each). HEAD c9bd4e3b, LOCAL, NOT PUSHED. CUDA
+  checks to 23 pass. Task 33 (errors and cancel) implementer running, BASE c9bd4e3b. Carry file: Tasks 34, 35
+  (incl. the GPU failure scratch size, Ruling 117), 38. For the final review: free-solid drag magnitude is checked
+  by ratios only. Rulings to 118.
