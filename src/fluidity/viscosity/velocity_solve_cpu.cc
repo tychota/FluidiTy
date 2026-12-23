@@ -703,7 +703,9 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveWithOperator(
 
   // Step 4: the iterations. The recurrence carries the error (error minus step x K direction); once it is at the limit,
   // or at the last iteration, the true error is computed from K x and decides.
-  for (int iteration_count = 1; iteration_count <= settings.max_iterations; ++iteration_count) {
+  // The loop has no bound of its own: iteration max_iterations (at least 1, checked in step 1) always computes the true
+  // error and returns, accepted or not converged, so no iteration above it starts.
+  for (int iteration_count = 1;; ++iteration_count) {
     const std::expected<double, ViscosityFailure> largest_running_error =
         ApplyIteration(solve, arrays, apply_operator, error_product);
     if (!largest_running_error.has_value()) {
@@ -741,8 +743,6 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveWithOperator(
     }
     error_product = next_error_product;
   }
-  // The loop ends by a return at its last iteration; nothing else reaches here.
-  return std::unexpected(BuildFailure(ViscosityError::kInternalFault));
 }
 
 }  // namespace

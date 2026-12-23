@@ -613,6 +613,36 @@ TEST(ApplySolidTerm, ThirdDistinctSolid_MakesTheSetOverFull) {
   EXPECT_EQ(terms.count, 2);
 }
 
+// A set that is over full says so for a third distinct solid in each order of arrival, whichever two solids it holds
+// first, and keeps the two held terms as they were: the lost third term is not mixed into either, so the caller that
+// fails the point with kInternalFault never reads a changed one. This is the state behind the kInternalFault sites of
+// the edge point (BuildEdgeShearPoint) and of the fitted point, which no geometry reaches: two derivatives read two
+// solids at most and a fitted point has one solid point.
+TEST(ApplySolidTerm, OverFullSet_KeepsTheTwoHeldTermsAndCountsAThirdInEveryOrder) {
+  const HandSolidTerms hand;
+  const Vec3 point = {.x = 1.0, .y = 2.0, .z = 3.0};
+  std::array<int, 3> order = {0, 1, 2};
+  do {
+    SolidTermSet terms;
+    double rate_from_solids = 0.0;
+    ApplySolidTerm(hand.inputs, order[0], 1.0, Axis::kX, point, 0.0, terms, rate_from_solids);
+    ApplySolidTerm(hand.inputs, order[1], 2.0, Axis::kY, point, 0.0, terms, rate_from_solids);
+    ASSERT_FALSE(terms.is_over_full);
+    const std::array<PointSolid, 2> held = {terms.terms[0], terms.terms[1]};
+    const double held_rate_from_solids = rate_from_solids;
+    ApplySolidTerm(hand.inputs, order[2], 4.0, Axis::kZ, point, 5.0, terms, rate_from_solids);
+    EXPECT_TRUE(terms.is_over_full);
+    EXPECT_EQ(terms.count, 2);
+    EXPECT_EQ(rate_from_solids, held_rate_from_solids);
+    for (std::size_t held_term = 0; held_term < held.size(); ++held_term) {
+      EXPECT_EQ(terms.terms[held_term].solid_index, held[held_term].solid_index);
+      for (std::size_t value = 0; value < 6; ++value) {
+        EXPECT_EQ(terms.terms[held_term].coefficients[value], held[held_term].coefficients[value]);
+      }
+    }
+  } while (std::ranges::next_permutation(order).found);
+}
+
 TEST(BuildRatePoints, LayerInterface_StickAtHalfWidth) {
   std::optional<SolidsScene> scene = BuildSolidsScene(ComputeTranslation, {.x = 0.0, .y = 0.0, .z = 0.0}, true);
   ASSERT_TRUE(scene.has_value());

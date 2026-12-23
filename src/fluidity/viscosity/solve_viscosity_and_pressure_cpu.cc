@@ -188,8 +188,13 @@ ViscosityFailure FindBadInput(
     return BuildFailure(ViscosityError::kBadInput);
   }
   const pressure::PressureEquations& equations = *inputs.pressure_equations;
+  // The inner solve's settings are read by every inner solve (SolveVelocity); they are checked here too, so a bad
+  // setting fails before any work and not at the first inner solve.
+  const bool is_inner_tolerance_in_range =
+      settings.velocity_solve.tolerance > 0.0 && settings.velocity_solve.tolerance < 1.0;
   const bool is_setting_out_of_range = settings.max_pressure_iterations < 1 || settings.kept_response_count < 1
-      || settings.kept_response_count > kKeptDirectionCount;
+      || settings.kept_response_count > kKeptDirectionCount || settings.velocity_solve.max_iterations < 1
+      || !is_inner_tolerance_in_range;
   const bool is_block_range_partial =
       liquid.block_range.first_block != 0 || liquid.block_range.block_count != liquid.grid->counts().cell_blocks;
   const std::size_t material_face_count = liquid.material_faces.size();
@@ -637,7 +642,8 @@ struct SolveCounts {
 // Solves the velocity of the momentum in the buffers' momentum array into candidate_velocity (and the near faces' and
 // free solids' momentum into their velocities, when the rate points hold some), gathers the velocity of each blocking
 // face from the near face that points at it, and counts the solve. Reads the cancel flag first, then tells the starting
-// callback (when the call has one) the number of this solve, just before the solve runs.
+// callback (when the call has one) the number of this solve, just before the solve runs, and tells the finished
+// callback the count after the solve has been counted.
 std::expected<VelocitySolveReport, ViscosityFailure> ApplyInnerSolve(
     const SolveContext& context,
     const ViscositySettings& settings,

@@ -228,7 +228,8 @@ struct ViscosityResult {
 //                           geometry, the arrays of `outputs`); rate_point_inputs.face_inertia is not null; its
 //                           velocity_before_pressure is not the equations' array; its block_range is not every block;
 //                           a setting is out of range (max_pressure_iterations below 1, kept_response_count below 1 or
-//                           above 32); rate_point_inputs.free_solid_motion_before_pressure is not empty, or the
+//                           above 32, velocity_solve.max_iterations below 1, velocity_solve.tolerance not above 0 and
+//                           below 1); rate_point_inputs.free_solid_motion_before_pressure is not empty, or the
 //                           equations' motion is not six numbers for each of rate_point_inputs.free_solids, or a push
 //                           of the equations names a free solid that it does not hold; blocking_material_faces or
 //                           outputs.blocking_material_velocity_after_pressure does not hold one value for each

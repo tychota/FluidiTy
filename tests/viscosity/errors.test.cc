@@ -235,7 +235,8 @@ std::expected<ViscosityResult, ViscosityFailure> SolveParts(ErrorRun& run, CallP
 }
 
 // Fills the outputs of `run` with the pattern, calls the joint solve with `parts`, and expects the failure `error`, the
-// outputs as they were and the mark 0 (in the copy of the arrays the call was given, and in the run's own).
+// outputs as they were and the mark 0 in the copy of the arrays that the call was given (the run's own mark is then set
+// from the copy's, so the pattern check reads the same arrays).
 ViscosityFailure SolveExpectingFailure(ErrorRun& run, CallParts& parts, ViscosityError error) {
   OutputPattern pattern(run);
   const std::expected<ViscosityResult, ViscosityFailure> result = SolveParts(run, parts);
@@ -354,6 +355,24 @@ std::vector<CallCase> BuildCommonBadInputCases() {
           "kept_response_count above 32",
           [](ErrorRun&, CallParts& parts, OutputPattern&) {
             parts.settings.kept_response_count = kKeptDirectionCount + 1;
+          }
+      ),
+      BuildCase(
+          "inner solve max_iterations 0",
+          [](ErrorRun&, CallParts& parts, OutputPattern&) {
+            parts.settings.velocity_solve.max_iterations = 0;
+          }
+      ),
+      BuildCase(
+          "inner solve tolerance 0",
+          [](ErrorRun&, CallParts& parts, OutputPattern&) {
+            parts.settings.velocity_solve.tolerance = 0.0;
+          }
+      ),
+      BuildCase(
+          "inner solve tolerance 1",
+          [](ErrorRun&, CallParts& parts, OutputPattern&) {
+            parts.settings.velocity_solve.tolerance = 1.0;
           }
       ),
       BuildCase(
@@ -817,6 +836,11 @@ TEST(ViscosityErrors, EachMarkOfZeroOrAnotherTry_IsWrongStageOrder) {
 // The rate points' mark is written by BuildRatePoints, which the joint solve calls itself, so the joint solve never
 // meets a buffer set with no mark: the passes alone read it. A buffer set whose rate points were never built, or whose
 // last build failed, holds mark 0.
+//
+// Design section 7 asks, for each marked input, for a mark of 0 and a mark of another try. The rate points' "mark of
+// another try" has no case: a pass takes no step try to compare the mark with (it reads only whether it is 0), and the
+// joint solve rebuilds the rate points itself, so no call can meet rate points of another try. The question of whether
+// the passes should take the step try is the design's, and is left to the coordinator.
 TEST(ViscosityErrors, RatePointsNeverBuilt_AreWrongStageOrderInEachPass) {
   const std::unique_ptr<ErrorRun> run = BuildChannelRun();
   ASSERT_NE(run, nullptr);
@@ -888,7 +912,9 @@ TEST(ViscosityErrors, FittedCellWithNoSolvedFace_IsTooFewNearbyFaces) {
   const ViscosityFailure failure = SolveExpectingFailure(*run, *parts, ViscosityError::kTooFewNearbyFaces);
   EXPECT_NE(failure.cell_index.value, grid::kNoIndex);
   // The failure is the first one of the build, by cell place: BuildRatePoints on the same scene, given the zero face
-  // inertia itself, reports the same cell.
+  // inertia itself, reports the same cell. That the build reports the smallest cell and not the last is pinned apart
+  // from this file, by RatePointPassesInEveryThreadOrder.FitsWithNoFaceToRead_GiveTheCpuFailureWhateverTheOrder (the
+  // replay in both orders of the threads).
   ASSERT_TRUE(run->fixture->face_inertia.has_value());
   const std::size_t face_places =
       std::size_t{run->fixture->staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
@@ -921,7 +947,9 @@ TEST(ViscosityErrors, TwoLiquidCellsAtAWallJoinedOnlyByAClosedFace_IsLiquidAtEdg
       .open_area = 0.0;
   const std::unique_ptr<CallParts> parts = BuildCallParts(*run);
   const ViscosityFailure failure = SolveExpectingFailure(*run, *parts, ViscosityError::kLiquidAtEdgeNotConnected);
-  EXPECT_NE(failure.cell_index.value, grid::kNoIndex);
+  // The edge point at the wall edge is built by cell 0, the lowest cell place among the cells around that edge: the
+  // smallest key of the cells whose points fail, which a later failing cell must not replace.
+  EXPECT_EQ(failure.cell_index.value, 0U);
 }
 
 // ---- kNotFinite ----
@@ -1162,9 +1190,9 @@ SolveCancellingAfterSolve(ErrorRun& run, CallParts& parts, int solve_to_cancel_a
 
 // The flag is read before every inner solve of the outer loop, not once for each outer iteration: set after inner solve
 // k has finished, it stops the call before solve k + 1 starts (the starting callback is never told k + 1), whatever k
-// is. Each outer iteration has two inner solves, the
-// candidate's (odd k) and the direction's (even k); a read only at the top of an outer iteration would let the
-// direction's solve run after the candidate's (k odd) and stop one solve late.
+// is. Each outer iteration has two inner solves, the candidate's (odd k) and the direction's (even k); a read only at
+// the top of an outer iteration would let the direction's solve run after the candidate's (k odd) and stop one solve
+// late.
 TEST(ViscosityErrors, FlagSetDuringTheOuterLoop_StopsBeforeTheNextInnerSolve) {
   const std::unique_ptr<ErrorRun> run = BuildChannelRun();
   ASSERT_NE(run, nullptr);
@@ -1326,10 +1354,9 @@ TEST(ViscosityErrors, OrderBuffersTooSmallForTheCoefficients_AreInternalFaultInT
 }
 
 // The power lost is the last computation before the outputs: a fault there comes after the whole solve, and the
-// outputs are still as they were.
-// Each runs on the channel and on the coupled scene: on the coupled scene the coupled outputs (the blocking faces'
-// velocities, the near faces' w, the free solids' motion) are written after the power lost would fail, so a write
-// moved before it shows.
+// outputs are still as they were. Each of the next two tests runs on the channel and on the coupled scene: on the
+// coupled scene the coupled outputs (the blocking faces' velocities, the near faces' w, the free solids' motion) are
+// written after the power lost would fail, so a write moved before it shows.
 TEST(ViscosityErrors, BuffersWithNoSumBuffers_AreInternalFaultAfterTheWholeSolve) {
   for (const auto build_run : {BuildChannelRun, BuildCoupledRun}) {
     const std::unique_ptr<ErrorRun> run = build_run();
