@@ -695,9 +695,9 @@ TEST(ComputePowerLostToViscosity, EmptySpansWithRecords_ReadTheValuesBeforePress
   const std::array<double, 1> near_face_velocity = {0.5};
   const std::array<double, 1> near_face_at_rest = {0.0};
   const std::array<double, 6> motion_at_rest = {};
-  const auto find_power = [&](std::span<const double> near_face, std::span<const double> solid_motion) {
+  const auto find_power = [&](std::span<const double> given_near_face_velocity, std::span<const double> solid_motion) {
     const std::expected<double, ViscosityFailure> power =
-        ComputePowerLostToViscosity(buffers_in_use, velocity->values, near_face, solid_motion);
+        ComputePowerLostToViscosity(buffers_in_use, velocity->values, given_near_face_velocity, solid_motion);
     EXPECT_TRUE(power.has_value());
     return power.has_value() ? *power : -1.0;
   };
