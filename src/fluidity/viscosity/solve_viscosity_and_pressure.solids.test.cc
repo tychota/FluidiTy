@@ -716,6 +716,65 @@ TEST(RunViscousSceneSteps, FreeSolidMotion_IsLastMotionPlusGravityDt) {
   EXPECT_FALSE(testing::ApplyStepStart(*two_steps->fixture, nullptr, {}, short_motion).has_value());
 }
 
+// The velocity before pressure of a near face in step n + 1 is the w step n solved, moved by its spring over the step,
+// and not the scene's own value. The dragged layer's faces carry no spring and no gravity, so step 2 reads
+// w exactly; with a spring of stiffness k set on the scene, the extension first grows by dt w, and the velocity is w -
+// dt k extension / face mass.
+TEST(RunViscousSceneSteps, NearFaceVelocity_IsLastSolvedPlusSpringDt) {
+  constexpr double kStiffness = 4.0;  // N/m.
+  constexpr double kFirstExtension = 2e-4;  // m.
+  const testing::DraggedLayerSettings settings = {};
+  std::unique_ptr<RatePointFixture> free_run = BuildRatePointFixture(settings);
+  std::unique_ptr<RatePointFixture> spring_run = BuildRatePointFixture(settings);
+  ASSERT_NE(free_run, nullptr);
+  ASSERT_NE(spring_run, nullptr);
+  const std::unique_ptr<HeldSolvedArrays> free_solved = BuildHeldSolvedArrays(*free_run);
+  const std::unique_ptr<HeldSolvedArrays> spring_solved = BuildHeldSolvedArrays(*spring_run);
+  ASSERT_NE(free_solved, nullptr);
+  ASSERT_NE(spring_solved, nullptr);
+  const auto give_ends = [](RatePointFixture& fixture) {
+    testing::ApplyDraggedLayerEnds(*fixture.scene, [](double /*height*/) {
+      return 1e-3;
+    });
+  };
+  give_ends(*free_run);
+  give_ends(*spring_run);
+  testing::ViscousScene& spring_scene = *spring_run->scene;
+  ASSERT_FALSE(spring_scene.material_faces.empty());
+  spring_scene.material_face_spring_stiffness = kStiffness;
+  spring_scene.material_face_extension.assign(spring_scene.material_faces.size(), kFirstExtension);
+  ASSERT_TRUE(testing::RunViscousSceneSteps(*free_run, *free_solved, 2, BuildTightSettings()).has_value());
+  ASSERT_TRUE(testing::RunViscousSceneSteps(*spring_run, *spring_solved, 2, BuildTightSettings()).has_value());
+  // Step 1 of each is the one-step run; the w it solved is what the carry reads, so run one step again on a copy of the
+  // scene to read it: the solved arrays after two steps hold step 2's, and step 1's is recomputed from a one-step run.
+  const std::unique_ptr<RatePointFixture> first_run = BuildRatePointFixture(settings);
+  ASSERT_NE(first_run, nullptr);
+  const std::unique_ptr<HeldSolvedArrays> first_solved = BuildHeldSolvedArrays(*first_run);
+  ASSERT_NE(first_solved, nullptr);
+  give_ends(*first_run);
+  ASSERT_TRUE(testing::RunViscousSceneSteps(*first_run, *first_solved, 1, BuildTightSettings()).has_value());
+  const std::vector<double> first_w = first_solved->material_face_velocity;
+  const testing::ViscousScene& free_scene = *free_run->scene;
+  ASSERT_EQ(first_w.size(), free_scene.material_faces.size());
+  const double step_duration = free_scene.step_duration;
+  double largest_first_w = 0;
+  for (std::size_t face = 0; face < first_w.size(); ++face) {
+    largest_first_w = std::max(largest_first_w, std::abs(first_w[face]));
+    EXPECT_EQ(ToBits(free_scene.material_faces[face].velocity_before_pressure), ToBits(first_w[face]))
+        << "face " << face;
+    const double extension = kFirstExtension + (step_duration * first_w[face]);
+    const double expected =
+        first_w[face] - (step_duration * kStiffness * extension / spring_scene.material_faces[face].face_mass);
+    EXPECT_EQ(ToBits(spring_scene.material_faces[face].velocity_before_pressure), ToBits(expected)) << "face " << face;
+    EXPECT_EQ(ToBits(spring_scene.material_face_extension[face]), ToBits(extension)) << "face " << face;
+  }
+  // The layer was dragged: the carried velocity is not the scene's own 0.
+  EXPECT_GT(largest_first_w, 0.0);
+  // The carry fails when it does not hold one value for each near face.
+  const std::array<double, 1> short_carry{};
+  EXPECT_FALSE(testing::ApplyStepStart(*free_run, nullptr, {}, {}, short_carry).has_value());
+}
+
 // The base momentum of the free solid holds the point part: the stretch terms that known flows fix. The domain box's
 // closed faces next to the plate are given a flow (the piece's solid volume rate, 0.3 m/s over its area), so the rate
 // points that store the plate have a nonzero rate_from_solids. Matrix row r of the base momentum is then the matrix row

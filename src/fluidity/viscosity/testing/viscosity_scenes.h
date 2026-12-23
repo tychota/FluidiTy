@@ -26,11 +26,11 @@
 //                  area x velocity
 //   size change    the scene's grid has two size levels: cells of 1/n m and cells of 2/n m, the change at z 0.5
 //                  (at x 0.5 in the planar extension)
-// Owns:    SceneLayout, ShearChannelSettings, PlanarExtensionSettings, LiquidBlockInAirSettings, SyrupColumnSettings,
-//          ClosedBoxSettings, CubePlacement, CubeDensities, FloatingCubeSettings, CoupledTermsSceneSettings,
-//          SpringyLayerSettings, BathLayerSettings, GasColumnSettings, HeatedPocketSettings,
-//          ViscousScene, BuildViscousScene (eleven overloads), SnapSolidDistance, SolidFacesProblem,
-//          SolidFacesFailure, CheckSolidFacesClosed
+// Owns:    SceneLayout, ShearChannelSettings, PlanarExtensionSettings, LiquidBlockInAirSettings,
+//          SyrupColumnSettings, ClosedBoxSettings, CubePlacement, CubeDensities, FloatingCubeSettings,
+//          CoupledTermsSceneSettings, SpringyLayerSettings, BathLayerSettings, GasColumnSettings, HeatedPocketSettings,
+//          DraggedLayerSettings, ViscousScene, BuildViscousScene (twelve overloads), ApplyDraggedLayerEnds,
+//          SnapSolidDistance, SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, Solid, Box, ClosedSides (contact/solid_shapes.h),
 //          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
 //          PressureEquations, PressureFailure (pressure/testing/pressure_scenes.h and the pressure headers it
@@ -375,6 +375,28 @@ struct HeatedPocketSettings {
   double blob_pressure_above_atmosphere = 0;  // Pa.
 };
 
+// A one-cell layer dragged by the shear of a liquid under a moving plate.
+//
+// Grid: `cells_along_x` x 2 x 3 cells of w = 0.0025 m (4: [0, 0.01] x [0, 0.005] x [0, 0.0075] m; two cells across y,
+//   as a channel of one cell would close whole). Liquid: `density` and `viscosity` in z [w, 3 w] (the upper two layers
+//   of cells), no gravity. Solids: 1 the domain box, its x and y sides and its bottom closed, the top open, slip length
+//   +infinity; 2 the plate, a driven contact::FlatSolid at z 3 w = 0.0075 m (normal -z) that moves +x at `plate_speed`,
+//   slip length 0. The layer is the bottom layer of cells, z [0, w]: solid to the geometry and not a solid of the list,
+//   like the springy layer. Its interior X faces (`cells_along_x` - 1 planes x 2 cells across y, at z w / 2) are the
+//   near material faces, each of mass `layer_areal_mass` x w^2 (the layer's mass over the footprint w x w of the face)
+//   and velocity before pressure 0, with no blocking face: the layer moves along +x, and no flow crosses its faces. The
+//   X faces at both x ends, in the layer's cells and in the two layers of liquid, are given, in both arrays
+//   (the velocity before pressure and the geometry's solid normal velocity, so each piece's solid volume rate is A x
+//   its velocity): 0 until ApplyDraggedLayerEnds gives them a profile.
+struct DraggedLayerSettings {
+  int cells_along_x = 4;  // At least 2.
+  double layer_areal_mass = 50;  // kg/m2: sigma.
+  double plate_speed = 1e-3;  // m/s along +x.
+  double viscosity = 1;  // Pa s.
+  double density = 1000;  // kg/m3.
+  double dt = 0.01;  // s.
+};
+
 // A built scene. Held by a unique_ptr: the equations and the geometry point into the members, so the object is not
 // moved or copied.
 struct ViscousScene {
@@ -397,6 +419,11 @@ struct ViscousScene {
   // The near material faces and the free solids as the rate points take them (RatePointInputs::material_faces and
   // free_solids). Empty except in the coupled terms scene.
   std::vector<ViscousMaterialFace> material_faces;
+  // The spring of each near material face, N/m (0: none), and its extension in m, one for each entry of
+  // `material_faces` (empty without a spring): the scene's start of a step reads the extension, and a step carrying the
+  // solved velocity of a near face advances it (ApplyStepStart).
+  double material_face_spring_stiffness = 0;
+  std::vector<double> material_face_extension;
   std::vector<FreeSolidForViscousSolve> free_solids;
   std::vector<contact::Solid> solids;  // Ascending solid_id, from 1.
   std::vector<double> solid_slip_length;  // m, one for each entry of `solids`.
@@ -446,6 +473,15 @@ std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildVis
 std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
     const HeatedPocketSettings& settings
 );
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const DraggedLayerSettings& settings
+);
+
+// Gives the X faces at both x ends of a scene built from DraggedLayerSettings the velocity `profile(height)` along +x,
+// `height` the z of the face's centre (m), in both arrays: the velocity before pressure and the geometry's solid volume
+// rate (A x velocity). The faces of the scene's equations read both, so the call is made before ApplyStepStart builds
+// the equations of the step. Every other face is left as it is.
+void ApplyDraggedLayerEnds(ViscousScene& scene, const std::function<double(double height)>& profile);
 
 // The plane rule: gives 0 for a distance within kSolidPlaneTolerance x `smallest_cell_width` of 0, else the distance.
 //

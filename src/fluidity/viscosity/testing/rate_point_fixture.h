@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -225,29 +226,39 @@ void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity);
 // and the gas volume and the heat and boundary rates stay as the scene built them (it holds the geometry of its first
 // step). The free solids are carried: the motion of free solid s before pressure becomes `last_free_solid_motion[6 s
 // .. 6 s + 5]` (the motion the step before solved) plus gravity x step duration along -z on its velocity (empty: the
-// scene's own motion, unchanged). The near material faces keep the velocity the scene gave them.
+// scene's own motion, unchanged). The near material faces are carried: for near face f,
+// `last_material_face_velocity[f]` is the w the step before solved (empty: the face keeps the velocity the scene gave
+// it). A face with a spring (ViscousScene::material_face_spring_stiffness above 0) first moves its extension by step
+// duration x w, and then its velocity before pressure is w + step duration x (-stiffness x extension / face mass -
+// gravity) on a z face, w on an x or y face. The velocity of the near face and of the blocking-material face behind it
+// (the one-source rule of ViscousMaterialFace) get the same bits.
 //
 // Requires: `last_velocity`, when given, is bound to the fixture's grid.
 // Fails: kBadInput when `last_sealed_gas_pressure` is not empty and does not hold one value for each sealed gas blob of
-//   the scene, or `last_free_solid_motion` is not empty and does not hold six values for each free solid (nothing is
-//   changed); else the failure of BuildPressureEquations, as a ViscosityFailure.
+//   the scene, `last_free_solid_motion` is not empty and does not hold six values for each free solid, or
+//   `last_material_face_velocity` is not empty and does not hold one value for each near face (nothing is changed);
+//   else the failure of BuildPressureEquations, as a ViscosityFailure. A blocking-material face's coverage volume rate
+//   stays as the scene gave it: the held geometry does not move.
 std::expected<void, ViscosityFailure> ApplyStepStart(
     RatePointFixture& fixture,
     const grid::FaceValues<double>* last_velocity,
     std::span<const double> last_sealed_gas_pressure = {},
-    std::span<const double> last_free_solid_motion = {}
+    std::span<const double> last_free_solid_motion = {},
+    std::span<const double> last_material_face_velocity = {}
 );
 
-// Runs `step_count` steps of the held scene: ApplyStepStart (with the velocity after pressure and the sealed gas
-// pressure of the step before, none at the first), then SolveViscosityAndPressure into `solved`. The velocity after
-// pressure, the sealed gas pressure and the free solids' motion of the last step stay in `solved`, which holds room
-// for what the scene gives (BuildHeldSolvedArrays of the fixture). Gives the result of each step, or the failure of the
-// first step that fails.
+// Runs `step_count` steps of the held scene: ApplyStepStart (with the velocity after pressure, the sealed gas pressure,
+// the free solids' motion and the near faces' w of the step before, none at the first), then SolveViscosityAndPressure
+// into `solved`. These of the last step stay in `solved`, which holds room for what the scene gives
+// (BuildHeldSolvedArrays of the fixture). Gives the result of each step, or the failure of the first step that fails.
+// `after_each_step`, when not empty, is called with the index of the step (from 0) after its solve, to change what the
+// held scene gives the next step (the volume of a gas blob, a given face's velocity); it reads `solved`.
 std::expected<std::vector<ViscosityResult>, ViscosityFailure> RunViscousSceneSteps(
     RatePointFixture& fixture,
     HeldSolvedArrays& solved,
     int step_count,
-    const ViscositySettings& settings
+    const ViscositySettings& settings,
+    const std::function<void(int step_index)>& after_each_step = {}
 );
 
 // Builds a fixture for `settings`: one ingredient of 1 Pa s, a particle volume equal to the filled volume in every

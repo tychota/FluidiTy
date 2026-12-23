@@ -241,3 +241,15 @@ fluidity_add_test(
   LINKS
   fluidity_viscosity_test_support
 )
+
+fluidity_add_test(
+  coupled_scenes_functional_test
+  SOURCES
+  coupled_scenes.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)

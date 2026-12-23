@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -38,6 +39,7 @@
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity::testing {
 
@@ -178,17 +180,45 @@ void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity) {
   }
 }
 
+namespace {
+
+// Carries each near face: its extension moves with the w the step before solved (`last_material_face_velocity[f]`), and
+// its velocity before pressure is that w plus the step's change from the spring and gravity (a z face only). The
+// blocking-material face behind a near face gets the same bits.
+void ApplyNearFaceCarry(ViscousScene& scene, std::span<const double> last_material_face_velocity) {
+  const double gravity_change = -scene.gravity * scene.step_duration;
+  for (std::size_t face = 0; face < last_material_face_velocity.size(); ++face) {
+    ViscousMaterialFace& near_face = scene.material_faces[face];
+    const double solved_velocity = last_material_face_velocity[face];
+    const bool is_z_face = grid::ToAxis(near_face.face_piece_index) == Axis::kZ;
+    double velocity_change = is_z_face ? gravity_change : 0.0;
+    if (scene.material_face_spring_stiffness > 0.0 && face < scene.material_face_extension.size()) {
+      scene.material_face_extension[face] += scene.step_duration * solved_velocity;
+      velocity_change -= scene.step_duration * scene.material_face_spring_stiffness
+          * scene.material_face_extension[face] / near_face.face_mass;
+    }
+    near_face.velocity_before_pressure = solved_velocity + velocity_change;
+    if (near_face.blocking_face_index != kNoBlockingFace) {
+      scene.blocking_faces[near_face.blocking_face_index].velocity_before_pressure = near_face.velocity_before_pressure;
+    }
+  }
+}
+
+}  // namespace
+
 std::expected<void, ViscosityFailure> ApplyStepStart(
     RatePointFixture& fixture,
     const grid::FaceValues<double>* last_velocity,
     std::span<const double> last_sealed_gas_pressure,
-    std::span<const double> last_free_solid_motion
+    std::span<const double> last_free_solid_motion,
+    std::span<const double> last_material_face_velocity
 ) {
   ViscousScene& scene = *fixture.scene;
   const bool is_carry_the_wrong_size =
       (!last_sealed_gas_pressure.empty() && last_sealed_gas_pressure.size() != scene.sealed_gas_blobs.size())
       || (!last_free_solid_motion.empty()
-          && last_free_solid_motion.size() != scene.free_solid_motion_before_pressure.size());
+          && last_free_solid_motion.size() != scene.free_solid_motion_before_pressure.size())
+      || (!last_material_face_velocity.empty() && last_material_face_velocity.size() != scene.material_faces.size());
   if (is_carry_the_wrong_size) {
     return std::unexpected(ViscosityFailure{.error = ViscosityError::kBadInput});
   }
@@ -213,6 +243,7 @@ std::expected<void, ViscosityFailure> ApplyStepStart(
     scene.free_solid_motion_before_pressure[value] =
         last_free_solid_motion[value] + (is_velocity_z ? gravity_change : 0.0);
   }
+  ApplyNearFaceCarry(scene, last_material_face_velocity);
   pressure::EquationInputs inputs = scene.pressure_scene->inputs();
   inputs.blocking_material_faces = std::span<const pressure::BlockingMaterialFace>(scene.blocking_faces);
   if (scene.sealed_gas_blob_of_cell.has_value() && scene.gas_pressure_above_background.has_value()) {
@@ -238,15 +269,22 @@ std::expected<std::vector<ViscosityResult>, ViscosityFailure> RunViscousSceneSte
     RatePointFixture& fixture,
     HeldSolvedArrays& solved,
     int step_count,
-    const ViscositySettings& settings
+    const ViscositySettings& settings,
+    const std::function<void(int step_index)>& after_each_step
 ) {
   std::vector<ViscosityResult> results;
+  std::span<const double> last_material_face_velocity;
   const grid::FaceValues<double>* last_velocity = nullptr;
   std::span<const double> last_sealed_gas_pressure;
   std::span<const double> last_free_solid_motion;
   for (int step = 0; step < step_count; ++step) {
-    const std::expected<void, ViscosityFailure> started =
-        ApplyStepStart(fixture, last_velocity, last_sealed_gas_pressure, last_free_solid_motion);
+    const std::expected<void, ViscosityFailure> started = ApplyStepStart(
+        fixture,
+        last_velocity,
+        last_sealed_gas_pressure,
+        last_free_solid_motion,
+        last_material_face_velocity
+    );
     if (!started.has_value()) {
       return std::unexpected(started.error());
     }
@@ -265,6 +303,10 @@ std::expected<std::vector<ViscosityResult>, ViscosityFailure> RunViscousSceneSte
     last_velocity = solved.arrays.velocity_after_pressure;
     last_sealed_gas_pressure = solved.arrays.sealed_gas_pressure;
     last_free_solid_motion = solved.extra.free_solid_motion;
+    last_material_face_velocity = solved.extra.material_face_velocity_after_solve;
+    if (after_each_step) {
+      after_each_step(step);
+    }
   }
   return results;
 }

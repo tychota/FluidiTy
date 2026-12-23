@@ -39,6 +39,7 @@
 #include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/pressure/testing/sealed_gas_box_scene.h"
 #include "fluidity/pressure/testing/snow_layer_scene.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity::testing {
 namespace {
@@ -969,6 +970,10 @@ SceneResult BuildSpringyLayerScene(const SpringyLayerSettings& settings) {
             ApplyLayerFaces(scene, {.face_mass = face_mass, .velocity_before = velocity_before}, [](Vec3 face_centre) {
               return std::abs(face_centre.z - kLayerTopHeight) <= kLayerPlaneTolerance;
             });
+        if (faces.has_value()) {
+          scene.material_face_spring_stiffness = settings.spring_stiffness;
+          scene.material_face_extension.assign(scene.material_faces.size(), extension);
+        }
         if (!faces.has_value() || !settings.has_free_box) {
           return faces;
         }
@@ -1139,6 +1144,116 @@ SceneResult BuildGasBoxScene(GasBoxScene box) {
           [&box](ViscousScene& scene) {
             return ApplyGasBlob(scene, box);
           },
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+}  // namespace
+
+// ---- The scene of the layer dragged by shear ----
+
+namespace {
+
+constexpr double kDraggedCellWidth = 0.0025;  // m.
+constexpr int kDraggedCellsAcrossY = 2;
+constexpr int kDraggedCellsAlongZ = 3;
+constexpr double kDraggedLayerTop = kDraggedCellWidth;  // m, the layer's top plane: one cell above the floor.
+
+// Whether the X face at `face_centre` is at one of the two x ends of the dragged layer scene, `length` m long.
+bool ComputeIsDraggedLayerEnd(Vec3 face_centre, double length) {
+  const double tolerance = 0.5 * kDraggedCellWidth;
+  return std::abs(face_centre.x) <= tolerance || std::abs(face_centre.x - length) <= tolerance;
+}
+
+SceneResult BuildDraggedLayerScene(const DraggedLayerSettings& settings) {
+  const bool is_valid = settings.layer_areal_mass > 0.0 && std::isfinite(settings.plate_speed)
+      && settings.viscosity >= 0.0 && settings.density > 0.0 && settings.dt > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  if (settings.cells_along_x < 2) {
+    return BuildBadInput();
+  }
+  const GridCells cells = {.x = settings.cells_along_x, .y = kDraggedCellsAcrossY, .z = kDraggedCellsAlongZ};
+  const Vec3 high_corner = ToBoxCorner(cells, kDraggedCellWidth);
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, kDraggedCellWidth, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  const contact::ClosedSides sides_closed = {
+      .left = true,
+      .right = true,
+      .front = true,
+      .back = true,
+      .bottom = true,
+      .top = false,
+  };
+  const contact::FlatSolid plate = {
+      .point_on_surface = {.x = 0.5 * high_corner.x, .y = 0.5 * high_corner.y, .z = high_corner.z},
+      .normal_out_of_solid = {.x = 0.0, .y = 0.0, .z = -1.0},
+  };
+  const contact::SolidMotion plate_motion = {.linear_velocity = {.x = settings.plate_speed, .y = 0.0, .z = 0.0}};
+  contact::Solid plate_solid = contact::ToSolid(plate, plate_motion, 2);
+  plate_solid.reports_reaction = true;
+  const ShearEnds ends = {
+      .profile = nullptr,
+      .low_end_x = 0.0,
+      .high_end_x = high_corner.x,
+      .tolerance = 0.5 * kDraggedCellWidth,
+  };
+  double layer_top = kDraggedLayerTop;
+  const double viscosity = settings.viscosity;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(high_corner, sides_closed), plate_solid},
+      .solid_slip_length = {kInfinity, 0.0},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceInsideLiquid,
+      .surface_context = nullptr,
+      .given_velocity = ComputeShearEndVelocity,
+      .given_velocity_context = &ends,
+      .material_distance = ComputeDistanceBelowPlane,
+      .material_context = &layer_top,
+      .density = settings.density,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = settings.dt,
+      .gravity = 0.0,
+      .max_blocking_material_faces = 0,
+      .max_sealed_gas_blobs = 0,
+      .prepare_equation_inputs = [&settings,
+                                  high_corner](ViscousScene& scene) -> std::expected<void, pressure::PressureFailure> {
+        // The near faces: the layer's interior X faces, ascending by face place.
+        const pressure::EquationScene& pressure_scene = *scene.pressure_scene;
+        const grid::GridTables tables = pressure_scene.test_grid.grid.tables(RunOn::kCpu);
+        const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+        const double face_mass = settings.layer_areal_mass * kDraggedCellWidth * kDraggedCellWidth;
+        scene.material_faces.clear();
+        for (std::size_t place = 0; place < face_place_count; ++place) {
+          const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+          if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece || grid::ToAxis(face) != Axis::kX) {
+            continue;
+          }
+          const Vec3 centre = grid::ComputeFacePosition(tables, face);
+          const bool is_in_layer_cells = std::abs(centre.z - (0.5 * kDraggedCellWidth)) <= kLayerPlaneTolerance;
+          if (is_in_layer_cells && !ComputeIsDraggedLayerEnd(centre, high_corner.x)) {
+            scene.material_faces.push_back({
+                .face_piece_index = face,
+                .material_set = 0,
+                .face_mass = face_mass,
+                .velocity_before_pressure = 0.0,
+                .blocking_face_index = kNoBlockingFace,
+            });
+          }
+        }
+        if (scene.material_faces.empty()) {
+          return BuildFailureAt(pressure::PressureError::kInternalFault);
+        }
+        return {};
+      },
   };
   return BuildAssembledScene(std::move(parts));
 }
@@ -1605,6 +1720,39 @@ SceneResult BuildViscousScene(const HeatedPocketSettings& settings) {
       .blob_pressure_above_atmosphere = settings.blob_pressure_above_atmosphere,
       .heat_volume_rate = pocket.heat_volume_rate,
   });
+}
+
+SceneResult BuildViscousScene(const DraggedLayerSettings& settings) {
+  return BuildDraggedLayerScene(settings);
+}
+
+void ApplyDraggedLayerEnds(ViscousScene& scene, const std::function<double(double height)>& profile) {
+  pressure::EquationScene& pressure_scene = *scene.pressure_scene;
+  const grid::GridTables tables = pressure_scene.test_grid.grid.tables(RunOn::kCpu);
+  const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  pressure::FacePieceGeometry* pieces =
+      pressure::ToPressureArrays(*pressure_scene.held.buffers).face_piece_geometry.data();
+  // The scene's length: the largest x of an X face piece.
+  double length = 0.0;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece && grid::ToAxis(face) == Axis::kX) {
+      length = std::max(length, grid::ComputeFacePosition(tables, face).x);
+    }
+  }
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece || grid::ToAxis(face) != Axis::kX) {
+      continue;
+    }
+    const Vec3 centre = grid::ComputeFacePosition(tables, face);
+    if (!ComputeIsDraggedLayerEnd(centre, length)) {
+      continue;
+    }
+    const double velocity = profile(centre.z);
+    pressure_scene.arrays.velocity_before_pressure.data()[place] = velocity;
+    pieces[place].solid_volume_rate = grid::ComputeFaceArea(tables, face) * velocity;
+  }
 }
 
 // One pass per kind of problem, in the order the header gives.
