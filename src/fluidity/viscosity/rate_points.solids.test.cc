@@ -31,6 +31,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
@@ -597,11 +598,11 @@ TEST(ComputeMomentumFromVelocity, UnitNearFaceVelocity_GivesMassPlusSquaredCoeff
   EXPECT_EQ(wrong.error().error, ViscosityError::kBadInput);
 }
 
-// Ruling 92 (a): a near material face that blocks only part of its piece makes the cells it joins crossed, because
+// A near material face that blocks only part of its piece makes the cells it joins crossed, because
 // ComputeIsEdgeCellCrossed reads only the pressure geometry: the open area share of the piece lies between 0 and 1. The
 // edge points at those cells are then fitted points, and no edge point applies (m2) at such a face (the builder's
-// choice; an owner item). A fully blocked face (open area 0) is closed and crosses nothing.
-TEST(BuildRatePoints, PartlyBlockingNearFace_CrossesItsCells) {
+// choice; an owner item). The face's entry has a blocking_face_index, as a blocking material face has.
+TEST(BuildRatePoints, PartlyBlockingNearFace_CrossesItsCellsAndMakesNoEdgePointThere) {
   std::optional<SolidsScene> scene = BuildSolidsScene(ComputeTranslation, {.x = 0.0, .y = 0.0, .z = 0.0}, true);
   ASSERT_TRUE(scene.has_value());
   RatePointFixture& fixture = *scene->fixture;
@@ -618,19 +619,89 @@ TEST(BuildRatePoints, PartlyBlockingNearFace_CrossesItsCells) {
     return crossed;
   };
   const int crossed_before = count_crossed_cells();
-  // The first near face that is an open liquid piece: half of it becomes blocked.
-  bool is_changed = false;
-  for (const grid::FacePlaceIndex face : scene->layer_faces) {
+  // The first near face that is an open liquid piece: half of it becomes blocked, and its entry stands behind a
+  // blocking material face.
+  grid::FacePlaceIndex blocked_face{.value = grid::kNoIndex};
+  for (std::size_t entry = 0; entry < scene->layer_faces.size(); ++entry) {
+    const grid::FacePlaceIndex face = scene->layer_faces[entry];
     pressure::FacePieceGeometry& piece =
         pressure::ToPressureArrays(fixture.pressure_buffers()).face_piece_geometry.data()[face.value];
     if (piece.open_area > 0.0 && piece.ends == pressure::FacePieceEnds::kLiquidToLiquid) {
       piece.open_area = 0.5 * grid::ComputeFaceArea(tables, face);
-      is_changed = true;
+      fixture.scene->material_faces[entry].blocking_face_index = 0;
+      blocked_face = face;
       break;
     }
   }
-  ASSERT_TRUE(is_changed);
+  ASSERT_NE(blocked_face.value, grid::kNoIndex);
   EXPECT_GT(count_crossed_cells(), crossed_before);
+  // Each cell that has the face is crossed and builds no edge shear point.
+  std::vector<double> cell_viscosity;
+  const EdgeShearInputs inputs = fixture.ToStepInputs(cell_viscosity);
+  int joined_cell_count = 0;
+  const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < cell_places; ++place) {
+    const grid::CellPlaceIndex cell{.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
+      continue;
+    }
+    const grid::CellFacePieces pieces = grid::FindFacePieces(tables, cell);
+    bool has_face = false;
+    for (int piece = 0; piece < pieces.count; ++piece) {
+      has_face = has_face || pieces.faces[piece].value == blocked_face.value;
+    }
+    if (!has_face) {
+      continue;
+    }
+    ++joined_cell_count;
+    EXPECT_TRUE(ComputeIsEdgeCellCrossed(inputs, cell));
+    for (int pair_number = 0; pair_number < 3; ++pair_number) {
+      const Axis first_axis = pair_number == 2 ? Axis::kY : Axis::kX;
+      const Axis second_axis = pair_number == 0 ? Axis::kY : Axis::kZ;
+      for (int corner = 0; corner < 4; ++corner) {
+        EXPECT_FALSE(BuildEdgeShearPoint(inputs, cell, first_axis, second_axis, corner).is_made);
+      }
+    }
+  }
+  EXPECT_EQ(joined_cell_count, 2);
+}
+
+// The blocking clause of an open connection: with the open area 0, a near material face whose entry has a
+// blocking_face_index joins the two wet cells beside it, and one without (kNoBlockingFace), or no near face, does not.
+// The same function serves the pair search of rule (b).
+TEST(ComputeIsOpenConnection, ClosedFace_IsAConnectionOnlyWithABlockingMaterialEntry) {
+  std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(
+      testing::LiquidBlockInAirSettings{.layout = testing::SceneLayout::kSameSize, .n = 8, .solids = {}}
+  );
+  ASSERT_NE(fixture, nullptr);
+  const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
+  // A cell inside the liquid and the face on its low x side: both cells it joins are liquid.
+  grid::CellCoord high_coord{};
+  grid::SizeLevel size_level{};
+  grid::FacePlaceIndex face{.value = grid::kNoIndex};
+  const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < cell_places; ++place) {
+    const grid::CellPlaceIndex cell{.value = place};
+    if (grid::ComputeIsActiveCellPlace(tables, cell)
+        && math::Length(grid::ComputeCellCenter(tables, cell) - Vec3{.x = 0.4375, .y = 0.4375, .z = 0.4375}) < 1e-9) {
+      const grid::CellId id = grid::ToCellId(tables, cell);
+      high_coord = grid::ToCellCoord(id);
+      size_level = grid::ToSizeLevel(id);
+      face = FindFaceAtCoord(tables, Axis::kX, size_level, high_coord);
+    }
+  }
+  ASSERT_NE(face.value, grid::kNoIndex);
+  pressure::ToPressureArrays(fixture->pressure_buffers()).face_piece_geometry.data()[face.value].open_area = 0.0;
+  const auto is_connection = [&] {
+    std::vector<double> cell_viscosity;
+    const EdgeShearInputs inputs = fixture->ToStepInputs(cell_viscosity);
+    return ComputeIsOpenConnection(inputs, Axis::kX, size_level, high_coord);
+  };
+  EXPECT_FALSE(is_connection());
+  fixture->scene->material_faces.push_back({.face_piece_index = face, .material_set = 0, .face_mass = 1.0});
+  EXPECT_FALSE(is_connection());
+  fixture->scene->material_faces[0].blocking_face_index = 0;
+  EXPECT_TRUE(is_connection());
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

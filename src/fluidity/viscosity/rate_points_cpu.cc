@@ -1081,7 +1081,7 @@ std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inp
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
-  // The GPU build does not read the near faces or the free solids yet (Task 35): it takes none.
+  // The GPU build does not read the near faces or the free solids yet: it takes none.
   if (buffers.run_on() == RunOn::kGpu && (!inputs.material_faces.empty() || !inputs.free_solids.empty())) {
     return std::unexpected(BuildFailure(ViscosityError::kBadInput));
   }

@@ -143,7 +143,7 @@ struct RatePointFixture {
     ViscosityInputs viscosity_inputs;
     viscosity_inputs.rate_point_inputs = inputs();
     viscosity_inputs.rate_point_inputs.face_inertia = nullptr;
-    // The joint solve does not take the near faces and free solids yet (Task 29): it keeps its kBadInput on them.
+    // The joint solve does not take the near faces and free solids yet: it keeps its kBadInput on them.
     viscosity_inputs.rate_point_inputs.material_faces = {};
     viscosity_inputs.rate_point_inputs.free_solids = {};
     viscosity_inputs.rate_point_inputs.free_solid_motion_before_pressure = {};

@@ -11,19 +11,24 @@
 //   rate; a given face (inertia 0) gets 0. Every output has one writer and no sum crosses items, so no floating-point
 //   atomic is needed. The power lost is the sum over the rate points of weight x (E u + g)^2 for the velocity u and the
 //   part g that known velocities fix; it is one partial per cell block, then math::TreeSum over the partials in block
-//   order. It is 0 for a rigid motion that no solid touches, and never negative. The passes run on the processor of the
+//   order. It is 0 for a rigid motion that no solid or material touches, and never negative. A rigid translation with a
+//   near material face or a free solid in the rate points is 0 too, and so is a rigid turn with a free solid that turns
+//   with the liquid; a rigid turn with a near material face is not 0, because the stick takes the velocity of the
+//   nearest near face at half a cell width as the surface velocity, which is exact for a translation and not for a
+//   turn. The passes run on the processor of the
 //   buffers, the CPU or the GPU, with the same numbers in the same order: on the GPU one thread writes each rate
 //   point's rate, each face's momentum and each cell block's partial, and a failing item offers its failure key, the
 //   smallest of which names the failure the CPU would report first. The partials are kept in the buffers'
 //   power_partials array, which the fixed tree adds on either processor. Example: a liquid block that moves as one has
 //   every rate point at rate 0, so its power lost is 0.0. A channel sheared at rate s through liquid of viscosity mu
 //   and volume V loses mu s^2 V. The rate points may also hold near material faces and free solids (BuildRatePoints):
-//   then the point pass adds, after the coefficients on the liquid faces, the coefficients on the near faces'
-//   velocities (the entries of kFirstMaterialUnknown and above) and, for a point that stores a free solid, the six
-//   stored coefficients R times that solid's motion; the face pass also gives each near face its face mass times its
-//   velocity plus its terms, and each free solid, for each matrix row, its 6 x 6 mass block row times its motion plus
-//   the stored R of its points times their scaled rates: one partial for each cell block (its members in point order),
-//   then math::TreeSum over the blocks in block order.
+//   then the point pass adds the coefficients on the near faces' velocities (the entries of kFirstMaterialUnknown and
+//   above) in the same one running sum: the builder sorts the entries of a point by face place after it has built them,
+//   wherever it first met a near face, so the near face entries come after the entries of the liquid faces. For a point
+//   that stores a free solid it then adds the six stored coefficients R times that solid's motion; the face pass also
+//   gives each near face its face mass times its velocity plus its terms, and each free solid, for each matrix row, its
+//   6 x 6 mass block's matrix row times its motion plus the stored R of its points times their scaled rates: one
+//   partial for each cell block (its members in point order), then math::TreeSum over the blocks in block order.
 //
 // Words:
 //   scaled rate   the sum of stored coefficient x face velocity of one rate point, sqrt(step duration x weight) times

@@ -141,40 +141,39 @@ struct RatePointInputs {
 //   pair. The weight is the shear weight of the four quarters (ComputeShearWeight), and no point is made at zero
 //   weight, in a cell crossed by a solid or when either derivative finds no pair (no face pair of rule (b), at a
 //   surface edge, a grid end or a size change), so a rigid rotation reads rate 0 at every edge point made away from
-//   solids (and at a no-slip solid that turns with the liquid). A cell's shear points come after its stretch points,
-//   by axis pair XY, XZ, YZ and corner 0 to 3.
-//   Step 4 also writes the fitted shear points, after the edge shear points of the cell. A cell gets one for an axis
-//   pair when a quarter of it joins: the edge at that quarter's corner is no edge shear point because the cells
-//   around it are not one size, or because a solid crosses one of them, and the quarter holds liquid. The weight is
-//   4 x the cell's own viscosity x the sum of the joined quarters' liquid volumes; no point is made at weight 0. The
-//   fit of one velocity axis takes the faces of that axis that rule M reads, the faces of the cell's window whose
-//   place is read as solved or as a solid-flow face, never a closed face of a fixed box. The faces are picked by
-//   squared distance of their open centre from the cell centre, ties by face place, with the solid point of
-//   a solid whose slip length is finite. Where the liquid touches a surface that no solid is near, a material's, the
-//   centre of that surface is a position of its own, and the fit of each axis reads there the unknown w of the
-//   nearest near face of that axis (the entry kFirstMaterialUnknown + its index in material_faces). A pick on a
-//   solid-flow face is given (stored coefficient 0, the solid's flow in rate_from_solids), a pick on the solid point
-//   only adds to rate_from_solids; the other picks keep an entry, a zero fit coefficient included. The coefficients
-//   are by ascending face place, the near face unknowns last; at most 8 each.
-//   Step 4 also folds in the given stretch faces: a stretch face without face inertia is given at the velocity before
-//   pressure, so its stored coefficient becomes 0 and coefficient x velocity goes into rate_from_solids. This is done
-//   for each cell right after its stretch points, before any scale.
-//   Step 4 also stores, beside each rate point, the solid it reads (solid_index_of_point, -1 for none) and the six
-//   coefficients R of its velocity there (solid_point_coefficients): for a solid of any motion kind. A fixed or driven
-//   solid keeps its known velocity in rate_from_solids and R is stored for the force report; a free solid's velocity is
-//   the unknown R xi. A point that reads two solids stores the lower solid index; the other's term stays in
-//   rate_from_solids (a free one at its motion before pressure). The call also writes the near faces and free solids
-//   into the buffers for the passes: for each material face its words and its velocity before pressure, for each free
-//   solid its mass block, its motion before pressure and its solid entry.
-//   Step 5 scales every stored coefficient and every stored R by sqrt(step_duration x point weight), then builds the
-//   list by face from the scaled values (the near face unknowns are the unknowns after the face places):
-//   BuildGroupsByDestination over the coefficients (point_uses, first_use_of_face). It sets the counts, the step
-//   duration and the mark last. On the GPU steps 3 to 5 give the same points, weights, coefficients, counts and lists
-//   as on the CPU, each double within 1e-15 + 1e-13 |value| of the CPU's and every integer and order the same: one
-//   thread for each cell builds its viscosity and counts its points, a prefix sum gives each cell its first point and
-//   first coefficient, a second launch writes them, one thread for each rate point scales its coefficients, and the
-//   list by face is grouped as on the CPU. The call writes the solids, their slip lengths and the ingredient
-//   viscosities to the buffers' GPU arrays first, so it asks for no memory.
+//   solids (and at a no-slip solid that turns with the liquid; not at a near material face: its stick takes the
+//   velocity of the nearest near face at half a cell width as the surface velocity, exact for a translation and not for
+//   a turn). A cell's shear points come after its stretch points, by axis pair XY, XZ, YZ and corner 0 to 3. Step 4
+//   also writes the fitted shear points, after the edge shear points of the cell. A cell gets one for an axis pair when
+//   a quarter of it joins: the edge at that quarter's corner is no edge shear point because the cells around it are not
+//   one size, or because a solid crosses one of them, and the quarter holds liquid. The weight is 4 x the cell's own
+//   viscosity x the sum of the joined quarters' liquid volumes; no point is made at weight 0. The fit of one velocity
+//   axis takes the faces of that axis that rule M reads, the faces of the cell's window whose place is read as solved
+//   or as a solid-flow face, never a closed face of a fixed box. The faces are picked by squared distance of their open
+//   centre from the cell centre, ties by face place, with the solid point of a solid whose slip length is finite. Where
+//   the liquid touches a surface that no solid is near, a material's, the centre of that surface is a position of its
+//   own, and the fit of each axis reads there the unknown w of the nearest near face of that axis (the entry
+//   kFirstMaterialUnknown + its index in material_faces). A pick on a solid-flow face is given (stored coefficient 0,
+//   the solid's flow in rate_from_solids), a pick on the solid point only adds to rate_from_solids; the other picks
+//   keep an entry, a zero fit coefficient included. The coefficients are by ascending face place, the near face
+//   unknowns last; at most 8 each. Step 4 also folds in the given stretch faces: a stretch face without face inertia is
+//   given at the velocity before pressure, so its stored coefficient becomes 0 and coefficient x velocity goes into
+//   rate_from_solids. This is done for each cell right after its stretch points, before any scale. Step 4 also stores,
+//   beside each rate point, the solid it reads (solid_index_of_point, -1 for none) and the six coefficients R of its
+//   velocity there (solid_point_coefficients): for a solid of any motion kind. A fixed or driven solid keeps its known
+//   velocity in rate_from_solids and R is stored for the force report; a free solid's velocity is the unknown R xi. A
+//   point that reads two solids stores the lower solid index; the other's term stays in rate_from_solids (a free one at
+//   its motion before pressure). The call also writes the near faces and free solids into the buffers for the passes:
+//   for each material face its words and its velocity before pressure, for each free solid its mass block, its motion
+//   before pressure and its solid entry. Step 5 scales every stored coefficient and every stored R by
+//   sqrt(step_duration x point weight), then builds the list by face from the scaled values (the near face unknowns are
+//   the unknowns after the face places): BuildGroupsByDestination over the coefficients (point_uses,
+//   first_use_of_face). It sets the counts, the step duration and the mark last. On the GPU steps 3 to 5 give the same
+//   points, weights, coefficients, counts and lists as on the CPU, each double within 1e-15 + 1e-13 |value| of the
+//   CPU's and every integer and order the same: one thread for each cell builds its viscosity and counts its points, a
+//   prefix sum gives each cell its first point and first coefficient, a second launch writes them, one thread for each
+//   rate point scales its coefficients, and the list by face is grouped as on the CPU. The call writes the solids,
+//   their slip lengths and the ingredient viscosities to the buffers' GPU arrays first, so it asks for no memory.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, weights in kg m2/s, viscosity in Pa s.
 // Order: points by block of the range, then ascending cell place (the order of CellId inside a block), then kind
 //   (the three stretch points, then the edge shear points, then the fitted shear points), then axis pair, then corner
@@ -227,7 +226,7 @@ struct RatePointInputs {
 //                            the GPU a total of points or of coefficients above 2^32 - 1 is this error as well
 //                            (magnitude 2^32, limit the entries of the points or of the coefficients)
 //        kBadInput           the buffers are on the GPU and material_faces or free_solids is not empty (the GPU build
-//                            takes none until the device work of the solids, Task 35); after the room checks above
+//                            takes none until the device reads the solids); after the room checks above
 //        Steps 3 and 4 report the first item in this order: the viscosity of all cells before the stretch points.
 //        kBadInput           an ingredient volume is negative or not finite (cell_index the cell that read it, a
 //                            border cell included when an edge point read its viscosity); an open volume is not

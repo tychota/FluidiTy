@@ -31,7 +31,7 @@ constexpr double kFaceArea = 0.01;  // m2.
 constexpr double kBlockedArea = 0.004;  // m2, the part of the face between cells 1 and 3 that its material blocks.
 constexpr double kViscosity = 50;  // Pa s.
 // The hand points that do not touch the near face (ReferenceRatePoint::touches_near_face): the points that the check on
-// the open twin compares in full. The twin keeps the free plate, which the builder reads since Task 27, so the 12
+// the open twin compares in full. The twin keeps the free plate, which the builder reads, so the 12
 // points on the plate are compared too: 66 - 6.
 constexpr int kPointsAwayFromNearFaceCount = 60;
 // The hand points that touch neither the near face nor the free solid (touches_free_solid too): 66 - 6 - 12 = 48. No
@@ -971,11 +971,10 @@ TEST(CoupledTermsReference, DrivenOpenTwinPlateShearPoint_HasTheHandRateFromSoli
   EXPECT_EQ(in_scene[0]->rate_from_solids, 0.0);
 }
 
-// To switch on by removing the prefix DISABLED_ once near faces and free solids are in the rate points: BuildRatePoints
-// gives a near material face its stick at h / 2, reads the faces of a free solid as missing, and lets a blocking
-// material face join the wet quarters on its two sides (today the closed face joins none, and the scene fails with
-// kLiquidAtEdgeNotConnected). Then all 66 points and the 11 face inertias of the full scene equal the hand table's. The
-// columns on the near face and on the six solid numbers are compared when the builder stores them.
+// BuildRatePoints gives a near material face its stick at h / 2, reads the faces of a free solid as missing, and lets a
+// blocking material face join the wet quarters on its two sides. All 66 points and the 11 face inertias of the full
+// scene equal the hand table's. The columns on the near face and on the six solid numbers are compared when the
+// builder stores them.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(CoupledTermsReference, HandTable_IsTheBuiltTableWithJoiningNearFacesAndFreeSolidsInTheRatePoints) {
   const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});

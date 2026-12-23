@@ -837,6 +837,11 @@ FLUIDITY_CPU_AND_GPU inline double ComputeQuarterVolume(
 
 // Whether a solid crosses the cell at `cell`: its open volume share, or the open area share of one of its face pieces,
 // lies strictly between kSolidPlaneTolerance and 1 - kSolidPlaneTolerance.
+//
+// Only the pressure geometry is read, so a near material face that blocks part of its piece crosses the cells it joins,
+// whether or not its material_faces entry has a blocking_face_index: the piece's open area share is then strictly
+// between 0 and 1. The edge points at those cells are fitted points, and no edge point applies (m2) at such a face. A
+// face that blocks all of its piece (open area 0) crosses nothing. This is a choice of the builder and an owner item.
 FLUIDITY_CPU_AND_GPU inline bool ComputeIsEdgeCellCrossed(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell) {
   const auto is_crossed_share = [](double share) {
     return share > kSolidPlaneTolerance && share < 1.0 - kSolidPlaneTolerance;
@@ -963,10 +968,14 @@ FLUIDITY_CPU_AND_GPU inline EdgeFrame FindEdgeFrame(
 // surface cell whose centre lies in air included).
 //
 // A blocking material face (a material_faces entry with a blocking_face_index) is a connection although its open area
-// is 0, a departure from the open-connection rule of Ruling 69: the liquid beside it sticks to the material, which
+// is 0, a departure from the open-connection rule for solids: the liquid beside it sticks to the material, which
 // carries it along (the near face unknown), so the wet quarters on its two sides are one body of liquid. Without
 // this, a fully blocked face between two wet cells would leave the wet quarters of an edge unconnected and the edge
 // would fail kLiquidAtEdgeNotConnected. This is an owner item.
+//
+// The clause is read wherever a connection is: the connection of an edge's wet quarters and, through the same
+// function, the pair search of rule (b), which walks from cell to cell across connections. A near face whose entry has
+// no blocking_face_index (kNoBlockingFace) is not a blocking face: with open area 0 it is not a connection.
 FLUIDITY_CPU_AND_GPU inline bool ComputeIsOpenConnection(
     const EdgeShearInputs& inputs,
     Axis axis,

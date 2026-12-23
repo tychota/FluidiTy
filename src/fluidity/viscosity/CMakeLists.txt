@@ -133,6 +133,7 @@ fluidity_add_test_library(
   testing/nearby_face_positions_reference.cc
   testing/rate_point_fixture.cc
   testing/rate_point_sets_reference.cc
+  testing/steps_of_scene.cc
   testing/viscosity_scenes.cc
   LINKS
   fluidity_pressure_test_support
