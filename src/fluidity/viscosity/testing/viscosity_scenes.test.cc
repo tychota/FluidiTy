@@ -482,6 +482,39 @@ TEST(BuildViscousScene, ClosedBox_IsFullOfLiquidWithOneSolid) {
   EXPECT_EQ(scene->equations.equation_count, 64U);
 }
 
+// The free plate of the coupled terms scene closes the top piece of cells 4 to 7 (z = 0.2 m), and pressure's free solid
+// term holds only the change of its motion over the step, so the geometry must carry the flow of the motion before
+// pressure there: area x the plate's velocity along z at the piece's centre, V_z + Omega_x r_y - Omega_y r_x with r the
+// centre minus the origin. Cell 4's piece at (0.05, 0.05, 0.2): r = (-0.07, -0.03, -0.04), V_z = 0.005 m/s, Omega =
+// (0.1, -0.2, 0.3) rad/s: 0.005 - 0.003 - 0.014 = -0.012 m/s, so -1.2e-4 m3/s through 0.01 m2.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildViscousScene, CoupledTermsPlate_ClosedPiecesCarryThePlateMotion) {
+  const CoupledTermsSceneSettings settings;
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(settings);
+  ASSERT_NE(scene, nullptr);
+  const grid::GridTables tables = FindTables(*scene);
+  const pressure::FacePieceGeometry* face_pieces = scene->pressure_scene->geometry.face_pieces->data();
+  int checked_count = 0;
+  for (std::int32_t y = 0; y < 2; ++y) {
+    for (std::int32_t x = 0; x < 2; ++x) {
+      const grid::FacePlaceIndex face =
+          grid::FindFacePlace(tables, grid::ToFacePieceId(Axis::kZ, grid::SizeLevel{0}, {.x = x, .y = y, .z = 2}));
+      ASSERT_NE(face.value, grid::kNoIndex);
+      const Vec3 centre = grid::ComputeFacePosition(tables, face);
+      const Vec3 arm = centre - settings.solid_origin;
+      const double velocity_along_z = settings.solid_velocity.z + (settings.solid_angular_velocity.x * arm.y)
+          - (settings.solid_angular_velocity.y * arm.x);
+      EXPECT_EQ(face_pieces[face.value].open_area, 0.0) << "x " << x << " y " << y;
+      EXPECT_NEAR(face_pieces[face.value].solid_volume_rate, 0.01 * velocity_along_z, 1e-18) << "x " << x << " y " << y;
+      ++checked_count;
+    }
+  }
+  EXPECT_EQ(checked_count, 4);
+  const grid::FacePlaceIndex cell_4_top =
+      grid::FindFacePlace(tables, grid::ToFacePieceId(Axis::kZ, grid::SizeLevel{0}, {.x = 0, .y = 0, .z = 2}));
+  EXPECT_NEAR(face_pieces[cell_4_top.value].solid_volume_rate, -1.2e-4, 1e-18);
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(CheckSolidFacesClosed, UnknownSolid_IsReported) {
   const std::unique_ptr<ViscousScene> scene = BuildOrFail(ClosedBoxSettings{});

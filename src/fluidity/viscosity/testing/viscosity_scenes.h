@@ -313,7 +313,8 @@ struct CoupledTermsSceneSettings {
 //   `spring_stiffness` N/m and carries the face mass of `layer_density` x w^3: its velocity before pressure is dt (-k x
 //   - m g) / m, with x the extension x* + `start_offset` of the rest extension x* = -(A p_1 + m g) / k, A = w^2 and p_1
 //   the hydrostatic pressure of the lowest water cell. The box's pushes are those of every liquid cell beside it, each
-//   through the face between them, and its motion before pressure is -g dt on Vz.
+//   through the face between them, its motion before pressure is -g dt on Vz, and its free_cubes entry gives the pieces
+//   it closes the flow of that motion (ApplyFreeSolidFlows).
 //   The box needs a clearance of at least two cells between it and each wall and the layer: a channel one cell across
 //   between two closed sides closes whole, so at 0.05 m, where the box 0.1 m wide centred at (0.1, 0.1, 0.2) leaves
 //   one cell on each side, every liquid cell under the box's top plane is solid and the scene does not build.
@@ -436,8 +437,8 @@ struct ViscousScene {
   std::vector<double> material_face_extension;
   std::vector<FreeSolidForViscousSolve> free_solids;
   // The free cubes whose motion before pressure ApplyFreeSolidFlows gives to the geometry, as the solid flow through
-  // the face pieces they close. The floating cube scene holds its cube; the other scenes hold none, so their free
-  // solids give no flow (the springy layer's box and the coupled terms scene's plate).
+  // the face pieces they close: the floating cube scene's cube and the springy layer's free box. The coupled terms
+  // scene's plate holds none: its pieces take the flow of its motion from the plate's solid velocity in the geometry.
   std::vector<FreeCubeShape> free_cubes;
   std::vector<contact::Solid> solids;  // Ascending solid_id, from 1.
   std::vector<double> solid_slip_length;  // m, one for each entry of `solids`.

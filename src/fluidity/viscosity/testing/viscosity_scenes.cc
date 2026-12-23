@@ -890,6 +890,7 @@ ApplyFreeBox(ViscousScene& scene, const SpringyLayerSettings& settings, double c
           .step_duration = settings.dt,
           .cell_width = cell_width,
           .solid_entry = 1,
+          .has_solid_flow = true,
       }
   );
 }

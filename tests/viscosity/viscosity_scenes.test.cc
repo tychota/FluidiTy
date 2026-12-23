@@ -407,6 +407,63 @@ TEST(ViscousScenesFunctional, SpringyLayerWithBox_BoxFacesClosedAndPushedByNinet
   EXPECT_NEAR(net_force.z, 0.0, 1e-15);
 }
 
+// The free box of the springy layer carries its motion before pressure, -g dt on Vz, through the 96 pieces it closes
+// (4 x 4 on each of its 6 sides, cells of 0.025 m), as the floating cube does: the 16 under it and the 16 over it
+// carry 0.025^2 x -9.81 x 0.01 m3/s, the 64 of its sides 0. Then a turning motion is given and applied again.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, SpringyLayerWithBox_ClosedPiecesCarryTheBoxMotion) {
+  const SpringyLayerSettings settings = {.cell_width = 0.025, .has_free_box = true};
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(settings);
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->free_cubes.size(), 1U);
+  const grid::GridTables tables = FindTables(*scene);
+  const pressure::FacePieceGeometry* face_pieces = scene->pressure_scene->geometry.face_pieces->data();
+  const double half_side = 0.5 * settings.free_box.side;
+  const auto is_inside_box = [&](Vec3 point) {
+    const Vec3 offset = point - settings.free_box.centre;
+    return std::abs(offset.x) < half_side && std::abs(offset.y) < half_side && std::abs(offset.z) < half_side;
+  };
+  std::vector<std::uint32_t> box_pieces;
+  for (std::uint32_t place = 0; place < ComputeFacePlaceCount(tables); ++place) {
+    const grid::FacePlaceIndex face{place};
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells) {
+      continue;
+    }
+    const bool is_low_inside = is_inside_box(grid::ComputeCellCenter(tables, grid::FindCellLow(tables, face)));
+    const bool is_high_inside = is_inside_box(grid::ComputeCellCenter(tables, grid::FindCellHigh(tables, face)));
+    if (is_low_inside != is_high_inside) {
+      EXPECT_EQ(face_pieces[place].open_area, 0.0) << "face place " << place;
+      box_pieces.push_back(place);
+    }
+  }
+  ASSERT_EQ(box_pieces.size(), 96U);
+  const double face_area = settings.cell_width * settings.cell_width;
+  const std::array<double, 6> sinking = {0.0, 0.0, -settings.gravity * settings.dt, 0.0, 0.0, 0.0};
+  const std::array<double, 6> turning = {0.1, -0.2, 0.3, 1.0, 2.0, 3.0};  // m/s, then rad/s.
+  int checked_count = 0;
+  for (const std::array<double, 6>& motion : {sinking, turning}) {
+    if (motion != sinking) {
+      for (std::size_t value = 0; value < motion.size(); ++value) {
+        scene->free_solid_motion_before_pressure[value] = motion[value];
+      }
+      ApplyFreeSolidFlows(*scene);
+    }
+    for (const std::uint32_t place : box_pieces) {
+      const grid::FacePlaceIndex face{place};
+      const double expected = ComputeRigidFlow(
+          motion,
+          settings.free_box.centre,
+          grid::ComputeFacePosition(tables, face),
+          static_cast<std::size_t>(grid::ToAxis(face)),
+          face_area
+      );
+      EXPECT_NEAR(face_pieces[place].solid_volume_rate, expected, 1e-15 * face_area) << "face place " << place;
+      ++checked_count;
+    }
+  }
+  EXPECT_EQ(checked_count, 192);
+}
+
 TEST(ViscousScenesFunctional, BathLayer_HasSixteenBottomFaces) {
   const std::unique_ptr<ViscousScene> scene = BuildOrFail(BathLayerSettings{});
   ASSERT_NE(scene, nullptr);
