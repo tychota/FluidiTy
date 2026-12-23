@@ -7,9 +7,11 @@
 // Idea: the viscous force on the liquid comes from how fast it deforms, measured at rate points
 //   (viscosity/deformation_rate.h). BuildRatePoints gives every cell that holds liquid a viscosity, the mixture of
 //   its ingredients, and three stretch points, one per axis. A stretch point reads the face pieces of its cell with
-//   the coefficient `sign x open_area / open_volume`, and the flow that moving solids push through blocked pieces
-//   goes into its `rate_from_solids`. Pressure's flow imbalance counts the same pieces, so in a cell with an
-//   equation the three stretch rates add up to minus the flow imbalance over the open volume. The stretch points
+//   the coefficient `sign x open_area / open_volume`, and the known flow that fixed or driven solids and materials
+//   push through blocked pieces goes into its `rate_from_solids`. A piece closed by a free solid moves with the
+//   solid's unknown motion, so the point stores `sign x area / open_volume` times the solid's velocity there, R,
+//   beside it. Pressure's flow imbalance counts the same pieces, so in a cell with an equation the three stretch rates
+//   add up to minus the flow imbalance over the open volume. The stretch points
 //   are read from the geometry alone, not from the equations, so a surface cell whose centre is in air but that
 //   holds liquid keeps its stretch points and its drag. An edge shear point is the half sum of two derivatives, each
 //   read from a pair of face pieces a cell width apart: a face that is missing sticks to the solid whose face lies on
@@ -133,10 +135,12 @@ struct RatePointInputs {
 //   Step 4 writes, in ascending cell place of each block in order, the three stretch points (x, y, z) of every active
 //   cell with filled_volume above 0, kAir surface cells with liquid included, whether or not it has an equation. A
 //   point's coefficients are by ascending face place, `sign x open_area / open_volume` with sign +1 on the high side,
-//   and its rate_from_solids is the sum of `sign x solid_volume_rate / open_volume`. The weight is 2 x viscosity x
-//   filled_volume. Points are written compactly from index 0. first_point_of_block is written for every block of the
-//   grid: 0 up to the first block of the range, the index of the block's first point for each block of the range, and
-//   the number of points from the end of the range on.
+//   and its rate_from_solids is the sum of `sign x solid_volume_rate / open_volume` over its pieces but those closed
+//   by a free solid (open area 0, centre in or on the solid by rule M's (m3) test). Such a piece adds
+//   `sign x area / open_volume` x R(piece centre) to the point's stored solid coefficients: the solid's flow through
+//   it at the unknown motion. The weight is 2 x viscosity x filled_volume. Points are written compactly from index 0.
+//   first_point_of_block is written for every block of the grid: 0 up to the first block of the range, the index of
+//   the block's first point for each block of the range, and the number of points from the end of the range on.
 //   Step 4 also writes the edge shear points. Each same-size edge is built once, by the lowest CellId among its cells
 //   (liquid or not), as the half sum of the derivatives along its two axes with coefficients -/+ 0.5 / h on a face
 //   pair. The weight is the shear weight of the four quarters (ComputeShearWeight), and no point is made at zero
@@ -245,8 +249,10 @@ struct RatePointInputs {
 //                            faces of x and y in their own layer only, one plane, and the fine cells of the layer
 //                            have no read face of z within the window of the fit. The fit is not loosened, so the
 //                            build fails there
-//        kInternalFault      the search for the faces of a fit failed (cell_index the cell); reported with the fitted
-//                            failures, or the grouping of the list by face failed; on the GPU also the buffers hold no
+//        kInternalFault      a stretch point reads three distinct free solids (cell_index the cell; a point stores
+//                            one and folds a second in, so a third is a fault of FluidiTy's solid lists); the search
+//                            for the faces of a fit failed (cell_index the cell), reported with the fitted
+//                            failures; or the grouping of the list by face failed; on the GPU also the buffers hold no
 //                            order buffers, a prefix sum of the build fails with a buffer error that is neither a
 //                            size mismatch (that is kBuffersTooSmall, as an overflow of the totals) nor a failed
 //                            launch (kRunOnCallFailed), or the status record holds a key that no item gives

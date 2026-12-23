@@ -8,12 +8,14 @@
 //   lowest CellId. A stretch point measures how fast the liquid of a cell stretches along one axis. The cell's liquid
 //   leaves through its high side and enters through its low side, so the stretch rate is the outflow minus the inflow
 //   divided by the cell's open volume: each face piece adds `sign x open_area / open_volume` times its velocity, with
-//   sign +1 on the high side and -1 on the low side. The part of the flow that a moving solid pushes through a blocked
-//   piece is known, so it goes into `rate_from_solids` as `sign x solid_volume_rate / open_volume`. Pressure counts
-//   the same face pieces with the same values, so in a cell with an equation the three stretch rates of the cell add
-//   up to minus its flow imbalance over its open volume. The divisor is the open volume, the part of the cell outside
-//   every solid, so a cell cut by the liquid surface keeps the exact derivative; the weight uses the filled volume,
-//   the liquid that the point stands for.
+//   sign +1 on the high side and -1 on the low side. The part of the flow that a fixed or driven solid or a material
+//   pushes through a blocked piece is known, so it goes into `rate_from_solids` as `sign x solid_volume_rate /
+//   open_volume`. A piece that a free solid closes moves with the solid's unknown motion xi: the point stores
+//   `sign x area / open_volume` times the solid's velocity at the piece's centre, R xi, beside it, and nothing of the
+//   piece in `rate_from_solids`. Pressure counts the same face pieces with the same values (a free solid's at xi), so
+//   in a cell with an equation the three stretch rates of the cell add up to minus its flow imbalance over its open
+//   volume. The divisor is the open volume, the part of the cell outside every solid, so a cell cut by the liquid
+//   surface keeps the exact derivative; the weight uses the filled volume, the liquid that the point stands for.
 //   An edge shear point measures the shear between two axes at a cell edge that four cells of one size share. It
 //   is the half sum of two derivatives, each a difference of two faces of one axis a cell width apart, with
 //   coefficients -/+ 0.5 / cell width. Each face of the pair is read or missing (rule M). A pair with one missing face
@@ -70,7 +72,8 @@
 //          ComputeIsEdgeCellCrossed, ComputeIsOpenConnection, ComputeSquaredCellOffset, ReplacementPairSearch,
 //          ApplyBetterReplacementPair, FindReplacementPair, kMaxEdgeShearCoefficients, EdgeShearTerms, ApplyFaceTerm,
 //          ApplyDerivativeTerms, SolidRecordInputs, FindMaterialFaceEntry, FindFreeSolidEntry, kSolidCoefficientCount,
-//          PointSolid, SolidTermSet, FindSolidOrigin, ApplySolidTerm, ApplyFinalSolidTerms
+//          PointSolid, SolidTermSet, FindSolidOrigin, ApplySolidTerm, ApplyFinalSolidTerms, FindFreeSolidAtFace,
+//          ApplyClosedStretchPiece
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h),
 //          GridTables, FindCellLow, ToCellId, ToAxis, FindCellPlace, FindFacePlace, ComputeFaceArea,
 //          ComputeFacePosition, ComputeCellCenter, ComputeCellWidth (grid/grid_tables.h), FindFacePieces,
@@ -226,14 +229,6 @@ FLUIDITY_CPU_AND_GPU inline std::int32_t ComputeStretchCoefficientCount(
   return coefficient_count;
 }
 
-// Where BuildStretchPointsOfCell writes: three points, one per axis in x, y, z order, and the coefficients of all
-// three one after the other from first_coefficient.
-struct StretchPointOutputs {
-  DeformationRatePoint* points;  // 3 entries.
-  FaceCoefficient* coefficients;  // The whole coefficient array; the cell's start at first_coefficient.
-  std::int32_t first_coefficient;  // Index into `coefficients` of the first coefficient of the x point.
-};
-
 // What one face piece adds to a stretch point.
 struct StretchPieceValues {
   double coefficient = 0;  // 1/m: sign x open_area / open_volume.
@@ -272,79 +267,6 @@ FLUIDITY_CPU_AND_GPU inline StretchPieceValues ComputeStretchPieceValues(
     return {.item = {.error = ViscosityError::kNotFinite, .face_place = face.value, .magnitude = solid_rate}};
   }
   return {.coefficient = coefficient, .solid_rate = solid_rate};
-}
-
-// Writes the three stretch points of the active cell at `cell`.
-//
-// Method: for each axis, in x, y, z order, the face pieces of the cell on that axis in ascending face place. A piece
-//   on the high side has sign +1, one on the low side -1 (the cell is the piece's low end on the high side). A piece
-//   with open area above 0 adds the coefficient sign x open_area / open_volume. Every piece, blocked or not, adds
-//   sign x solid_volume_rate / open_volume to rate_from_solids, the value pressure's flow imbalance adds for the
-//   same piece. The weight is ComputeStretchWeight(viscosity, filled_volume).
-// Units: coefficients in 1/m, rate_from_solids in 1/s, the weight in kg m2/s.
-// Example: a cell of 0.1 m with open volume 1e-3 m3 whose x sides are each half open (5e-3 m2) and half blocked by a
-//   solid that moves at 0.1 m/s along +x (solid_volume_rate 5e-4 m3/s on each side): the coefficients of the x point
-//   are -5 (low side) and +5 (high side), and rate_from_solids = (5e-4 - 5e-4) / 1e-3 = 0.
-// Fails: kBadInput   open_volume is not above 0 or not finite, or a piece has a negative open area (magnitude the
-//                    value; face_place the piece for an area)
-//        kNotFinite  a coefficient, a solid rate or the weight is not finite (face_place the piece for the first two)
-// Requires: `cell` is an active place of `tables`; `cell_geometry` is its geometry with filled_volume above 0;
-//   `face_pieces` covers its face places; viscosity (Pa s) is finite and not negative; `outputs` has room for 3 points
-//   and ComputeStretchCoefficientCount(...) coefficients from first_coefficient.
-FLUIDITY_CPU_AND_GPU inline RatePointItemResult BuildStretchPointsOfCell(
-    const grid::GridTables& tables,
-    const pressure::CellGeometry& cell_geometry,
-    const pressure::FacePieceGeometry* face_pieces,
-    grid::CellPlaceIndex cell,
-    double viscosity,
-    const StretchPointOutputs& outputs
-) {
-  const double open_volume = cell_geometry.open_volume;
-  if (!math::IsFinite(open_volume) || !(open_volume > 0.0)) {
-    return {.error = ViscosityError::kBadInput, .magnitude = open_volume};
-  }
-  const double point_weight = ComputeStretchWeight(viscosity, cell_geometry.filled_volume);
-  if (!math::IsFinite(point_weight)) {
-    return {.error = ViscosityError::kNotFinite, .magnitude = point_weight};
-  }
-  const grid::CellFacePieces pieces = grid::FindFacePieces(tables, cell);
-  std::int32_t next_coefficient = outputs.first_coefficient;
-  for (int axis_number = 0; axis_number < 3; ++axis_number) {
-    const auto axis = static_cast<Axis>(axis_number);
-    std::int32_t axis_coefficient_count = 0;
-    double rate_from_solids = 0.0;
-    for (int piece = 0; piece < pieces.count; ++piece) {
-      const grid::FacePlaceIndex face = pieces.faces[piece];
-      if (grid::ToAxis(face) != axis) {
-        continue;
-      }
-      const pressure::FacePieceGeometry piece_geometry = face_pieces[face.value];
-      const StretchPieceValues values = ComputeStretchPieceValues(tables, cell, face, piece_geometry, open_volume);
-      if (values.item.error != ViscosityError::kNone) {
-        return values.item;
-      }
-      rate_from_solids += values.solid_rate;
-      if (piece_geometry.open_area > 0.0) {
-        outputs.coefficients[next_coefficient] = {.face_piece_index = face, .coefficient = values.coefficient};
-        ++next_coefficient;
-        ++axis_coefficient_count;
-      }
-    }
-    if (!math::IsFinite(rate_from_solids)) {
-      return {.error = ViscosityError::kNotFinite, .magnitude = rate_from_solids};
-    }
-    outputs.points[axis_number] = {
-        .kind = RatePointKind::kStretch,
-        .first_axis = axis,
-        .second_axis = axis,
-        .cell = grid::ToCellId(tables, cell),
-        .first_coefficient = next_coefficient - axis_coefficient_count,
-        .coefficient_count = axis_coefficient_count,
-        .point_weight = point_weight,
-        .rate_from_solids = rate_from_solids,
-    };
-  }
-  return {};
 }
 
 // ---- Edge shear points ----
@@ -491,6 +413,24 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeHasFaceInertia(const EdgeShearInputs& in
   return ends == pressure::FacePieceEnds::kLiquidToLiquid || ends == pressure::FacePieceEnds::kLiquidToAir;
 }
 
+// The solid index (in inputs.solids) of the free solid whose surface the centre of the face piece `face` lies in or on
+// (ComputeDistanceToSolid at most kSolidPlaneTolerance x `cell_width`, m), the first such entry of
+// inputs.records.free_solids; -1 when none. This is the test of rule M's (m3).
+FLUIDITY_CPU_AND_GPU inline int
+FindFreeSolidAtFace(const EdgeShearInputs& inputs, grid::FacePlaceIndex face, double cell_width) {
+  const Vec3 centre = grid::ComputeFacePosition(inputs.tables, face);
+  const double tolerance_length = kSolidPlaneTolerance * cell_width;
+  for (int free_entry = 0; free_entry < inputs.records.free_solid_count; ++free_entry) {
+    const auto solid_index = static_cast<int>(inputs.records.free_solids[free_entry].solid_entry);
+    const contact::Solid& free_solid = inputs.solids[solid_index];
+    const double distance = contact::ComputeDistanceToSolid(free_solid, free_solid.pose_at_step_start, centre).distance;
+    if (distance <= tolerance_length) {
+      return solid_index;
+    }
+  }
+  return -1;
+}
+
 // Gives the class rule M gives the face at `face`. `cell_width` (m) is the width of the cells of the pair, for the
 // tolerance kSolidPlaneTolerance x cell_width.
 //
@@ -507,15 +447,11 @@ ComputeEdgeFaceClass(const EdgeShearInputs& inputs, grid::FacePlaceIndex face, d
   if (FindMaterialFaceEntry(inputs.records, face) >= 0) {
     return EdgeFaceClass::kMissingNearMaterial;
   }
+  if (FindFreeSolidAtFace(inputs, face, cell_width) >= 0) {
+    return EdgeFaceClass::kMissingInFreeSolid;
+  }
   const Vec3 centre = grid::ComputeFacePosition(inputs.tables, face);
   const double tolerance_length = kSolidPlaneTolerance * cell_width;
-  for (int free_entry = 0; free_entry < inputs.records.free_solid_count; ++free_entry) {
-    const contact::Solid& free_solid = inputs.solids[inputs.records.free_solids[free_entry].solid_entry];
-    const double distance = contact::ComputeDistanceToSolid(free_solid, free_solid.pose_at_step_start, centre).distance;
-    if (distance <= tolerance_length) {
-      return EdgeFaceClass::kMissingInFreeSolid;
-    }
-  }
   const pressure::FacePieceGeometry& piece = inputs.geometry.face_pieces[face.value];
   const bool is_closed = ComputeIsEdgeFaceClosed(inputs, face);
   const bool has_inertia = ComputeHasFaceInertia(inputs, face);
@@ -1383,6 +1319,154 @@ ApplyFinalSolidTerms(const EdgeShearInputs& inputs, const SolidTermSet& terms, d
     rate_from_solids += rate;
   }
   return stored;
+}
+
+// ---- Stretch points ----
+
+// Where BuildStretchPointsOfCell writes: three points, one per axis in x, y, z order, the coefficients of all three one
+// after the other from first_coefficient, and the solid each point stores.
+struct StretchPointOutputs {
+  DeformationRatePoint* points;  // 3 entries.
+  FaceCoefficient* coefficients;  // The whole coefficient array; the cell's start at first_coefficient.
+  std::int32_t first_coefficient;  // Index into `coefficients` of the first coefficient of the x point.
+  PointSolid* solids;  // 3 entries: the solid each point stores beside it (A60), solid_index -1 for none.
+};
+
+// Adds what the closed face piece `face` (open area 0) of the active cell at `cell` gives the stretch point of its
+// axis.
+// A piece that is not a near material face and whose centre lies in or on a free solid (rule M's order: (m2) before
+// (m3), FindFreeSolidAtFace) moves with the solid's unknown motion xi: it adds sign x area / open_volume times the
+// solid's velocity along the axis at the piece's centre to that solid's terms in `free_solid_terms` (ApplySolidTerm),
+// and nothing to `rate_from_solids`. Any other piece adds its `solid_rate` (1/s, sign x solid_volume_rate /
+// open_volume) to `rate_from_solids`. Requires: the cell's open volume is above 0 and finite.
+FLUIDITY_CPU_AND_GPU inline void ApplyClosedStretchPiece(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    grid::FacePlaceIndex face,
+    double solid_rate,
+    SolidTermSet& free_solid_terms,
+    double& rate_from_solids
+) {
+  const grid::GridTables& tables = inputs.tables;
+  const double cell_width =
+      grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+  const bool is_near_material_face = FindMaterialFaceEntry(inputs.records, face) >= 0;
+  const int free_solid_index = is_near_material_face ? -1 : FindFreeSolidAtFace(inputs, face, cell_width);
+  if (free_solid_index < 0) {
+    rate_from_solids += solid_rate;
+    return;
+  }
+  // The piece moves with the free solid: its flow is area x R xi at its centre.
+  const bool is_high_side = grid::FindCellLow(tables, face).value == cell.value;
+  const double side_sign = is_high_side ? 1.0 : -1.0;
+  const double open_volume = inputs.geometry.cells[cell.value].open_volume;
+  const double coefficient_on_solid = side_sign * grid::ComputeFaceArea(tables, face) / open_volume;
+  double unused_known_rate = 0.0;
+  ApplySolidTerm(
+      inputs,
+      free_solid_index,
+      coefficient_on_solid,
+      grid::ToAxis(face),
+      grid::ComputeFacePosition(tables, face),
+      0.0,
+      free_solid_terms,
+      unused_known_rate
+  );
+}
+
+// Writes the three stretch points of the active cell at `cell` and the solid each one stores.
+//
+// Method: for each axis, in x, y, z order, the face pieces of the cell on that axis in ascending face place. A piece
+//   on the high side has sign +1, one on the low side -1 (the cell is the piece's low end on the high side). A piece
+//   with open area above 0 adds the coefficient sign x open_area / open_volume. A closed piece that is not a near
+//   material face and whose centre lies in or on a free solid (rule M's (m3) test) moves with the solid's unknown
+//   motion xi: it adds sign x area / open_volume times the solid's velocity along the axis at the piece's centre, R xi,
+//   to the coefficients R of that solid, and nothing to rate_from_solids. Every other piece adds
+//   sign x solid_volume_rate / open_volume to rate_from_solids, the value pressure's flow imbalance adds for the same
+//   piece: the known flow of a fixed or driven solid, or the blocked part of a material at its velocity before
+//   pressure (ApplyClosedStretchPiece for a closed piece). A point that reads two free solids stores the lower solid
+//   index and folds the other into rate_from_solids at its motion before pressure (ApplyFinalSolidTerms). The weight
+//   is ComputeStretchWeight(viscosity, filled_volume).
+// Why: the flow imbalance of pressure holds a free solid's flow at xi (its geometry's solid_volume_rate, the flow at
+//   xi_before, plus the push times the change of the motion), so the stretch points read the same flow at xi, and the
+//   viscous normal stress on the solid is in E. Read at xi_before, in rate_from_solids, it would pin the liquid beside
+//   the solid to xi_before with a weight that grows with the viscosity, and the drag on the solid would stop growing
+//   with it.
+// Units: coefficients in 1/m, rate_from_solids in 1/s, the weight in kg m2/s.
+// Example: a cell of 0.1 m with open volume 1e-3 m3 whose x sides are each half open (5e-3 m2) and half blocked by a
+//   driven solid that moves at 0.1 m/s along +x (solid_volume_rate 5e-4 m3/s on each side): the coefficients of the x
+//   point are -5 (low side) and +5 (high side), and rate_from_solids = (5e-4 - 5e-4) / 1e-3 = 0. The same cell with its
+//   high x side closed by a free box: that piece adds +10 on V_x (and the arm's parts on Omega) and nothing to
+//   rate_from_solids.
+// Fails: kBadInput      open_volume is not above 0 or not finite, or a piece has a negative open area (magnitude the
+//                       value; face_place the piece for an area)
+//        kNotFinite     a coefficient, a solid rate, rate_from_solids or the weight is not finite (face_place the
+//                       piece for the first two)
+//        kInternalFault a point reads three distinct free solids (SolidTermSet::is_over_full)
+// Requires: `cell` is an active place of inputs.tables, with filled_volume above 0; inputs.geometry covers its face
+//   places; viscosity (Pa s) is finite and not negative; `outputs` has room for 3 points, 3 solids and
+//   ComputeStretchCoefficientCount(...) coefficients from first_coefficient.
+FLUIDITY_CPU_AND_GPU inline RatePointItemResult BuildStretchPointsOfCell(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    double viscosity,
+    const StretchPointOutputs& outputs
+) {
+  const grid::GridTables& tables = inputs.tables;
+  const pressure::CellGeometry& cell_geometry = inputs.geometry.cells[cell.value];
+  const double open_volume = cell_geometry.open_volume;
+  if (!math::IsFinite(open_volume) || !(open_volume > 0.0)) {
+    return {.error = ViscosityError::kBadInput, .magnitude = open_volume};
+  }
+  const double point_weight = ComputeStretchWeight(viscosity, cell_geometry.filled_volume);
+  if (!math::IsFinite(point_weight)) {
+    return {.error = ViscosityError::kNotFinite, .magnitude = point_weight};
+  }
+  const grid::CellFacePieces pieces = grid::FindFacePieces(tables, cell);
+  std::int32_t next_coefficient = outputs.first_coefficient;
+  for (int axis_number = 0; axis_number < 3; ++axis_number) {
+    const auto axis = static_cast<Axis>(axis_number);
+    std::int32_t axis_coefficient_count = 0;
+    double rate_from_solids = 0.0;
+    SolidTermSet free_solid_terms;
+    for (int piece = 0; piece < pieces.count; ++piece) {
+      const grid::FacePlaceIndex face = pieces.faces[piece];
+      if (grid::ToAxis(face) != axis) {
+        continue;
+      }
+      const pressure::FacePieceGeometry piece_geometry = inputs.geometry.face_pieces[face.value];
+      const StretchPieceValues values = ComputeStretchPieceValues(tables, cell, face, piece_geometry, open_volume);
+      if (values.item.error != ViscosityError::kNone) {
+        return values.item;
+      }
+      if (piece_geometry.open_area > 0.0) {
+        outputs.coefficients[next_coefficient] = {.face_piece_index = face, .coefficient = values.coefficient};
+        ++next_coefficient;
+        ++axis_coefficient_count;
+        rate_from_solids += values.solid_rate;
+        continue;
+      }
+      ApplyClosedStretchPiece(inputs, cell, face, values.solid_rate, free_solid_terms, rate_from_solids);
+    }
+    if (free_solid_terms.is_over_full) {
+      return {.error = ViscosityError::kInternalFault};
+    }
+    outputs.solids[axis_number] = ApplyFinalSolidTerms(inputs, free_solid_terms, rate_from_solids);
+    if (!math::IsFinite(rate_from_solids)) {
+      return {.error = ViscosityError::kNotFinite, .magnitude = rate_from_solids};
+    }
+    outputs.points[axis_number] = {
+        .kind = RatePointKind::kStretch,
+        .first_axis = axis,
+        .second_axis = axis,
+        .cell = grid::ToCellId(tables, cell),
+        .first_coefficient = next_coefficient - axis_coefficient_count,
+        .coefficient_count = axis_coefficient_count,
+        .point_weight = point_weight,
+        .rate_from_solids = rate_from_solids,
+    };
+  }
+  return {};
 }
 
 // An edge shear point, or why there is none.

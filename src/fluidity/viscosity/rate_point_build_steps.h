@@ -319,18 +319,13 @@ FLUIDITY_CPU_AND_GPU inline CellPointsResult WritePointsOfCellAt(const RatePoint
   auto next_coefficient = static_cast<std::int32_t>(call.first_coefficient_of_cell[item]);
   // Step 3: the three stretch points, with the given faces.
   if (call.inputs.geometry.cells[place].filled_volume > 0.0) {
+    PointSolid stretch_solids[3] = {};  // NOLINT(modernize-avoid-c-arrays)
     StretchPointOutputs outputs{};
     outputs.points = call.points + next_point;
     outputs.coefficients = call.coefficients;
     outputs.first_coefficient = next_coefficient;
-    RatePointItemResult built = BuildStretchPointsOfCell(
-        call.inputs.tables,
-        call.inputs.geometry.cells[place],
-        call.inputs.geometry.face_pieces,
-        cell,
-        call.cell_viscosity[place],
-        outputs
-    );
+    outputs.solids = stretch_solids;
+    RatePointItemResult built = BuildStretchPointsOfCell(call.inputs, cell, call.cell_viscosity[place], outputs);
     if (built.error == ViscosityError::kNone) {
       built = ApplyGivenStretchFaces(call.inputs, outputs.points, call.coefficients);
     }
@@ -341,9 +336,10 @@ FLUIDITY_CPU_AND_GPU inline CellPointsResult WritePointsOfCellAt(const RatePoint
     }
     if (call.solid_index_of_point != nullptr) {
       for (std::uint32_t stretch = 0; stretch < 3; ++stretch) {
-        call.solid_index_of_point[next_point + stretch] = -1;
+        call.solid_index_of_point[next_point + stretch] = stretch_solids[stretch].solid_index;
         for (int value = 0; value < kSolidCoefficientCount; ++value) {
-          call.solid_point_coefficients[(std::uint64_t{next_point + stretch} * kSolidCoefficientCount) + value] = 0.0;
+          call.solid_point_coefficients[(std::uint64_t{next_point + stretch} * kSolidCoefficientCount) + value] =
+              stretch_solids[stretch].coefficients[value];
         }
       }
     }
@@ -514,18 +510,13 @@ FindRatePointFailureOfKey(const RatePointBuildCall& call, std::uint32_t point_co
     }
     DeformationRatePoint scratch_points[3] = {};  // NOLINT(modernize-avoid-c-arrays)
     FaceCoefficient scratch_coefficients[grid::kMaxCellFacePieces] = {};  // NOLINT(modernize-avoid-c-arrays)
+    PointSolid scratch_solids[3] = {};  // NOLINT(modernize-avoid-c-arrays)
     StretchPointOutputs outputs{};
     outputs.points = scratch_points;
     outputs.coefficients = scratch_coefficients;
     outputs.first_coefficient = 0;
-    RatePointItemResult built = BuildStretchPointsOfCell(
-        call.inputs.tables,
-        call.inputs.geometry.cells[place],
-        call.inputs.geometry.face_pieces,
-        cell,
-        call.cell_viscosity[place],
-        outputs
-    );
+    outputs.solids = scratch_solids;
+    RatePointItemResult built = BuildStretchPointsOfCell(call.inputs, cell, call.cell_viscosity[place], outputs);
     if (built.error == ViscosityError::kNone) {
       built = ApplyGivenStretchFaces(call.inputs, scratch_points, scratch_coefficients);
     }

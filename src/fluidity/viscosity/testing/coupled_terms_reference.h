@@ -43,13 +43,12 @@
 //   of the grid), each with the rule that makes it written in its `source`. The reference does not copy the builder: it
 //   applies the rules of design 06 steps 2 and 3, (M), the four missing-face cases, (a) and (b), to a small table of
 //   the faces of the scene. The shear points that read the near face count the liquid quarters around their edge for
-//   their weight: four between cells 1, 3, 5 and 7, three at the corner of cells 0 to 3, beside the blob. A free
-//   solid's stretch part is read at its motion before the pressure step, as for a material: the viscous normal force of
-//   the change of the motion in the step is left out of the liquid, and not given to the solid. This lag gives the
-//   liquid at each stretch point that touches the solid in plug motion an extra inertia of 2 mu dt V / h^2, with V the
-//   cell volume and h the cell width, where the exact term is 0. Example: the velocity operator's entry for the near
-//   face with itself is the face mass 0.12 plus the sum over the rate points of dt x weight x coefficient^2 (see the
-//   test).
+//   their weight: four between cells 1, 3, 5 and 7, three at the corner of cells 0 to 3, beside the blob. A stretch
+//   point reads the piece that the free solid closes at the solid's motion, R xi, in E: the four stretch z points of
+//   cells 4 to 7 have +area / volume = 10 1/m on the solid's velocity along z at the centre of their top piece, and no
+//   part of the solid in g. The near face's blocked part is still read at w_before, in g. Example: the velocity
+//   operator's entry for the near face with itself is the face mass 0.12 plus the sum over the rate points of dt x
+//   weight x coefficient^2 (see the test).
 //
 // How the table is checked against the builder: each point records whether it touches the near face or the free solid
 //   (a face it reads, or one that its rules look at). The scene's twin, with the face between cells 1 and 3 open and
@@ -145,10 +144,9 @@ struct ReferenceRatePoint {
   bool is_shear = false;
   // Whether the near face, or a face of the free solid, is one of the faces the point reads or one that its rules look
   // at (a face of its nominal pair, a face of a candidate pair of rule (b) or the piece of a candidate connection). A
-  // point that touches neither has the same value whatever a builder makes of those faces. A stretch point does not
-  // set touches_free_solid: it reads the solid's blocked part at the motion before pressure through
-  // solid_volume_rate, as the builder does for a driven solid, so the two agree on the open twin and the test
-  // compares it. A shear point sets it, since rule (a) reads the solid's faces.
+  // point that touches neither has the same value whatever a builder makes of those faces. A shear point sets
+  // touches_free_solid when rule (a) reads the solid's faces, a stretch point when one of its pieces lies on the solid
+  // (the piece is read at the solid's motion).
   bool touches_near_face = false;
   bool touches_free_solid = false;
   int cell_number = 0;  // The cell that builds it: the cell of a stretch point, the lowest cell around a shear edge.

@@ -525,23 +525,25 @@ void ApplyStretchPointsOfCell(
     for (int side = 0; side <= 1; ++side) {
       const double sign = side == 0 ? -1.0 : 1.0;
       const FaceInfo face = ComputeFaceInfo(variant, axis, ToMoved(cell, axis, side));
-      // A stretch point reads a free solid at its motion before pressure, as the builder reads a driven solid, so it
-      // does not touch the free solid in the sense of ReferenceRatePoint.
       FaceTouches touches;
       ApplyFaceTouch(face, touches);
       point.touches_near_face = point.touches_near_face || touches.near_face;
+      point.touches_free_solid = point.touches_free_solid || touches.free_solid;
       if (face.kind == FaceKind::kLiquid) {
         ApplyEntry(point.entries, face.unknown_index, sign * kFaceArea / kCellVolume);
       } else if (face.kind == FaceKind::kNearMaterialFace) {
         // The piece is closed, so it has no coefficient; its blocked part is read at w_before.
         point.rate_from_solids += sign * kBlockedArea * near_face_before / kCellVolume;
         point.source += "; the blocked part of the near face at w_before in g";
-      } else if (face.kind == FaceKind::kInFreeSolid || face.kind == FaceKind::kGivenOnPlate) {
-        // The solid's flow through the piece, at the motion before pressure (the given motion of the twin's plate).
+      } else if (face.kind == FaceKind::kInFreeSolid) {
+        // The piece moves with the free solid, so its flow is the solid's velocity along the axis at the piece's
+        // centre, R xi: sign x area / open_volume on the six numbers ("Coupled terms", E = [E_u E_w E_s R]).
+        ApplySolidEntries(point.entries, axis, face.centre, sign * kFaceArea / kCellVolume);
+        point.source += "; the free solid's part on its motion, R xi";
+      } else if (face.kind == FaceKind::kGivenOnPlate) {
+        // The driven plate's flow through the piece is known: its given motion, in g.
         point.rate_from_solids += sign * kFaceArea * ComputeSolidVelocityBefore(axis, face.centre) / kCellVolume;
-        point.source += face.kind == FaceKind::kGivenOnPlate
-            ? "; the given plate's part at its motion before the step in g"
-            : "; the free solid's part at its motion before the step in g";
+        point.source += "; the given plate's part at its motion in g";
       }
     }
     ApplyNewRatePoint(reference, std::move(point));

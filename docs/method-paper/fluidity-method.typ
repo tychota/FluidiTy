@@ -5939,18 +5939,18 @@ the origin is the centre of mass; otherwise it holds the coupling $m [r]_times$ 
 require it: `origin_at_start` is the centre of mass, $I_"start"$ is in world axes about it, and the motion given to
 the contact code, the velocity of the centre of the solid's pose, is $V + Omega times ("centre" - "origin")$.) The
 push of the pressures $-Delta t thin D_xi^T bold(z)$ plus the viscous push $-Delta t thin R^T E_s^T W (E bold(x) +
-bold(g))$ is $M_"solid" (bold(xi) - bold(xi)_"before")$: the identity of the paragraph on the force on every solid. As
-for a material, the stretch points read the blocked part of the solid at the motion before pressure,
-$bold(xi)_"before"$, through `solid_volume_rate`. This is a lag: the viscous normal stress of the change of the motion
-in the step is left out of the liquid and is not given to the solid. In plug motion, where the liquid moves with the
-solid and the exact term is 0, a stretch point that touches the solid with its whole face reads the rate
-$(n dot V_"before" - n dot V) \/ h$ instead of 0. With its weight $2 mu V_"cell"$ and its coefficient $1 \/ h$ on the
-normal velocity, the lag gives the liquid there a spurious extra inertia of $2 mu thin Delta t thin V_"cell" \/ h^2$,
-with $V_"cell"$ the cell volume. With $mu = 50$ Pa s, $h = 0.1$ m and $Delta t = 0.01$ s it is $0.1$ kg for each such
-point, against the solid's mass of 0.5 kg in the reference scene. The term is still 0 at rest and as the viscosity
-goes to 0. The lag does not decide the symmetry: reading the solid at $bold(xi)$ would put the entries $c thin R$ on
-the six numbers into $E$ instead of a value into $bold(g)$, and $M + Delta t thin E^T W E$ is symmetric and positive
-with either $E$. The lag is kept so that a free solid is read as a material is, through `solid_volume_rate`.
+bold(g))$ is $M_"solid" (bold(xi) - bold(xi)_"before")$: the identity of the paragraph on the force on every solid.
+Unlike a material, the solid is read at its unknown motion in the stretch points too. A stretch point of a cell whose
+face piece of area $A$ the solid closes puts $plus.minus A \/ V_"open"$ times $R(y) bold(xi)$ into its rate, with $y$
+the centre of the piece, and nothing of that piece into $bold(g)$, so $E = [E_u thin E_w thin E_s R]$. Pressure holds
+the flow of the piece at $bold(xi)$ as well (the `solid_volume_rate` at $bold(xi)_"before"$ plus the push times the
+change), so the stretch rates of a cell still add up to minus its flow imbalance over its open volume. Read at
+$bold(xi)_"before"$ instead, through `solid_volume_rate`, the stretch point would pin the liquid beside the solid to
+the motion before pressure with a weight $2 mu V_"cell"$ that grows with the viscosity: the drag on the solid would
+then stop growing with $mu$. A cube that sinks in a closed box of syrup, read that way, keeps 10.7 % of its speed
+after a step at $mu = 10^3$ Pa s and still 6.5 % at $10^6$ Pa s, where the share should fall as $1 \/ mu$; read at
+$bold(xi)$, it keeps 4.2 % and 0.0045 %. Both forms give a symmetric and positive $M + Delta t thin E^T W E$. A
+piece that the solid blocks only in part keeps the blocked part in $bold(g)$ at $bold(xi)_"before"$.
 
 *A sealed gas blob.* Gas with $p V^gamma$ constant obeys $Delta q = -gamma p_0 Delta V \/ V$ for a small change about
 the background pressure $p_0$ of the blob (its absolute pressure, `background_pressure`, not the atmosphere's). Liquid

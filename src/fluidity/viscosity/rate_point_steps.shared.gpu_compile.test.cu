@@ -18,7 +18,6 @@ namespace {
 // `output`.
 __global__ void ComputeWithEverySharedRatePointStep(
     grid::GridTables tables,
-    const pressure::CellGeometry* cell_geometries,
     const pressure::FacePieceGeometry* face_pieces,
     const CellAmountsOnProcessor amounts,
     const EdgeShearInputs shear_inputs,
@@ -29,9 +28,14 @@ __global__ void ComputeWithEverySharedRatePointStep(
   const grid::CellPlaceIndex cell{.value = 0};
   const CellViscosityResult cell_viscosity = ComputeCellViscosity(tables, cell, amounts);
   const std::int32_t coefficient_count = ComputeStretchCoefficientCount(tables, face_pieces, cell);
-  const StretchPointOutputs outputs = {.points = points, .coefficients = coefficients, .first_coefficient = 0};
-  const RatePointItemResult item =
-      BuildStretchPointsOfCell(tables, cell_geometries[0], face_pieces, cell, cell_viscosity.viscosity, outputs);
+  PointSolid solids[3] = {};  // NOLINT(modernize-avoid-c-arrays)
+  const StretchPointOutputs outputs = {
+      .points = points,
+      .coefficients = coefficients,
+      .first_coefficient = 0,
+      .solids = solids,
+  };
+  const RatePointItemResult item = BuildStretchPointsOfCell(shear_inputs, cell, cell_viscosity.viscosity, outputs);
   CellShearPoints shear_points;
   const RatePointItemResult shear_item = BuildShearPointsOfCell(shear_inputs, cell, shear_points);
   CellFittedPoints fitted_points;
@@ -43,7 +47,7 @@ __global__ void ComputeWithEverySharedRatePointStep(
       + static_cast<double>(static_cast<int>(scale_item.error));
   output[0] = cell_viscosity.viscosity + static_cast<double>(coefficient_count);
   output[1] = static_cast<double>(static_cast<int>(item.error))
-      + static_cast<double>(static_cast<int>(cell_viscosity.item.error));
+      + static_cast<double>(static_cast<int>(cell_viscosity.item.error)) + static_cast<double>(solids[0].solid_index);
   output[2] = static_cast<double>(static_cast<int>(shear_item.error)) + static_cast<double>(shear_points.point_count)
       + static_cast<double>(shear_points.coefficient_count);
 }

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <expected>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -49,6 +50,8 @@ using testing::RatePointFixture;
 
 constexpr double kViscosity = 50;  // Pa s, the coupled terms scene's.
 constexpr double kSentinel = 7.0;  // What the outputs hold before a call: no solve writes it.
+// The spacing of doubles at 1, 2^-52: eps x |w| is at least one unit in the last place of w.
+constexpr double kMachineEpsilon = std::numeric_limits<double>::epsilon();
 constexpr std::uint64_t kStaleMark = 99;  // A mark left by an earlier call.
 
 // The limits of the comparison with the dense reference, as the coupled blob test derives them: the outer loop stops
@@ -179,11 +182,10 @@ TEST(SolveViscosityAndPressureWithSolids, FullSceneOneStep_IsTheDenseReferencesS
   const std::expected<ViscosityResult, ViscosityFailure> result = SolveSolidsRun(*run, BuildTightSettings());
   ASSERT_TRUE(result.has_value()) << "error " << static_cast<int>(result.error().error);
   PrintCounts("full scene, one step", *result);
-  // The counts depend on the blocking face's scale in the outer pressure diagonal (face mass over the near face's
-  // diagonal, which is below 1 because the near face has rate points): a diagonal without the scale takes 243 inner
-  // iterations. The numbers are exact: the same operations in the same order, with no fused multiply-add.
+  // The numbers are exact: the same operations in the same order, with no fused multiply-add. The four stretch z
+  // points under the plate read its motion in E, so the plate's velocity along z and its tilts are in the operator.
   EXPECT_EQ(result->pressure_iteration_count, 8);
-  EXPECT_EQ(result->velocity_iteration_count, 240);
+  EXPECT_EQ(result->velocity_iteration_count, 251);
   EXPECT_EQ(run->solved->arrays.step_try, run->fixture->scene->equations.step_try);
 
   const pressure::SolvedArrays& outputs = run->solved->arrays;
@@ -537,8 +539,9 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
   // The same physics with the blocking faces listed in the other order (the list is sorted by material set, so the
   // 0.002 m2 area is now the first entry): the first near face still meets the 0.004 m2 area, now listed second, and
   // the second near face the 0.002 m2 area, now listed first. Each near face's push follows the blocking face it
-  // points at, so each w is the one of the first case. The pressure sums of the two listings add the same numbers, and
-  // the match is to the bit (measured: relative difference 0 in the debug build).
+  // points at, so each w is the one of the first case. The pressure sums of the two listings add the same numbers in
+  // another order, (s + a) + b against (s + b) + a, so the match is to rounding: within 4 units in the last place
+  // (measured: 1 unit for near face 0, 0 for near face 1, in the debug build).
   SwappableFacesRun reversed = BuildSwappableFacesRun(true);
   ASSERT_NE(reversed.two.run, nullptr);
   reversed.two.near_faces[0].blocking_face_index = 1;
@@ -554,7 +557,7 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
     const double reversed_w = reversed.two.material_face_velocity[near_face];
     std::cout << "near face " << near_face << ": w " << near_by_case[0][near_face] << ", listed in the other order "
               << reversed_w << "\n";
-    EXPECT_EQ(ToBits(reversed_w), ToBits(near_by_case[0][near_face]));
+    EXPECT_NEAR(reversed_w, near_by_case[0][near_face], 4.0 * kMachineEpsilon * std::abs(near_by_case[0][near_face]));
   }
   EXPECT_EQ(ToBits(reversed.blocking_velocity[1]), ToBits(reversed.two.material_face_velocity[0]));
   EXPECT_EQ(ToBits(reversed.blocking_velocity[0]), ToBits(reversed.two.material_face_velocity[1]));

@@ -560,30 +560,27 @@ ViscosityFailure ApplyStretchPointsOfCell(
     WrittenCounts& written
 ) {
   DeformationRatePoint* stretch_points = arrays.points.data() + written.point_count;
+  std::array<PointSolid, 3> stretch_solids{};
   const StretchPointOutputs outputs = {
       .points = stretch_points,
       .coefficients = arrays.coefficients.data(),
       .first_coefficient = written.coefficient_count,
+      .solids = stretch_solids.data(),
   };
-  RatePointItemResult item = BuildStretchPointsOfCell(
-      step_inputs.tables,
-      step_inputs.geometry.cells[cell.value],
-      step_inputs.geometry.face_pieces,
-      cell,
-      arrays.cell_viscosity.data()[cell.value],
-      outputs
-  );
+  RatePointItemResult item =
+      BuildStretchPointsOfCell(step_inputs, cell, arrays.cell_viscosity.data()[cell.value], outputs);
   if (item.error == ViscosityError::kNone) {
     item = ApplyGivenStretchFaces(step_inputs, stretch_points, arrays.coefficients.data());
   }
   if (item.error != ViscosityError::kNone) {
     return ToItemFailure(item, cell);
   }
-  for (int stretch = 0; stretch < 3; ++stretch) {
-    const std::size_t point_index = static_cast<std::size_t>(written.point_count) + static_cast<std::size_t>(stretch);
-    arrays.solid_index_of_point.data()[point_index] = -1;
+  for (std::size_t stretch = 0; stretch < stretch_solids.size(); ++stretch) {
+    const std::size_t point_index = static_cast<std::size_t>(written.point_count) + stretch;
+    arrays.solid_index_of_point.data()[point_index] = stretch_solids[stretch].solid_index;
     for (int value = 0; value < kSolidCoefficientCount; ++value) {
-      arrays.solid_point_coefficients.data()[(point_index * kSolidCoefficientCount) + value] = 0.0;
+      arrays.solid_point_coefficients.data()[(point_index * kSolidCoefficientCount) + value] =
+          stretch_solids[stretch].coefficients[value];
     }
   }
   written.point_count += 3;

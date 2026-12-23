@@ -395,6 +395,55 @@ TEST(SolveViscosityAndPressure, NearlyInviscidWithLayerAndBox_EqualsSolvePressur
   CheckNearlyInviscidEqualsSolvePressure("layer with box", box_settings, 0.4);
 }
 
+constexpr double kCubeVelocityBefore = -0.1;  // m/s, along z: the free cube's motion before pressure.
+
+// The share of the free cube's velocity left after one step from kCubeVelocityBefore (no gravity), in a closed box full
+// of a liquid of `viscosity` (Pa s): 512 cells of 0.01 m, the cube 2 cells across with 2 or more cells of liquid to
+// every side. NaN with a failed check when the scene or the solve fails.
+double SolveCubeShareLeftAfterAStep(double viscosity) {
+  const testing::FloatingCubeSettings settings = {
+      .domain = {.x = 0.08, .y = 0.08, .z = 0.08},
+      .w = 0.01,
+      .cube = {.centre = {.x = 0.05, .y = 0.05, .z = 0.05}, .side = 0.02},
+      .densities = {.liquid = 1400.0, .cube = 2800.0},
+      .viscosity = viscosity,
+      .gravity = 0.0,
+  };
+  std::unique_ptr<CoupledRun> run = BuildCoupledRun(settings);
+  if (run == nullptr) {
+    return std::nan("");
+  }
+  testing::ApplyLiquidViscosity(*run->fixture, viscosity);
+  run->fixture->scene->free_solid_motion_before_pressure[2] = kCubeVelocityBefore;
+  const std::expected<std::vector<ViscosityResult>, ViscosityFailure> results =
+      testing::RunViscousSceneSteps(*run->fixture, *run->solved, 1, ViscositySettings{});
+  if (!results.has_value()) {
+    ADD_FAILURE() << "the step failed, error " << static_cast<int>(results.error().error);
+    return std::nan("");
+  }
+  std::cout << "cube without gravity, " << viscosity << " Pa s: " << results->front().pressure_iteration_count
+            << " outer iterations, " << results->front().velocity_solve_count << " inner solves, "
+            << results->front().velocity_iteration_count << " inner iterations\n";
+  return run->solved->extra.free_solid_motion[2] / kCubeVelocityBefore;
+}
+
+// A free cube in a closed box of liquid, with no gravity, is slowed by the liquid in one step. As the viscosity grows
+// the drag grows in proportion to it, so the share of the cube's velocity that is left after a step falls as
+// 1 / viscosity: a liquid 1000 times as viscous leaves 1/1000 of it, within a factor 2 for what does not grow with the
+// viscosity at 1e3 Pa s (the cube's and the liquid's own inertia). A stretch point that read the pieces the cube closes
+// at the motion before pressure, in rate_from_solids, would pin the liquid there to that motion: the share would then
+// tend to a number of the geometry and not fall (measured with that reading: 0.107 at 1e3 Pa s and 0.065 at 1e6 Pa s,
+// a ratio of 0.61; with the cube read at its motion: 0.0416 and 4.5e-5, a ratio of 0.0011).
+TEST(SolveViscosityAndPressure, FreeCubeInClosedBox_ShareLeftAfterAStepFallsAsOneOverViscosity) {
+  const double share_at_thousand = SolveCubeShareLeftAfterAStep(1e3);
+  const double share_at_million = SolveCubeShareLeftAfterAStep(1e6);
+  std::cout << "share of the cube's velocity left after a step: " << share_at_thousand << " at 1e3 Pa s, "
+            << share_at_million << " at 1e6 Pa s, ratio " << share_at_million / share_at_thousand << "\n";
+  EXPECT_GT(share_at_thousand, 0.0);
+  EXPECT_GT(share_at_million, 0.0);
+  EXPECT_LE(share_at_million, 2.0 * 1e-3 * share_at_thousand);
+}
+
 // NOLINTEND(readability-function-cognitive-complexity)
 
 }  // namespace

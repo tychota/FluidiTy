@@ -505,7 +505,8 @@ void ApplyDraggedLayerEnds(ViscousScene& scene, const std::function<double(doubl
 // Why: pressure's free solid term is the flow of the change of motion over the step, push . (xi - xi_before), so the
 //   geometry must carry the flow of xi_before for the cells beside the cube to see the cube's whole motion. With a flow
 //   of 0 they see a cube that moves by the change only: at rest before pressure, a cube that sinks at 0.1 m/s leaves
-//   the liquid at rest. The stretch points read the same values (rate_from_solids).
+//   the liquid at rest. The stretch points do not read these values: they read a free solid's pieces at its unknown
+//   motion.
 // Example: a cube moving at V = (0, 0, -0.1) m/s with no turn, cells of 0.01 m: the piece under the cube and the piece
 //   over it each carry 1e-4 x -0.1 = -1e-5 m3/s; the pieces of its x and y sides carry 0.
 // Requires: the scene's equations are built after the call (ApplyStepStart rebuilds them), because the equations read

@@ -31,12 +31,12 @@ constexpr double kFaceArea = 0.01;  // m2.
 constexpr double kBlockedArea = 0.004;  // m2, the part of the face between cells 1 and 3 that its material blocks.
 constexpr double kViscosity = 50;  // Pa s.
 // The hand points that do not touch the near face (ReferenceRatePoint::touches_near_face): the points that the check on
-// the open twin compares in full. The twin keeps the free plate, which the builder reads, so the 12
+// the open twin compares in full. The twin keeps the free plate, which the builder reads, so the 16
 // points on the plate are compared too: 66 - 6.
 constexpr int kPointsAwayFromNearFaceCount = 60;
-// The hand points that touch neither the near face nor the free solid (touches_free_solid too): 66 - 6 - 12 = 48. No
+// The hand points that touch neither the near face nor the free solid (touches_free_solid too): 66 - 6 - 16 = 44. No
 // point touches both.
-constexpr int kPointsAwayFromNearFaceAndFreeSolidCount = 48;
+constexpr int kPointsAwayFromNearFaceAndFreeSolidCount = 44;
 
 // The pressure numbers of the cells: cell n (1 to 7) is n - 1; the blob is kPressureBlob.
 constexpr int kPressureCell1 = 0;
@@ -97,9 +97,9 @@ TEST(CoupledTermsReference, Scene_HasTheStatedCounts) {
   // by cell 0, yz at (1, 1) built by cell 1) and the two whose rule (b) looks at its piece (xy at (2, 1) and yz at
   // (1, 0), built by cell 1).
   EXPECT_EQ(near_face_count, 6);
-  // The free solid: the 12 shear points xz and yz on the plane z = 0.2. The four stretch z points of cells 4 to 7 read
-  // the solid at its motion before pressure, as the builder reads a driven solid, and are compared.
-  EXPECT_EQ(free_solid_count, 12);
+  // The free solid: the 12 shear points xz and yz on the plane z = 0.2, and the four stretch z points of cells 4 to 7,
+  // whose top piece lies on the solid.
+  EXPECT_EQ(free_solid_count, 16);
   EXPECT_EQ(away_count, kPointsAwayFromNearFaceAndFreeSolidCount);
 }
 
@@ -169,18 +169,26 @@ TEST(CoupledTermsReference, VelocityOperator_HasTheHandEntriesOfTheFreeSolid) {
   };
   const int solid = kUnknownSolidMotion;
   // Six xz points read V_x with the coefficient 10 and weights 0.05, 0.1, 0.05, 0.05, 0.1, 0.05 (their sum is 0.4), the
-  // six yz points read V_y the same way: 0.5 + 0.01 x 0.4 x 100. No point reads V_z.
+  // six yz points read V_y the same way: 0.5 + 0.01 x 0.4 x 100. No shear point reads V_z; the four stretch z points of
+  // cells 4 to 7 read it with +area / volume = +10 (weight 0.1 each): 0.5 + 4 x 0.01 x 0.1 x 100 = 0.9.
   EXPECT_NEAR(entry(solid, solid), 0.5 + 0.4, 1e-15);
   EXPECT_NEAR(entry(solid + 1, solid + 1), 0.5 + 0.4, 1e-15);
-  EXPECT_NEAR(entry(solid + 2, solid + 2), 0.5, 1e-15);
+  EXPECT_NEAR(entry(solid + 2, solid + 2), 0.5 + 0.4, 1e-15);
   // The angular entries: for the xz points r_z = -0.04 and -r_y = 0.03 or -0.07 (y of the cells 0.05 and 0.15 about
   // 0.08), so (Omega_y, Omega_z) have 10 x (-0.04, 0.03 or -0.07) = (-0.4, 0.3 or -0.7); the yz points have
   // 10 x (0.04, r_x) = (0.4, -0.7 or 0.3) on (Omega_x, Omega_z), with r_x = -0.07 or 0.03. Each line of three points
   // across the plate has the weights 0.05, 0.1 and 0.05, 0.2 in all. Omega_z: the xz points give
   // 0.01 x 0.2 x (0.09 + 0.49) = 0.00116 and the yz points the same, 0.00232 in all. Omega_x: the six yz points,
-  // 0.01 x 0.4 x 0.16 = 0.00064.
+  // 0.01 x 0.4 x 0.16 = 0.00064, and the four stretch z points: their top piece's centre (x, y, 0.2) has the arm
+  // r = (x - 0.12, y - 0.08, -0.04), and the velocity along z there is V_z + r_y Omega_x - r_x Omega_y, so each has
+  // 10 r_y on Omega_x and -10 r_x on Omega_y: r_y is -0.03 for cells 4 and 5 and 0.07 for cells 6 and 7, so
+  // 0.01 x 0.1 x 100 x (2 x 0.0009 + 2 x 0.0049) = 0.00116. No stretch point reads Omega_z (its arm part along z is 0).
   EXPECT_NEAR(entry(solid + 5, solid + 5), 0.9e-3 + 0.00232, 1e-15);
-  EXPECT_NEAR(entry(solid + 3, solid + 3), 1.2e-3 + 0.00064, 1e-15);
+  EXPECT_NEAR(entry(solid + 3, solid + 3), 1.2e-3 + 0.00064 + 0.00116, 1e-15);
+  // V_z with Omega_x: 0.01 x 0.1 x 10 x 10 x (the sum of r_y, 0.08) = 0.008; with Omega_y, -r_x is 0.07 for cells 4
+  // and 6 and -0.03 for cells 5 and 7, the same sum: 0.008.
+  EXPECT_NEAR(entry(solid + 2, solid + 3), 0.008, 1e-15);
+  EXPECT_NEAR(entry(solid + 2, solid + 4), 0.008, 1e-15);
   // The tensor's off-diagonal entries and the viscous part: I_xz = -5e-5, I_yz = 8e-5.
   EXPECT_NEAR(entry(solid + 3, solid + 5), -5e-5 - 0.00032, 1e-15);
   EXPECT_NEAR(entry(solid + 4, solid + 5), 8e-5 + 0.00032, 1e-15);
@@ -191,6 +199,57 @@ TEST(CoupledTermsReference, VelocityOperator_HasTheHandEntriesOfTheFreeSolid) {
   // 0.01 x 0.1 x (-10)(10) = -0.1 and 0.01 x 0.1 x (-10)(0.3) = -0.003.
   EXPECT_NEAR(entry(kUnknownFace45, solid), -0.1, 1e-15);
   EXPECT_NEAR(entry(kUnknownFace45, solid + 5), -0.003, 1e-15);
+  // The coupling through a stretch point: face 15 is the low z piece of cell 5 (-10), whose top piece is on the solid
+  // (+10 on V_z, 10 r_y = -0.3 on Omega_x): 0.01 x 0.1 x (-10)(10) = -0.1 on V_z, which no shear point reads. On
+  // Omega_x the stretch point gives 0.01 x 0.1 x (-10)(-0.3) = 0.003, and the three yz points on the plate at x cell 1
+  // (weights 0.05, 0.1, 0.05) read face 15 with -5 in their dz/dy (rule (b), the pair of faces 15 and 37) and Omega_x
+  // with 0.4: 0.01 x 0.2 x (-5)(0.4) = -0.004. In all -0.001.
+  EXPECT_NEAR(entry(kUnknownFace15, solid + 2), -0.1, 1e-15);
+  EXPECT_NEAR(entry(kUnknownFace15, solid + 3), -0.001, 1e-15);
+}
+
+// The four stretch z points under the plate, by hand: each reads the liquid face below it with -area / volume = -10
+// and the solid's velocity along z at the centre of its top piece with +10 (V_z + r_y Omega_x - r_x Omega_y, r from
+// the origin (0.12, 0.08, 0.24)), and holds no part of the solid in g: the piece moves with the unknown motion, not at
+// the motion before pressure. Cell 4 at (0.05, 0.05): r = (-0.07, -0.03), so -0.3 on Omega_x and 0.7 on Omega_y; cell
+// 5 at (0.15, 0.05): -0.3, -0.3; cell 6 at (0.05, 0.15): 0.7, 0.7; cell 7 at (0.15, 0.15): 0.7, -0.3.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(CoupledTermsReference, StretchPointsUnderThePlate_ReadThePlateAtItsMotion) {
+  const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});
+  struct HandStretch {
+    int cell_number;
+    int face_below;
+    double on_angular_x;
+    double on_angular_y;
+  };
+  const std::array<HandStretch, 4> hand = {
+      HandStretch{.cell_number = 4, .face_below = kUnknownFace04, .on_angular_x = -0.3, .on_angular_y = 0.7},
+      HandStretch{.cell_number = 5, .face_below = kUnknownFace15, .on_angular_x = -0.3, .on_angular_y = -0.3},
+      HandStretch{.cell_number = 6, .face_below = kUnknownFace26, .on_angular_x = 0.7, .on_angular_y = 0.7},
+      HandStretch{.cell_number = 7, .face_below = kUnknownFace37, .on_angular_x = 0.7, .on_angular_y = -0.3},
+  };
+  int found_count = 0;
+  for (std::size_t point = 0; point < reference.rate_points.size(); ++point) {
+    const ReferenceRatePoint& rate_point = reference.rate_points[point];
+    if (rate_point.is_shear || rate_point.first_axis != 2 || rate_point.cell_number < 4) {
+      continue;
+    }
+    const HandStretch& expected = hand[ToIndex(rate_point.cell_number - 4)];
+    ++found_count;
+    EXPECT_TRUE(rate_point.touches_free_solid) << rate_point.name;
+    EXPECT_EQ(rate_point.rate_from_solids, 0.0) << rate_point.name;
+    const auto coefficient = [&](int unknown) {
+      return reference.rate_coefficients.At(static_cast<int>(point), unknown);
+    };
+    EXPECT_NEAR(coefficient(expected.face_below), -10.0, 1e-12) << rate_point.name;
+    EXPECT_NEAR(coefficient(kUnknownSolidMotion + 0), 0.0, 1e-12) << rate_point.name;
+    EXPECT_NEAR(coefficient(kUnknownSolidMotion + 1), 0.0, 1e-12) << rate_point.name;
+    EXPECT_NEAR(coefficient(kUnknownSolidMotion + 2), 10.0, 1e-12) << rate_point.name;
+    EXPECT_NEAR(coefficient(kUnknownSolidMotion + 3), expected.on_angular_x, 1e-12) << rate_point.name;
+    EXPECT_NEAR(coefficient(kUnknownSolidMotion + 4), expected.on_angular_y, 1e-12) << rate_point.name;
+    EXPECT_NEAR(coefficient(kUnknownSolidMotion + 5), 0.0, 1e-12) << rate_point.name;
+  }
+  EXPECT_EQ(found_count, 4);
 }
 
 // A mistake in the sign of the angular part of R shows in the entry of a liquid face with the angular velocity: the
@@ -879,7 +938,7 @@ int ComputePointCountAwayFromNearFace(const CoupledTermsReference& reference) {
 }
 
 // The open twin with the free plate (the face between cells 1 and 3 open, no material, the plate still a free solid) is
-// what BuildRatePoints builds. Every hand point that does not touch the near face (the 12 on the free plate included,
+// what BuildRatePoints builds. Every hand point that does not touch the near face (the 16 on the free plate included,
 // with their coefficients on its six numbers), and every hand face inertia (none of them is the near face or a face of
 // the plate), equals the builder's on the twin. The cell
 // and axes of a point stand for its position, which DeformationRatePoint does not have.
