@@ -1,0 +1,19 @@
+src/fluidity/viscosity/solve_viscosity_and_pressure.solids.test.cc
+  s_3c9d154010e85d::t_362fab1d2d8a6b 439-440,446,458-462,481,505-529
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "23443120b5cce7a5d48fb5f4f25c41e6b5e42d21",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
