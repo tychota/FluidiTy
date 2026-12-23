@@ -1,0 +1,93 @@
+src/fluidity/viscosity/velocity_solve_loop.h
+  s_3c9d154010e85d::t_fe19c261082570 1-128
+src/fluidity/viscosity/solve_viscosity_and_pressure_steps.h
+  s_3c9d154010e85d::t_ee351185c2b845 1-262
+  s_3c9d154010e85d::t_3d5872dd26169e 263-264
+src/fluidity/viscosity/viscosity_memory_estimate.test.cc
+  s_3c9d154010e85d::t_d6de453fb1f2c9 147
+  s_3c9d154010e85d::t_ddd7792f5a9ec0 17-18,148-149,171-174,178,188,240-241,246,276-280,298,370-373
+src/fluidity/viscosity/velocity_solve_device_steps.h
+  s_3c9d154010e85d::t_9a3956300cc02d 1-512
+  s_3c9d154010e85d::t_fddcb52184fe4c 513-531
+src/fluidity/viscosity/solve_viscosity_and_pressure_loop.h
+  s_3c9d154010e85d::t_4dbce372d847d0 1-500,504,511,525,528,531,533
+  s_3c9d154010e85d::t_5295525ba126f3 501-503,505-510,512-524,526-527,529-530,532,534-600
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_4f1ef0227609fb 11-13,15-17,25,50-56,63-64,109-118,137-153
+src/fluidity/viscosity/rate_points.h
+  s_3c9d154010e85d::t_42e156cd6c2ceb 65,308-322
+src/fluidity/viscosity/rate_points_cpu.cc
+  s_3c9d154010e85d::t_44edb026b4667b 1056-1066
+src/fluidity/viscosity/solve_viscosity_and_pressure.h
+  s_3c9d154010e85d::t_fdc41d72685fc9 1-2,223-224,243-247
+src/fluidity/viscosity/solve_viscosity_and_pressure.no_gpu.test.cc
+  s_3c9d154010e85d::t_3347489db4f23c 1-42
+src/fluidity/viscosity/solve_viscosity_and_pressure_cpu.cc
+  s_3c9d154010e85d::t_90f371e640ea3c 29,33-34,36-37,44-49,91-92,250-258,272-284,457,463,872,1052-1223,1261-1300,1313-1314,1322-1325,1335,1374,1376,1395-1397,1399-1409,1418-1423,1461-1479,1498-1499,1522-1523,1535-1560
+src/fluidity/viscosity/solve_viscosity_and_pressure_gpu.cu
+  s_3c9d154010e85d::t_bb193e1659ee36 1-75
+src/fluidity/viscosity/solve_viscosity_and_pressure_gpu.h
+  s_3c9d154010e85d::t_1ef67aecef6d35 1-57
+src/fluidity/viscosity/solve_viscosity_and_pressure_steps.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_6e7a761aaf7615 1-39
+src/fluidity/viscosity/velocity_solve.h
+  s_3c9d154010e85d::t_c0d5dcdd6aec0b 27-29,173-176,193-194
+src/fluidity/viscosity/velocity_solve.no_gpu.test.cc
+  s_3c9d154010e85d::t_991bc561a1f104 1-42
+src/fluidity/viscosity/velocity_solve_cpu.cc
+  s_3c9d154010e85d::t_31a241cf6f11fe 17-18,22,25-30,174-177,179-180,183-184,190-191,210-211,213,215,691,758-806,921-925,929-955
+src/fluidity/viscosity/velocity_solve_device_steps.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_75f99ea081d3f4 1-44
+src/fluidity/viscosity/velocity_solve_gpu.cu
+  s_3c9d154010e85d::t_9d92addf5b0ad7 1-76
+src/fluidity/viscosity/velocity_solve_gpu.h
+  s_3c9d154010e85d::t_0d736d88fee612 1-73
+src/fluidity/viscosity/viscosity_buffers.cc
+  s_3c9d154010e85d::t_29382da7625f72 26,316,335-341
+src/fluidity/viscosity/viscosity_buffers.h
+  s_3c9d154010e85d::t_718b46734919ab 57,262-264
+src/fluidity/viscosity/viscosity_memory_estimate.cc
+  s_3c9d154010e85d::t_27653421b59b28 18,193
+src/fluidity/viscosity/viscosity_memory_estimate.h
+  s_3c9d154010e85d::t_ae8e528fe7205d 60-61
+src/fluidity/viscosity/viscosity_memory_estimate.no_gpu.test.cc
+  s_3c9d154010e85d::t_e9514881f4a273 1-25
+src/fluidity/viscosity/viscosity_pass_call.h
+  s_3c9d154010e85d::t_ba385dcf3f8da4 1-37
+src/fluidity/viscosity/viscosity_passes_cpu.cc
+  s_3c9d154010e85d::t_8a97e2dadb6b60 17,36-65
+src/fluidity/viscosity/viscosity_stack_gpu.h
+  s_3c9d154010e85d::t_07ca8cb5dd13c4 19-20,32-33,43-44
+tests/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_a48fd6950cd53f 168-191,204-227
+tests/viscosity/rate_points_on_gpu.test.cc
+  s_3c9d154010e85d::t_86034daa10dcf8 329-351
+tests/viscosity/solve_viscosity_and_pressure_on_gpu.test.cc
+  s_3c9d154010e85d::t_d7a4a16d1359cc 1-323
+tests/viscosity/solve_viscosity_and_pressure_steps_in_every_thread_order.test.cc
+  s_3c9d154010e85d::t_82932cf23a97f0 1-318
+tests/viscosity/velocity_solve_on_gpu.test.cc
+  s_3c9d154010e85d::t_ed74f5413a97d1 1-309
+tests/viscosity/velocity_solve_steps_in_every_thread_order.test.cc
+  s_3c9d154010e85d::t_df3d464fef40c5 1-244
+tests/viscosity/viscosity_passes_on_gpu.test.cc
+  s_3c9d154010e85d::t_1d756cf1be4a4c 401-446
+tests/viscosity/viscosity_stack_on_gpu.test.cc
+  s_3c9d154010e85d::t_083fe78275d9f3 24-25,44-45
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "16fc178de258306dcd176ae33974a2987e948e17",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
