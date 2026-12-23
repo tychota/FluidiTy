@@ -1,0 +1,240 @@
+// Functional tests of the viscous push on solids, in the joint solve's result: a free cube settling in syrup, whose
+// momentum change is the pressure's push plus the viscous push, and a neutral cube in a sheared channel, whose result
+// holds one push for each solid in the order of the solid list.
+//
+// Every test prints the outer and inner iteration counts of its solve.
+
+#include "fluidity/viscosity/solve_viscosity_and_pressure.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <iostream>
+#include <memory>
+#include <span>
+#include <utility>
+
+#include "fluidity/base/axis.h"
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/pressure/coupled_solve_pieces.h"
+#include "fluidity/viscosity/testing/rate_point_fixture.h"
+#include "fluidity/viscosity/testing/viscosity_scenes.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
+#include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
+
+namespace fluidity::viscosity {
+namespace {
+
+// NOLINTBEGIN(readability-function-cognitive-complexity): a test expands one branch for each EXPECT_ macro.
+
+using testing::HeldSolvedArrays;
+using testing::RatePointFixture;
+
+// The limits of the dense comparisons of the solids tests: the outer loop stops when pressure's check accepts, 1e-11
+// 1/s of each equation's filled volume, and the inner solve at 1e-12 of its largest momentum entry.
+constexpr double kAcceptanceRate = 1e-11;  // 1/s.
+constexpr double kInnerTolerance = 1e-12;
+
+ViscositySettings BuildTightSettings() {
+  ViscositySettings settings;
+  settings.pressure_acceptance.max_volume_error_rate = kAcceptanceRate;
+  settings.velocity_solve.tolerance = kInnerTolerance;
+  return settings;
+}
+
+// A scene, its fixture and the arrays of its joint solve. Held by a unique_ptr: the arrays point into it.
+struct PushRun {
+  std::unique_ptr<RatePointFixture> fixture;
+  std::unique_ptr<HeldSolvedArrays> solved;
+};
+
+std::unique_ptr<PushRun> BuildPushRun(const testing::FloatingCubeSettings& settings) {
+  auto run = std::make_unique<PushRun>();
+  run->fixture = testing::BuildRatePointFixture(settings);
+  if (run->fixture == nullptr) {
+    ADD_FAILURE() << "the scene did not build";
+    return nullptr;
+  }
+  testing::ApplyLiquidViscosity(*run->fixture, settings.viscosity);
+  run->solved = testing::BuildHeldSolvedArrays(*run->fixture);
+  if (run->solved == nullptr) {
+    ADD_FAILURE() << "the solved arrays did not build";
+    return nullptr;
+  }
+  return run;
+}
+
+std::expected<ViscosityResult, ViscosityFailure> SolvePushRun(PushRun& run) {
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveViscosityAndPressure(
+      run.fixture->ToViscosityInputs(),
+      BuildTightSettings(),
+      nullptr,
+      run.fixture->buffers(),
+      run.solved->arrays,
+      run.solved->extra
+  );
+  if (result.has_value()) {
+    std::cout << result->pressure_iteration_count << " outer, " << result->velocity_solve_count << " inner solves, "
+              << result->velocity_iteration_count << " inner iterations\n";
+  }
+  return result;
+}
+
+// The settling cube: a closed box of 0.1 m, cells of 0.01 m (1,000 cells), syrup of 10 Pa s and 1400 kg/m3 filling it,
+// a cube of 0.02 m (2 cells across) of 2800 kg/m3 at the centre, one step of 0.02 s under gravity.
+testing::FloatingCubeSettings BuildSettlingCubeSettings() {
+  return {
+      .domain = {.x = 0.1, .y = 0.1, .z = 0.1},
+      .w = 0.01,
+      .cube = {.centre = {.x = 0.05, .y = 0.05, .z = 0.05}, .side = 0.02},
+      .densities = {.liquid = 1400.0, .cube = 2800.0},
+      .viscosity = 10.0,
+      .gravity = 9.81,
+      .dt = 0.02,
+  };
+}
+
+// The free cube's momentum equation: its 6 x 6 mass block times the change of its motion over the step is the push of
+// the pressure on it plus the viscous push, since the equation of the joint solve is M xi + dt R^T E_s^T W (E x + g) =
+// M xi_before + the pressure's push. The pressure's push is found from the accepted pressure by pressure's own
+// ComputeCoupledPush, and the viscous push is the result's entry of the cube (solid 2 of the scene).
+TEST(SolveViscosityAndPressure, FreeBox_PressurePlusViscousPushIsMomentumChange) {
+  const std::unique_ptr<PushRun> run = BuildPushRun(BuildSettlingCubeSettings());
+  ASSERT_NE(run, nullptr);
+  RatePointFixture& fixture = *run->fixture;
+  ASSERT_TRUE(testing::ApplyStepStart(fixture, nullptr).has_value());
+  ASSERT_EQ(fixture.scene->free_solids.size(), 1U);
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolvePushRun(*run);
+  ASSERT_TRUE(result.has_value()) << "error " << static_cast<int>(result.error().error);
+  ASSERT_EQ(result->viscous_push_on_solids.size(), 2U);
+  const ViscousPushOnSolid& viscous_push = result->viscous_push_on_solids[1];
+
+  const std::expected<Buffer<double>, BufferError> no_blocking_faces = BuildBuffer<double>(RunOn::kCpu, 0);
+  std::expected<Buffer<double>, BufferError> pressure_push = BuildBuffer<double>(RunOn::kCpu, 6);
+  ASSERT_TRUE(no_blocking_faces.has_value() && pressure_push.has_value());
+  Buffer<double> blocking = std::move(*const_cast<std::expected<Buffer<double>, BufferError>&>(no_blocking_faces));
+  ASSERT_TRUE(
+      pressure::ComputeCoupledPush(fixture.scene->equations, *run->solved->arrays.pressure, blocking, *pressure_push)
+          .has_value()
+  );
+
+  const ViscosityArrays& arrays = fixture.buffers().arrays();
+  const std::span<const double> motion_before = fixture.scene->equations.free_solid_motion_before_pressure;
+  ASSERT_EQ(motion_before.size(), 6U);
+  ASSERT_EQ(run->solved->extra.free_solid_motion.size(), 6U);
+  const std::array<double, 6> viscous = {
+      viscous_push.push.x,
+      viscous_push.push.y,
+      viscous_push.push.z,
+      viscous_push.turning_push.x,
+      viscous_push.turning_push.y,
+      viscous_push.turning_push.z,
+  };
+  double scale = 0;
+  std::array<double, 6> change{};
+  for (std::size_t matrix_row = 0; matrix_row < 6; ++matrix_row) {
+    for (std::size_t column = 0; column < 6; ++column) {
+      change[matrix_row] += arrays.free_solid_blocks.data()[(6 * matrix_row) + column]
+          * (run->solved->extra.free_solid_motion[column] - motion_before[column]);
+    }
+    scale = std::max({scale, std::abs(change[matrix_row]), std::abs(pressure_push->data()[matrix_row])});
+  }
+  std::cout << "momentum change z " << change[2] << ", pressure push z " << pressure_push->data()[2]
+            << ", viscous push z " << viscous[2] << "\n";
+  // The viscous push is a real part of the balance, not a rounding of it.
+  EXPECT_GT(std::abs(viscous[2]), 1e-4 * scale);
+  for (std::size_t matrix_row = 0; matrix_row < 6; ++matrix_row) {
+    EXPECT_NEAR(change[matrix_row], pressure_push->data()[matrix_row] + viscous[matrix_row], 1e-7 * scale)
+        << "matrix row " << matrix_row;
+  }
+}
+
+// The neutral cube in shear: domain 0.12 m with 18 cells of w across (5,832 cells), syrup of 1400 kg/m3 at 10 Pa s, no
+// gravity, a base below z 0 and a plate at z 0.12 m moving +x at 0.024 m/s, the X faces at the two ends given (both
+// arrays) at u = 0.2 z, and a cube of 3 cells (0.02 m, 1400 kg/m3) at rest in the liquid's linear profile; one step of
+// 0.01 s.
+testing::FloatingCubeSettings BuildNeutralCubeSettings() {
+  constexpr double kWidth = 0.12 / 18.0;
+  return {
+      .domain = {.x = 0.12, .y = 0.12, .z = 0.12},
+      .w = kWidth,
+      .cube = {.centre = {.x = 9.5 * kWidth, .y = 9.5 * kWidth, .z = 9.5 * kWidth}, .side = 0.02},
+      .densities = {.liquid = 1400.0, .cube = 1400.0},
+      .viscosity = 10.0,
+      .gravity = 0.0,
+      .dt = 0.01,
+      .is_in_shear_channel = true,
+      .plate_speed = 0.024,
+      .profile = [](double height) {
+        return 0.2 * height;
+      },
+  };
+}
+
+// The result holds one push for each solid, in the order of the scene's solid list: the domain box (slip length
+// +infinity, so no force), the base, the plate and the cube. The plate is held back and the base pulled forward by the
+// shear: at the liquid's own linear profile each is dt mu A U / H (0.000288 N s here), and after the step the cube's
+// presence and the pressure it raises move them off that by 27 % (plate) and 14 % (base), measured, so the test takes
+// the sign of each and a magnitude within 40 % of the profile's value. The cube starts at the liquid's speed at its
+// centre and at no turn, in a flow that turns at 0.1 rad/s about +y, so the liquid pushes it to turn.
+TEST(SolveViscosityAndPressure, ViscousPushOnSolids_OnePerSolidInOrder) {
+  const testing::FloatingCubeSettings settings = BuildNeutralCubeSettings();
+  const std::unique_ptr<PushRun> run = BuildPushRun(settings);
+  ASSERT_NE(run, nullptr);
+  RatePointFixture& fixture = *run->fixture;
+  // The liquid at the linear profile on every solved X face before the step.
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  const std::size_t face_places = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_places; ++place) {
+    const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+    const bool is_solved_x_face = fixture.face_inertia_data()[place] > 0.0 && grid::ToAxis(face) == Axis::kX;
+    if (is_solved_x_face) {
+      fixture.velocity_before_pressure().data()[place] = settings.profile(grid::ComputeFacePosition(tables, face).z);
+    }
+  }
+  // The cube starts at the liquid's own speed at its centre, turning not at all: a cube at rest would be dragged along.
+  fixture.scene->free_solid_motion_before_pressure[0] = settings.profile(settings.cube.centre.z);
+  ASSERT_TRUE(testing::ApplyStepStart(fixture, nullptr).has_value());
+  ASSERT_EQ(fixture.scene->solids.size(), 4U);
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolvePushRun(*run);
+  ASSERT_TRUE(result.has_value()) << "error " << static_cast<int>(result.error().error);
+  ASSERT_EQ(result->viscous_push_on_solids.size(), 4U);
+  const ViscousPushOnSolid& domain_box = result->viscous_push_on_solids[0];
+  const ViscousPushOnSolid& base = result->viscous_push_on_solids[1];
+  const ViscousPushOnSolid& plate = result->viscous_push_on_solids[2];
+  const ViscousPushOnSolid& cube = result->viscous_push_on_solids[3];
+  const double plate_area = 0.12 * 0.12;
+  const double expected = settings.dt * settings.viscosity * plate_area * settings.plate_speed / 0.12;
+  std::cout << "expected plate push " << -expected << "; plate " << plate.push.x << ", base " << base.push.x
+            << "; cube force " << cube.push.x << " " << cube.push.y << " " << cube.push.z << " turning "
+            << cube.turning_push.x << " " << cube.turning_push.y << " " << cube.turning_push.z << "\n";
+  for (const double value : {
+           domain_box.push.x,
+           domain_box.push.y,
+           domain_box.push.z,
+           domain_box.turning_push.x,
+           domain_box.turning_push.y,
+           domain_box.turning_push.z,
+       }) {
+    EXPECT_EQ(value, 0.0);
+  }
+  EXPECT_NEAR(plate.push.x, -expected, 0.4 * expected);
+  EXPECT_NEAR(base.push.x, expected, 0.4 * expected);
+  EXPECT_LT(plate.push.x, 0.0);
+  EXPECT_GT(base.push.x, 0.0);
+  EXPECT_GT(cube.turning_push.y, 0.0);
+}
+
+// NOLINTEND(readability-function-cognitive-complexity)
+
+}  // namespace
+}  // namespace fluidity::viscosity

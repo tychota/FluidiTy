@@ -201,7 +201,7 @@ TEST(BuildViscosityBuffers, IntoRunMemory_HandsOutExactlyTheEstimate) {
   EXPECT_EQ(built->arrays().kept_responses.size(), 32U);
   EXPECT_EQ(built->arrays().face_inertia.buffer().size(), 2400U);
   EXPECT_EQ(built->arrays().cell_viscosity.buffer().size(), 640U);
-  EXPECT_EQ(built->arrays().push_on_solids_cpu.size(), 24U);
+  EXPECT_EQ(built->arrays().push_on_solids_cpu.size(), 4U);
 
   // Two blocks: the CPU copy of the push on solids comes from the second one, every other piece from the first.
   const MemoryCounts no_counts = {};

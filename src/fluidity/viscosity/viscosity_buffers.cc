@@ -26,6 +26,7 @@
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_memory_estimate.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 #if defined(FLUIDITY_HAS_GPU)
 #include "fluidity/base/run_on_call.h"
@@ -303,7 +304,7 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
   arrays.solid_point_coefficients = taker.TakeBuffer<double>(points * kSolidPointValues);
   arrays.solid_push_partials = taker.TakeBuffer<double>(std::uint64_t{block_count} * settings.max_solids * kPushValues);
   arrays.push_on_solids = taker.TakeBuffer<double>(std::uint64_t{settings.max_solids} * kPushValues);
-  arrays.push_on_solids_cpu = taker.TakeCpuBuffer<double>(std::uint64_t{settings.max_solids} * kPushValues);
+  arrays.push_on_solids_cpu = taker.TakeCpuBuffer<ViscousPushOnSolid>(settings.max_solids);
   if (is_gpu_run) {
     arrays.first_point_of_cell = taker.TakeBuffer<std::uint32_t>(cells + 1);
     arrays.first_coefficient_of_cell = taker.TakeBuffer<std::uint32_t>(cells + 1);

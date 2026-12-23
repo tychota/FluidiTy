@@ -1336,16 +1336,35 @@ FLUIDITY_CPU_AND_GPU inline void ApplySolidTerm(
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
+// Whether all six coefficients R of `solid` are exactly 0.
+FLUIDITY_CPU_AND_GPU inline bool ComputeIsEveryCoefficientZero(const PointSolid& solid) {
+  // A device function cannot call std::ranges::all_of.
+  // NOLINTNEXTLINE(readability-use-anyofallof)
+  for (const double coefficient : solid.coefficients) {
+    if (coefficient != 0.0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Chooses the solid a rate point stores and folds the others into `rate_from_solids`: the stored solid is the lowest
-// solid index of `terms` (A60), with its coefficients R; each other solid's term stays in rate_from_solids, a fixed
-// or driven one already there at its velocity, a free one added here at its motion before pressure, R . xi_before.
+// solid index of `terms` (A60) that has a coefficient other than 0, with its coefficients R; each other solid's term
+// stays in rate_from_solids, a fixed or driven one already there at its velocity, a free one added here at its motion
+// before pressure, R . xi_before.
 FLUIDITY_CPU_AND_GPU inline PointSolid
 ApplyFinalSolidTerms(const EdgeShearInputs& inputs, const SolidTermSet& terms, double& rate_from_solids) {
   PointSolid stored;
   if (terms.count == 0) {
     return stored;
   }
-  const int stored_unknown = (terms.count == 2 && terms.terms[1].solid_index < terms.terms[0].solid_index) ? 1 : 0;
+  int stored_unknown = (terms.count == 2 && terms.terms[1].solid_index < terms.terms[0].solid_index) ? 1 : 0;
+  // A solid whose six coefficients are all zero (the domain box at slip length +infinity: no stick term) has nothing to
+  // push, so it does not keep the point from the other solid, which is stored instead.
+  if (terms.count == 2 && ComputeIsEveryCoefficientZero(terms.terms[stored_unknown])
+      && !ComputeIsEveryCoefficientZero(terms.terms[1 - stored_unknown])) {
+    stored_unknown = 1 - stored_unknown;
+  }
   stored = terms.terms[stored_unknown];
   for (int unknown = 0; unknown < terms.count; ++unknown) {
     if (unknown == stored_unknown) {

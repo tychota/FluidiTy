@@ -229,3 +229,15 @@ fluidity_add_test(
   LINKS
   fluidity_viscosity_test_support
 )
+
+fluidity_add_test(
+  solve_viscosity_and_pressure_push_functional_test
+  SOURCES
+  solve_viscosity_and_pressure.push.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)

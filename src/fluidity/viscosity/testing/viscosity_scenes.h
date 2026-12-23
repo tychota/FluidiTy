@@ -99,7 +99,7 @@ struct ShearChannelSettings {
   double top_speed = 0;  // m/s along +x, of the plate.
   double dt = pressure::kEquationStepDuration;  // s, the step duration of the geometry and the equations.
   // m/s along +x as a function of the height z (m) of the face's centre. Empty gives 0.
-  std::function<double(double height)> profile;
+  std::function<double(double height)> profile = nullptr;
   double base_slip_length = 0;  // m.
   double plate_slip_length = 0;  // m.
   // False: the domain box closes the x and y sides at slip length +infinity. True: the domain box closes only its x
@@ -181,9 +181,10 @@ struct CubeDensities {
 //   Liquid: `densities.liquid`, `viscosity`, filling the box. Solids: 1 the domain box, closed on every side, slip
 //   length 0; 2 the free cube, a contact::Box at rest with its faces on cell planes, slip length 0. The scene holds
 //   the pose and geometry built here (the cube's cells are solid, its mass is `densities.cube` times its volume and its
-//   inertia is that of a uniform cube). The cube lies inside the domain; the caller keeps it at least two cells from
-//   each side (a channel one cell across between two closed sides closes whole), and CheckSolidFacesClosed checks the
-//   faces.
+//   inertia is that of a uniform cube). The scene lists the cube's rate point record (origin at its centre, its entry
+//   in the solids), its motion before pressure (-g dt on Vz) and the push of every liquid cell beside it, as the
+//   springy layer's free box does. The cube lies inside the domain; the caller keeps it at least two cells from each
+//   side (a channel one cell across between two closed sides closes whole), and CheckSolidFacesClosed checks the faces.
 struct FloatingCubeSettings {
   Vec3 domain{};  // m, the extent of the domain box from the origin.
   double w = 0.01;  // m, the cell width.
@@ -192,6 +193,16 @@ struct FloatingCubeSettings {
   double viscosity = 1;  // Pa s.
   double gravity = 9.81;  // m/s2, along -z.
   double dt = pressure::kEquationStepDuration;  // s.
+  // True: a shear channel in place of the closed box, as ShearChannelSettings builds it with the domain box closing its
+  // x and y sides at slip length +infinity and open at the bottom and top: solids 1 the domain box, 2 a fixed base box
+  // below z 0 (slip length 0), 3 a driven flat plate at z = domain.z (normal -z) moving +x at `plate_speed` (slip
+  // length 0), 4 the free cube. The X faces at the two x ends are given at `profile` evaluated at the face's height, in
+  // both arrays; every other velocity is 0 before the caller sets the liquid's own. False: the closed box above, solids
+  // 1 the domain box and 2 the cube.
+  bool is_in_shear_channel = false;
+  double plate_speed = 0;  // m/s along +x, of the plate; the channel only.
+  // m/s along +x as a function of the height z (m) of the face's centre; the channel only. Empty gives 0.
+  std::function<double(double height)> profile = nullptr;
 };
 
 // The eight cells of the dense reference of the coupled terms (viscosity/testing/coupled_terms_reference.h), built as

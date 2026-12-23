@@ -56,6 +56,7 @@
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 
@@ -242,8 +243,8 @@ struct ViscosityArrays {
   Buffer<double> solid_push_partials;
   // kPushValues per solid, on the processor: value k of solid s is at s x kPushValues + k (force, then torque).
   Buffer<double> push_on_solids;
-  // The CPU copy of the push on solids: kPushValues doubles per solid, always in CPU memory.
-  Buffer<double> push_on_solids_cpu;
+  // The CPU copy of the push on solids: one entry for each solid (kPushValues doubles, 48 bytes), always in CPU memory.
+  Buffer<ViscousPushOnSolid> push_on_solids_cpu;
   // The work arrays of the GPU build, cell places + 1 entries each, empty on the CPU. Entry i of both is for the i-th
   // cell place of the block range being built: first the number of rate points and of coefficients the cell holds, then
   // the exclusive prefix sums in place, so that entry i is the first rate point and the first coefficient of cell i,

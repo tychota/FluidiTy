@@ -21,6 +21,8 @@ fluidity_add_headers(
   viscosity_passes_gpu.h
   viscosity_stack_gpu.h
   viscosity_status_record.h
+  viscous_push.h
+  viscous_push_steps.h
   viscous_solid_types.h
 )
 
@@ -36,6 +38,7 @@ target_sources(
     viscosity_error_message.cc
     viscosity_memory_estimate.cc
     viscosity_passes_cpu.cc
+    viscous_push_cpu.cc
 )
 fluidity_add_gpu_sources(rate_points_gpu.cu viscosity_passes_gpu.cu viscosity_stack_gpu.cu)
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
@@ -203,6 +206,19 @@ fluidity_add_test(
 fluidity_add_test(
   viscosity_rate_points_solids_test
   SOURCES rate_points.solids.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  viscosity_viscous_push_steps_shared_gpu_compile_test
+  SOURCES viscous_push_steps.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+
+fluidity_add_test(
+  viscosity_viscous_push_test
+  SOURCES viscous_push.test.cc
   LABEL cpu
   LINKS fluidity_viscosity_test_support
 )

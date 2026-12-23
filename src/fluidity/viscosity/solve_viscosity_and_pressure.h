@@ -70,7 +70,8 @@
 //          ApplyPressureOffset, CoupledVelocities (pressure/coupled_solve_pieces.h; the forms with a blob buffer and
 //          with given velocities), ViscousMaterialFace (viscosity/viscous_solid_types.h), BuildRatePoints
 //          (viscosity/rate_points.h), ComputeVelocityDiagonal, SolveVelocity (viscosity/velocity_solve.h),
-//          ComputePowerLostToViscosity (viscosity/viscosity_passes.h), ToViscosityFailure
+//          ComputePowerLostToViscosity (viscosity/viscosity_passes.h), ComputeViscousPushOnSolidsOnValues
+//          (viscosity/viscous_push.h), ToViscosityFailure
 //          (viscosity/pressure_failure_mapping.h)
 // Used by: the step's viscous stage and the tests of the viscosity module
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-solve>
@@ -144,6 +145,11 @@ struct ViscosityResult {
   int velocity_iteration_count = 0;  // Iterations summed over all inner solves.
   double largest_momentum_error = 0;  // kg m/s, the true error of the accepted velocity (VelocitySolveReport).
   double power_lost_to_viscosity = 0;  // W, ComputePowerLostToViscosity at the accepted velocity.
+  // The push the liquid's viscosity gives each solid at the accepted velocity: -dt R^T E_s^T W (E x + g), one entry for
+  // each of rate_point_inputs.solids in that order, every motion kind (ComputeViscousPushOnSolids); 0 for a solid no
+  // rate point stores. N s and N m s about the solid's origin at the start of the step, world axes. A span over the
+  // buffers' CPU array: valid until the next call on these buffers, and set only on success.
+  std::span<const ViscousPushOnSolid> viscous_push_on_solids;
 };
 
 // Finds the face velocity and the cell pressure together, in one solve, for a scene with a viscous ingredient.
@@ -194,7 +200,9 @@ struct ViscosityResult {
 //     error . response) x direction; the pair is kept, and all pairs are dropped when kept_response_count are held.
 //     Every dot product is one partial for each cell block, then math::TreeSum over the blocks in block order. Go back
 //     to step 6.
-//   Step 8 finds the power lost at the accepted velocity, w and xi (ComputePowerLostToViscosity) and applies
+//   Step 8 finds the power lost at the accepted velocity, w and xi (ComputePowerLostToViscosity), the viscous push on
+//   each solid at the same values (ComputeViscousPushOnSolidsOnValues, into the buffers' push_on_solids_cpu) and
+//   applies
 //     pressure::ApplyPressureOffset to the accepted pressure.
 //   Step 9 writes the outputs: the pressure, then the velocity after pressure (the accepted velocity at a solved face,
 //     the velocity before pressure at every other place), then the accepted q_j of each blob into
@@ -249,13 +257,13 @@ struct ViscosityResult {
 //                           differs from the blocking face's in a bit (the near face's piece, magnitude the near
 //                           face's value, limit the blocking face's);
 //                           a blocking face has no near face (its piece, magnitude its index)
-//        (the failures of BuildRatePoints, ComputeVelocityDiagonal and of the pressure pieces, as
-//        ToViscosityFailure maps them), kVelocitySolveDidNotConverge (an inner solve used its iterations),
-//        kPressureSolveDidNotConverge (max_pressure_iterations outer iterations without acceptance, or a response of
-//        norm 0 or not finite, or a direction whose diagonal is not above 0 while its volume error is not 0; for the
-//        first, cell_index the worst cell, magnitude its rate in 1/s and limit max_volume_error_rate; for the others
-//        cell_index is kNoIndex when no cell is to blame, as for a blob and for the norm),
-//        kNotFinite, kCancelled (cancel_requested was read set before an inner solve).
+//        (the failures of BuildRatePoints, ComputeVelocityDiagonal, ComputeViscousPushOnSolidsOnValues and of the
+//        pressure pieces, as ToViscosityFailure maps them), kVelocitySolveDidNotConverge (an inner solve used its
+//        iterations), kPressureSolveDidNotConverge (max_pressure_iterations outer iterations without acceptance, or a
+//        response of norm 0 or not finite, or a direction whose diagonal is not above 0 while its volume error is not
+//        0; for the first, cell_index the worst cell, magnitude its rate in 1/s and limit max_volume_error_rate; for
+//        the others cell_index is kNoIndex when no cell is to blame, as for a blob and for the norm), kNotFinite,
+//        kCancelled (cancel_requested was read set before an inner solve).
 std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressure(
     const ViscosityInputs& inputs,
     const ViscositySettings& settings,

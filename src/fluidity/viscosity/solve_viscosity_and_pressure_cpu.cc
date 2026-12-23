@@ -33,6 +33,7 @@
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_passes.h"
+#include "fluidity/viscosity/viscous_push.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
@@ -1113,8 +1114,8 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
     return std::unexpected(outcome.error());
   }
 
-  // Step 8: the power lost at the accepted velocity, and the offset of the accepted pressure. Both can fail, so both
-  // come before the first output is written.
+  // Step 8: the power lost and the viscous push on the solids at the accepted velocity, and the offset of the accepted
+  // pressure. Each can fail, so all come before the first output is written.
   const std::span<const double> near_face_velocity(arrays.material_face_velocity.data(), context.near_faces.size());
   const std::span<const double> free_solid_motion(
       arrays.free_solid_motion.data(),
@@ -1124,6 +1125,21 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
       ComputePowerLostToViscosity(buffers, arrays.candidate_velocity, near_face_velocity, free_solid_motion);
   if (!power_lost.has_value()) {
     return std::unexpected(power_lost.error());
+  }
+  const std::size_t solid_count = inputs.rate_point_inputs.solids.size();
+  if (solid_count > arrays.push_on_solids_cpu.size()) {
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kBuffersTooSmall});
+  }
+  const std::span<ViscousPushOnSolid> push_on_solids(arrays.push_on_solids_cpu.data(), solid_count);
+  const std::expected<void, ViscosityFailure> push_found = ComputeViscousPushOnSolidsOnValues(
+      buffers,
+      arrays.candidate_velocity,
+      near_face_velocity,
+      free_solid_motion,
+      push_on_solids
+  );
+  if (!push_found.has_value()) {
+    return std::unexpected(push_found.error());
   }
   const std::expected<void, ViscosityFailure> offset_applied = MapPressureResult(
       pressure::ApplyPressureOffset(*context.equations, arrays.pressure_candidate, *context.pressure_buffers)
@@ -1174,6 +1190,7 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
   result.velocity_iteration_count = counts.velocity_iteration_count;
   result.largest_momentum_error = outcome->largest_momentum_error;
   result.power_lost_to_viscosity = *power_lost;
+  result.viscous_push_on_solids = push_on_solids;
   return result;
 }
 
