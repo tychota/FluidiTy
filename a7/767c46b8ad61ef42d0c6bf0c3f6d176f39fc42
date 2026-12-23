@@ -1,0 +1,19 @@
+src/fluidity/viscosity/rate_points.solids.test.cc
+  s_3c9d154010e85d::t_d8516aeee8cd0a 671-674,719-722,727-729,744-745,750
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a7767c46b8ad61ef42d0c6bf0c3f6d176f39fc42",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
