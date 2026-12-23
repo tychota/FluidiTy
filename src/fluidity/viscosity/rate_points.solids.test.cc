@@ -471,6 +471,44 @@ TEST(ApplyFinalSolidTerms, TwoFreeSolids_StoreTheLowerAndFoldTheOtherAtItsMotion
   }
 }
 
+// A free solid beside a solid at slip length +infinity: the domain box (solid 0, fixed) reads the point with a
+// coefficient of exactly 0 (0.5 / sqrt(d (d + infinity))), so it has nothing to push and does not keep the point. The
+// point stores the free solid, in either order of arrival, and rate_from_solids holds no term of the free solid: the
+// free solid's motion is an unknown of the point, not a known part. Before the storing rule skipped a solid of
+// coefficient 0, the box was stored and R . xi_before of the free solid went into rate_from_solids. Solid 1's term here
+// would be R . xi = 1 + 5 - 12 = -6 (origin (1, 0, 0), Q = (1, 2, 1), axis x, as above), so a fold that ran for it
+// would move rate_from_solids off 0.25.
+TEST(ApplyFinalSolidTerms, FreeSolidBesideInfiniteSlipSide_IsStoredAndNotFolded) {
+  const HandSolidTerms hand;
+  for (const bool is_box_first : {true, false}) {
+    SolidTermSet terms;
+    double rate_from_solids = 0.25;
+    // The box adds coefficient 0 x its velocity 9 m/s: nothing, to rate_from_solids or to its coefficients.
+    const auto apply_box = [&] {
+      ApplySolidTerm(hand.inputs, 0, 0.0, Axis::kX, {.x = 1.0, .y = 2.0, .z = 1.0}, 9.0, terms, rate_from_solids);
+    };
+    const auto apply_free_solid = [&] {
+      ApplySolidTerm(hand.inputs, 1, 1.0, Axis::kX, {.x = 1.0, .y = 2.0, .z = 1.0}, 0.0, terms, rate_from_solids);
+    };
+    if (is_box_first) {
+      apply_box();
+      apply_free_solid();
+    } else {
+      apply_free_solid();
+      apply_box();
+    }
+    ASSERT_EQ(terms.count, 2);
+    EXPECT_EQ(rate_from_solids, 0.25);
+    const PointSolid stored = ApplyFinalSolidTerms(hand.inputs, terms, rate_from_solids);
+    EXPECT_EQ(stored.solid_index, 1);
+    const std::array<double, 6> expected = {1.0, 0.0, 0.0, 0.0, 1.0, -2.0};
+    for (std::size_t value = 0; value < 6; ++value) {
+      EXPECT_EQ(stored.coefficients[value], expected[value]) << "value " << value;
+    }
+    EXPECT_EQ(rate_from_solids, 0.25);
+  }
+}
+
 // A third distinct solid would be lost: the set says so, and a repeat of a held solid is not a third.
 TEST(ApplySolidTerm, ThirdDistinctSolid_MakesTheSetOverFull) {
   const HandSolidTerms hand;

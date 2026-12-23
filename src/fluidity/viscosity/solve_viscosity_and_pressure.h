@@ -175,22 +175,20 @@ struct ViscosityResult {
 //   rate points that store it, one partial for each cell block and then math::TreeSum of R x sqrt(step duration x
 //   weight) x rate_from_solids. Step 5 starts the pressure from pressure::ComputeStartPressure and the candidate
 //   velocity from the velocity before pressure. Each blob's q_j starts at its carried pressure (the same call). Blobs,
-//   in steps 4, 6 and 7: the far end of a blob
-//   connection is at q_j plus the reference pressure (given terms included) or at q_j (left out), in every push; each
-//   blob has a volume error E_j = inflow_j + heat and boundary rates - S_j (q_j - c_j) (with the given terms left out,
-//   inflow_j - S_j q_j), which pressure's check accepts with the cells' under the same limit; its direction entry is
-//   E_j / its diagonal; its response is the blob form of ComputeVolumeError with the given terms left out; and every
-//   dot product is the cell part plus the blob part (one TreeSum over the blobs in index order), added once in that
-//   order. A call with no blob has no blob part, and gives the bytes that it gave before blobs were accepted. Step 6,
-//   for each outer iteration from 0: reads the cancel flag; the momentum is the base momentum plus the push of the
-//   pressure with the given terms left out, plus for each near face that points at a blocking face its push
-//   dt A_k (p_low - p_high) and for each free solid its push (pressure::ComputeCoupledPush); SolveVelocity gives the
-//   candidate velocity, the w of every near face and the xi of every free solid (a given face keeps the velocity before
-//   pressure), and the w of each near face goes to the entry of the blocking face it points at; the volume error is
-//   pressure::ComputeVolumeError with the given terms included and those given w and xi (the form with
-//   CoupledVelocities); and
-//   pressure::CheckFlowImbalance accepts or not. On acceptance go to step 8; when the iteration is the
-//   max_pressure_iterations-th without acceptance, fail.
+//   in steps 4, 6 and 7: the far end of a blob connection is at q_j plus the reference pressure (given terms included)
+//   or at q_j (left out), in every push; each blob has a volume error E_j = inflow_j + heat and boundary rates - S_j
+//   (q_j - c_j) (with the given terms left out, inflow_j - S_j q_j), which pressure's check accepts with the cells'
+//   under the same limit; its direction entry is E_j / its diagonal; its response is the blob form of
+//   ComputeVolumeError with the given terms left out; and every dot product is the cell part plus the blob part (one
+//   TreeSum over the blobs in index order), added once in that order. A call with no blob has no blob part, and gives
+//   the bytes that it gave before blobs were accepted. Step 6, for each outer iteration from 0: reads the cancel flag;
+//   the momentum is the base momentum plus the push of the pressure with the given terms left out, plus for each near
+//   face that points at a blocking face its push dt A_k (p_low - p_high) and for each free solid its push
+//   (pressure::ComputeCoupledPush); SolveVelocity gives the candidate velocity, the w of every near face and the xi of
+//   every free solid (a given face keeps the velocity before pressure), and the w of each near face goes to the entry
+//   of the blocking face it points at; the volume error is pressure::ComputeVolumeError with the given terms included
+//   and those given w and xi (the form with CoupledVelocities); and pressure::CheckFlowImbalance accepts or not. On
+//   acceptance go to step 8; when the iteration is the max_pressure_iterations-th without acceptance, fail.
 //   Step 7 corrects the pressure: direction = volume error / pressure diagonal; pressure::ApplyZeroMeanToSealedBlobs on
 //     its cell entries (the blob entries are left alone: a liquid blob at a blob connection has an air end, so it is
 //     never sealed, and a sealed gas blob has no mean to remove); a velocity solve with no base momentum and no
@@ -201,9 +199,8 @@ struct ViscosityResult {
 //     Every dot product is one partial for each cell block, then math::TreeSum over the blocks in block order. Go back
 //     to step 6.
 //   Step 8 finds the power lost at the accepted velocity, w and xi (ComputePowerLostToViscosity), the viscous push on
-//   each solid at the same values (ComputeViscousPushOnSolidsOnValues, into the buffers' push_on_solids_cpu) and
-//   applies
-//     pressure::ApplyPressureOffset to the accepted pressure.
+//     each solid at the same values (ComputeViscousPushOnSolidsOnValues, into the buffers' push_on_solids_cpu) and
+//     applies pressure::ApplyPressureOffset to the accepted pressure.
 //   Step 9 writes the outputs: the pressure, then the velocity after pressure (the accepted velocity at a solved face,
 //     the velocity before pressure at every other place), then the accepted q_j of each blob into
 //     outputs.sealed_gas_pressure (this step's, never the carried one), then the blocking faces' velocities, the near

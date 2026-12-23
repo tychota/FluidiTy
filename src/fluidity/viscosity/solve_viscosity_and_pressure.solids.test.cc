@@ -717,11 +717,17 @@ TEST(RunViscousSceneSteps, FreeSolidMotion_IsLastMotionPlusGravityDt) {
 }
 
 // The base momentum of the free solid holds the point part: the stretch terms that known flows fix. The domain box's
-// closed faces next to the plate are given a flow (the piece's solid volume rate, 0.3 m/s over its area), so the
-// rate points that store the plate have a nonzero rate_from_solids. Matrix row r of the base momentum is then the row
-// of the plate's mass block times its motion before pressure, less the sum over the points that store the plate of
+// closed faces next to the plate are given a flow (the piece's solid volume rate, 0.3 m/s over its area), so the rate
+// points that store the plate have a nonzero rate_from_solids. Matrix row r of the base momentum is then the matrix row
+// r of the plate's mass block times its motion before pressure, less the sum over the points that store the plate of
 // R[r] x sqrt(step duration x weight) x rate_from_solids. The test recomputes it from the stored points in plain point
 // order, so the tree sum of the solve and the running sum agree to round-off only.
+//
+// What this test does not pin: the use terms of a near face's base momentum (coefficient x sqrt(step duration x
+// weight) x rate_from_solids over the near face's uses). No scene has a use with a nonzero rate_from_solids: the uses
+// of a near face are interior edge points, which read no solid, so each term is exactly 0 on every scene the module
+// builds, and a sign or scale error in that term passes every test. A scene whose near face has a use that reads a
+// driven solid would pin it; none is built, and this test does not try.
 TEST(SolveViscosityAndPressureWithSolids, FreeSolidBaseMomentum_HoldsThePointPartOfGivenFlows) {
   std::unique_ptr<SolidsRun> run = BuildSolidsRun(BuildFullSceneSettings());
   ASSERT_NE(run, nullptr);

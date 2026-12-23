@@ -86,6 +86,12 @@ std::unique_ptr<ChannelRun> BuildChannelRun(int n, int x_cell_count) {
 // so the liquid holds the plate back with mu A U / H over its area A = (2/16)^2 = 1/64 m2, and pulls the base forward
 // by the same. The ends of the channel are given at the profile (both arrays), so the edge points at the ends read the
 // plate by the face at z 1, as the others do.
+//
+// The turning push is the arm of each point times its force. Every point of the plate lies on its surface z 1, which is
+// the plate's origin height, and the channel is symmetric in y about the plate's origin, so the plate's turning push is
+// 0 in all three numbers. The base is a box 0.25 m thick centred in y, with its origin at its centre, 0.125 m below the
+// surface z 0 where its points lie: its force acts at the arm +0.125 m along z, so its turning push about y is 0.125 m
+// times its force along x, and its other two numbers are 0.
 TEST(ComputeViscousPushOnSolids, LinearShearUnderPlate_IsMinusDtMuAUOverH) {
   const std::unique_ptr<ChannelRun> run = BuildChannelRun(16, 0);
   ASSERT_NE(run, nullptr);
@@ -98,17 +104,22 @@ TEST(ComputeViscousPushOnSolids, LinearShearUnderPlate_IsMinusDtMuAUOverH) {
   const double step_duration = run->fixture->scene->step_duration;
   const double plate_area = 1.0 / 64.0;
   const double expected_push = step_duration * plate_area;
+  constexpr double kBaseArm = 0.125;  // m, from the base's centre up to the surface z 0.
+  const double turning_scale = expected_push * kBaseArm;
   const ViscousPushOnSolid& plate = push.data()[kPlate];
   const ViscousPushOnSolid& base = push.data()[kBase];
-  std::cout << "plate push " << plate.push.x << " " << plate.push.y << " " << plate.push.z << ", turning "
-            << plate.turning_push.x << " " << plate.turning_push.y << " " << plate.turning_push.z << "; expected "
-            << -expected_push << "\n";
   EXPECT_NEAR(plate.push.x, -expected_push, 1e-9 * expected_push);
   EXPECT_NEAR(plate.push.y, 0.0, 1e-9 * expected_push);
   EXPECT_NEAR(plate.push.z, 0.0, 1e-9 * expected_push);
+  EXPECT_NEAR(plate.turning_push.x, 0.0, 1e-9 * turning_scale);
+  EXPECT_NEAR(plate.turning_push.y, 0.0, 1e-9 * turning_scale);
+  EXPECT_NEAR(plate.turning_push.z, 0.0, 1e-9 * turning_scale);
   EXPECT_NEAR(base.push.x, expected_push, 1e-9 * expected_push);
   EXPECT_NEAR(base.push.y, 0.0, 1e-9 * expected_push);
   EXPECT_NEAR(base.push.z, 0.0, 1e-9 * expected_push);
+  EXPECT_NEAR(base.turning_push.x, 0.0, 1e-9 * turning_scale);
+  EXPECT_NEAR(base.turning_push.y, turning_scale, 1e-9 * turning_scale);
+  EXPECT_NEAR(base.turning_push.z, 0.0, 1e-9 * turning_scale);
   // The domain box has slip length +infinity: it holds no force.
   EXPECT_EQ(ToBits(push.data()[kDomainBox].push.x), ToBits(0.0));
   EXPECT_EQ(ToBits(push.data()[kDomainBox].push.y), ToBits(0.0));
@@ -161,6 +172,28 @@ bool ApplyHandPoints(ChannelRun& run, std::span<const HandPoint> points, std::sp
   return true;
 }
 
+// The channel of the three hand tests, built once for the suite: its rate points are replaced by hand in every test, so
+// the 256 cells' build (about 40 ms in the debug build) is the same set-up each time and is not repeated. Each test
+// writes every array it reads (ApplyHandPoints), so no test reads what another left.
+class ComputeViscousPushOnSolidsByHand : public ::testing::Test {
+ public:
+  static void SetUpTestSuite() {
+    channel = BuildChannelRun(8, 16);
+  }
+  static void TearDownTestSuite() {
+    channel.reset();
+  }
+  // Null when the channel did not build.
+  static ChannelRun* FindChannel() {
+    return channel.get();
+  }
+
+ private:
+  static std::unique_ptr<ChannelRun> channel;
+};
+
+std::unique_ptr<ChannelRun> ComputeViscousPushOnSolidsByHand::channel;
+
 // The four points of the order test, in blocks 0 to 3: rate 1e16, 1, -1e16, 1 for solid 1.
 constexpr std::array<double, 4> kOrderRates = {1e16, 1.0, -1e16, 1.0};
 
@@ -182,8 +215,8 @@ constexpr std::array<std::uint32_t, 6> kHandBlocks = {0, 1, 2, 3, 5, 6};
 // 0 to 3 give the tree's value, which is not the value of a sum in point order. Solid 0's six numbers are each its R
 // times 3 with the sign of the push (R^T, not R, and none dropped: a swap of the force and the torque halves, or a
 // dropped number, changes one), and a solid no point stores, here solid 2, holds +0.0 (not -0.0).
-TEST(ComputeViscousPushOnSolids, BlockPartialsThenTreeSum_NotPlaceOrderSum) {
-  const std::unique_ptr<ChannelRun> run = BuildChannelRun(8, 16);
+TEST_F(ComputeViscousPushOnSolidsByHand, BlockPartialsThenTreeSum_NotPlaceOrderSum) {
+  ChannelRun* const run = FindChannel();
   ASSERT_NE(run, nullptr);
   const std::array<HandPoint, 6> points = BuildHandPoints();
   ASSERT_TRUE(ApplyHandPoints(*run, points, kHandBlocks));
@@ -221,8 +254,8 @@ TEST(ComputeViscousPushOnSolids, BlockPartialsThenTreeSum_NotPlaceOrderSum) {
 }
 
 // A solid that no rate point stores has the push +0.0 in every number.
-TEST(ComputeViscousPushOnSolids, NoSolidPoint_IsZero) {
-  const std::unique_ptr<ChannelRun> run = BuildChannelRun(8, 16);
+TEST_F(ComputeViscousPushOnSolidsByHand, NoSolidPoint_IsZero) {
+  ChannelRun* const run = FindChannel();
   ASSERT_NE(run, nullptr);
   const std::array<HandPoint, 6> points = BuildHandPoints();
   ASSERT_TRUE(ApplyHandPoints(*run, points, kHandBlocks));
@@ -247,8 +280,8 @@ TEST(ComputeViscousPushOnSolids, NoSolidPoint_IsZero) {
 
 // The failures: a record array that the rate points do not hold, an output longer than the buffers' solids, an output
 // too short for a stored solid, the mark, the grid and a rate that is not finite.
-TEST(ComputeViscousPushOnSolids, BadCalls_GiveTheirFailures) {
-  const std::unique_ptr<ChannelRun> run = BuildChannelRun(8, 16);
+TEST_F(ComputeViscousPushOnSolidsByHand, BadCalls_GiveTheirFailures) {
+  ChannelRun* const run = FindChannel();
   ASSERT_NE(run, nullptr);
   const std::array<HandPoint, 6> points = BuildHandPoints();
   ASSERT_TRUE(ApplyHandPoints(*run, points, kHandBlocks));

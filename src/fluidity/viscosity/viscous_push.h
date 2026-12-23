@@ -3,20 +3,20 @@
 // Purpose: find, from the velocity the joint solve accepted, how much momentum the liquid's viscosity gives each solid,
 //   so the solids module can add it to the pressure's push on that solid.
 //
-// Idea: the viscous drag is the energy dt/2 (E x + g)^T W (E x + g) of the rate points, and a solid's motion enters
-//   the rate of every point that reads it through the six stored coefficients R of that point. The push on the solid
-//   is the derivative of that energy against its motion, with the sign of the force the liquid gives: -dt R^T E_s^T W
-//   (E x + g). Each rate point stores the solid it reads, R included, for fixed, driven and free solids alike, and the
-//   push is the sum over those points of -R x sqrt(step duration x weight) (E x + g) (the stored coefficients and the
-//   scaled rate carry one sqrt(step duration x weight) each). The first three numbers are the force and the last
-//   three the torque about the solid's origin at the start of the step (a free solid's centre of mass), in world axes:
-//   R holds the arm from that origin to the rate point itself, so the force acts where the liquid touches the solid
-//   and not at the solid's centre. A point stores the lowest-index solid that has a coefficient other than 0 (a
-//   solid at slip length +infinity is read by no rate point), so the other solid gets nothing from that point. Each
-//   cell block adds its own points in ascending order into one partial for each solid, and math::TreeSum adds the
-//   partials in block order. Example: a plate of area A over liquid of
-//   viscosity mu at the linear profile of speed U over the height H, moving at U along +x: the push on the plate is
-//   -dt mu A U / H along +x, and the turning push is the arm of the points times that force.
+// Idea: the viscous drag is the energy dt/2 (E x + g)^T W (E x + g) of the rate points, and a solid's motion enters the
+//   rate of every point that reads it through the six stored coefficients R of that point. The push on the solid is the
+//   derivative of that energy against its motion, with the sign of the force the liquid gives: -dt R^T E_s^T W (E x +
+//   g). Each rate point stores the solid it reads, R included, for fixed, driven and free solids alike, and the push is
+//   the sum over those points of -R x sqrt(step duration x weight) (E x + g) (the stored coefficients and the scaled
+//   rate carry one sqrt(step duration x weight) each). The first three numbers are the force and the last three the
+//   torque about the solid's origin at the start of the step (a free solid's centre of mass), in world axes: R holds
+//   the arm from that origin to the rate point itself, so the force acts where the liquid touches the solid and not at
+//   the solid's centre. A point stores the lowest-index solid that has a coefficient other than 0 (a solid at slip
+//   length +infinity is read by no rate point), so the other solid gets nothing from that point. Each cell block adds
+//   its own points in ascending order into one partial for each solid, and math::TreeSum adds the partials in block
+//   order. Example: a plate of area A over liquid of viscosity mu at the linear profile of speed U over the height H,
+//   moving at U along +x: the push on the plate is -dt mu A U / H along +x, and the turning push is the arm of the
+//   points times that force.
 //
 // Words:
 //   push on a solid   the momentum the liquid's viscosity gives the solid over the step: N s and N m s about its origin
@@ -87,9 +87,8 @@ std::expected<void, ViscosityFailure> ComputeViscousPushOnSolids(
 // which are not Buffers of the size the rate points hold.
 //
 // Method, Units, Order and Fails: as ComputeViscousPushOnSolids, with `push_on_solids` the solids of the call, one
-// entry
-//   for each (its size is the number of solids), and a span for each Buffer. A record span is right when its size is
-//   the number of values the rate points hold for its kind: empty when they hold none.
+//   entry for each (its size is the number of solids), and a span for each Buffer. A record span is right when its size
+//   is the number of values the rate points hold for its kind: empty when they hold none.
 // Requires: as ComputeViscousPushOnSolids; `push_on_solids` does not overlap a record span.
 std::expected<void, ViscosityFailure> ComputeViscousPushOnSolidsOnValues(
     ViscosityBuffers& buffers,

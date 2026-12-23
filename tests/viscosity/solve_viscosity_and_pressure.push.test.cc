@@ -17,15 +17,15 @@
 #include <iostream>
 #include <memory>
 #include <span>
-#include <utility>
 
 #include "fluidity/base/axis.h"
-#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
-#include "fluidity/pressure/coupled_solve_pieces.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
@@ -106,8 +106,10 @@ testing::FloatingCubeSettings BuildSettlingCubeSettings() {
 
 // The free cube's momentum equation: its 6 x 6 mass block times the change of its motion over the step is the push of
 // the pressure on it plus the viscous push, since the equation of the joint solve is M xi + dt R^T E_s^T W (E x + g) =
-// M xi_before + the pressure's push. The pressure's push is found from the accepted pressure by pressure's own
-// ComputeCoupledPush, and the viscous push is the result's entry of the cube (solid 2 of the scene).
+// M xi_before + the pressure's push. The pressure's push is summed here from the equations' FreeSolidPush entries and
+// the accepted pressure of the cell each one names (step duration x the entry's force or torque per pressure x that
+// pressure), and the viscous push is the result's entry of the cube (solid 2 of the scene). The balance holds to the
+// inner solve's tolerance times the largest momentum entry (design section 7), 1e-12 of it here.
 TEST(SolveViscosityAndPressure, FreeBox_PressurePlusViscousPushIsMomentumChange) {
   const std::unique_ptr<PushRun> run = BuildPushRun(BuildSettlingCubeSettings());
   ASSERT_NE(run, nullptr);
@@ -119,17 +121,28 @@ TEST(SolveViscosityAndPressure, FreeBox_PressurePlusViscousPushIsMomentumChange)
   ASSERT_EQ(result->viscous_push_on_solids.size(), 2U);
   const ViscousPushOnSolid& viscous_push = result->viscous_push_on_solids[1];
 
-  const std::expected<Buffer<double>, BufferError> no_blocking_faces = BuildBuffer<double>(RunOn::kCpu, 0);
-  std::expected<Buffer<double>, BufferError> pressure_push = BuildBuffer<double>(RunOn::kCpu, 6);
-  ASSERT_TRUE(no_blocking_faces.has_value() && pressure_push.has_value());
-  Buffer<double> blocking = std::move(*const_cast<std::expected<Buffer<double>, BufferError>&>(no_blocking_faces));
-  ASSERT_TRUE(
-      pressure::ComputeCoupledPush(fixture.scene->equations, *run->solved->arrays.pressure, blocking, *pressure_push)
-          .has_value()
-  );
+  const pressure::PressureEquations& equations = fixture.scene->equations;
+  const pressure::PressureArrays& pressure_arrays = pressure::ToPressureArrays(fixture.pressure_buffers());
+  std::array<double, 6> pressure_push{};
+  for (const pressure::FreeSolidPush& cell_push : equations.free_solid_pushes) {
+    ASSERT_EQ(cell_push.solid_index, 0U);
+    const std::uint32_t cell_place = pressure_arrays.cell_equations.data()[cell_push.equation_index].cell_index.value;
+    const double cell_pressure = run->solved->arrays.pressure->data()[cell_place];
+    const std::array<double, 6> push_per_pressure = {
+        cell_push.force_per_pressure.x,
+        cell_push.force_per_pressure.y,
+        cell_push.force_per_pressure.z,
+        cell_push.torque_per_pressure.x,
+        cell_push.torque_per_pressure.y,
+        cell_push.torque_per_pressure.z,
+    };
+    for (std::size_t matrix_row = 0; matrix_row < 6; ++matrix_row) {
+      pressure_push[matrix_row] += equations.step_duration * push_per_pressure[matrix_row] * cell_pressure;
+    }
+  }
 
   const ViscosityArrays& arrays = fixture.buffers().arrays();
-  const std::span<const double> motion_before = fixture.scene->equations.free_solid_motion_before_pressure;
+  const std::span<const double> motion_before = equations.free_solid_motion_before_pressure;
   ASSERT_EQ(motion_before.size(), 6U);
   ASSERT_EQ(run->solved->extra.free_solid_motion.size(), 6U);
   const std::array<double, 6> viscous = {
@@ -147,14 +160,14 @@ TEST(SolveViscosityAndPressure, FreeBox_PressurePlusViscousPushIsMomentumChange)
       change[matrix_row] += arrays.free_solid_blocks.data()[(6 * matrix_row) + column]
           * (run->solved->extra.free_solid_motion[column] - motion_before[column]);
     }
-    scale = std::max({scale, std::abs(change[matrix_row]), std::abs(pressure_push->data()[matrix_row])});
+    scale = std::max({scale, std::abs(change[matrix_row]), std::abs(pressure_push[matrix_row])});
   }
-  std::cout << "momentum change z " << change[2] << ", pressure push z " << pressure_push->data()[2]
-            << ", viscous push z " << viscous[2] << "\n";
+  std::cout << "momentum change z " << change[2] << ", pressure push z " << pressure_push[2] << ", viscous push z "
+            << viscous[2] << "\n";
   // The viscous push is a real part of the balance, not a rounding of it.
   EXPECT_GT(std::abs(viscous[2]), 1e-4 * scale);
   for (std::size_t matrix_row = 0; matrix_row < 6; ++matrix_row) {
-    EXPECT_NEAR(change[matrix_row], pressure_push->data()[matrix_row] + viscous[matrix_row], 1e-7 * scale)
+    EXPECT_NEAR(change[matrix_row], pressure_push[matrix_row] + viscous[matrix_row], kInnerTolerance * scale)
         << "matrix row " << matrix_row;
   }
 }
@@ -184,9 +197,11 @@ testing::FloatingCubeSettings BuildNeutralCubeSettings() {
 // The push along x on the plate (the top layer of cells, speed U) or on the base (the bottom layer, speed 0), found
 // from the accepted velocity without the coefficients R of the rate points: dt times the sum, over the X faces of the
 // layer of cells that touches the solid, of viscosity x A_face x (u_face - U) / (w / 2), the shear force of a sticking
-// solid half a cell from the face. A solved face counts whole. A face at an x end is given, not solved; its edge point
-// under the solid carries half a face (measured: with the half the sum equals the solve's push to the last digits;
-// without the end faces it falls short by 1.6e-5 N s, with them at a whole face it overshoots by as much).
+// solid half a cell from the face. A solved face counts whole. A face at an x end is given, not solved, and its edge
+// point under the solid carries half a face: an edge point's weight is the sum of its four quarter volumes (one from
+// each of the four cells around the edge), and at a domain end two of the four quarters are outside the domain, so the
+// point holds half the volume of an interior one. (With the end faces left out the sum falls short by 1.6e-5 N s, and
+// with them at a whole face it overshoots by as much.)
 double ComputeStickShearPushOfLayer(
     const testing::FloatingCubeSettings& settings,
     const grid::GridTables& tables,
@@ -283,10 +298,6 @@ TEST(SolveViscosityAndPressure, ViscousPushOnSolids_OnePerSolidInOrder) {
       *run->solved->arrays.velocity_after_pressure,
       false
   );
-  std::cout << "plate " << plate.push.x << " against " << independent_plate_push << " (relative difference "
-            << std::abs(plate.push.x - independent_plate_push) / expected << "), base " << base.push.x << " against "
-            << independent_base_push << " (relative difference "
-            << std::abs(base.push.x - independent_base_push) / expected << ")\n";
   EXPECT_NEAR(plate.push.x, independent_plate_push, 1e-10 * expected);
   EXPECT_NEAR(base.push.x, independent_base_push, 1e-10 * expected);
   EXPECT_LT(plate.push.x, 0.0);

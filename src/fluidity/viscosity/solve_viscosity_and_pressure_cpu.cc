@@ -1126,10 +1126,9 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
   if (!power_lost.has_value()) {
     return std::unexpected(power_lost.error());
   }
+  // The buffers' push array holds max_solids entries, and the BuildRatePoints of step 2 failed with kBuffersTooSmall
+  // for more solids than that, so the array holds an entry for every solid here.
   const std::size_t solid_count = inputs.rate_point_inputs.solids.size();
-  if (solid_count > arrays.push_on_solids_cpu.size()) {
-    return std::unexpected(ViscosityFailure{.error = ViscosityError::kBuffersTooSmall});
-  }
   const std::span<ViscousPushOnSolid> push_on_solids(arrays.push_on_solids_cpu.data(), solid_count);
   const std::expected<void, ViscosityFailure> push_found = ComputeViscousPushOnSolidsOnValues(
       buffers,
