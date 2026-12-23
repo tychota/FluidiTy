@@ -27,9 +27,11 @@
 
 namespace fluidity::viscosity {
 
-// viscosity_pass_steps.h reads a free solid's entry at these numbers, as it cannot include the buffers' header.
-static_assert(kFreeSolidVectors == 72 && 6 * kFreeSolidEntryVector == 66, "the pass steps read the free solid entry");
+// viscosity_pass_steps.h reads six coefficients R and six motion values at these numbers, as it cannot include the
+// buffers' header.
 static_assert(kSolidPointValues == 6, "the pass steps read six coefficients R for each point");
+static_assert(kFreeSolidMotionValues == 6, "the pass steps read six motion values for each free solid");
+static_assert(kFreeSolidBlockLength == 36, "the pass steps read a 6 x 6 mass block for each free solid");
 
 namespace {
 
@@ -100,6 +102,17 @@ ViscosityFailure CheckRecordArrays(
   return (is_material_right && is_free_right) ? ViscosityFailure{} : BuildFailure(ViscosityError::kBadInput);
 }
 
+// The values the power lost reads for the material faces or the free solids: the caller's `given` when it is not
+// empty, else the buffers' `before_pressure` values when the rate points hold records of that kind (`has_records`),
+// else null.
+const double*
+ChooseRecordValues(std::span<const double> given, const Buffer<double>& before_pressure, bool has_records) {
+  if (!given.empty()) {
+    return given.data();
+  }
+  return has_records ? before_pressure.data() : nullptr;
+}
+
 // The call of the passes over the arrays of `buffers` and the caller's `velocity` and `momentum` (null for the power
 // lost, which writes none), with the material face velocity and free solid motion of `records`.
 ViscosityPassCall
@@ -118,7 +131,8 @@ BuildPassCall(ViscosityBuffers& buffers, const double* velocity, double* momentu
   call.free_solid_motion = records.free_solid_motion;
   call.solid_index_of_point = arrays.solid_index_of_point.data();
   call.solid_point_coefficients = arrays.solid_point_coefficients.data();
-  call.free_solid_vectors = arrays.free_solid_vectors.data();
+  call.free_solid_blocks = arrays.free_solid_blocks.data();
+  call.free_solid_entries = arrays.free_solid_entries.data();
   call.free_solid_count = static_cast<std::uint32_t>(buffers.free_solid_count());
   call.point_rate = arrays.point_rate.data();
   call.momentum = momentum;
@@ -334,10 +348,7 @@ ViscosityFailure ApplyFreeSolidMomentum(
     const double* block =
         arrays.free_solid_blocks.data() + (static_cast<std::size_t>(free_solid) * kFreeSolidBlockLength);
     const double* motion = call.free_solid_motion + (static_cast<std::size_t>(free_solid) * 6);
-    const double entry_value =
-        arrays.free_solid_vectors.data()
-            [(static_cast<std::size_t>(free_solid) * kFreeSolidVectors) + (std::size_t{6} * kFreeSolidEntryVector)];
-    const auto solid_entry = static_cast<std::int32_t>(entry_value);
+    const std::int32_t solid_entry = call.free_solid_entries[free_solid];
     std::array<double, 6> momentum{};
     for (int matrix_row = 0; matrix_row < 6; ++matrix_row) {
       double sum = 0.0;
@@ -437,10 +448,12 @@ std::expected<double, ViscosityFailure> ComputePowerLostToViscosity(
     std::span<const double> material_face_velocity,
     std::span<const double> free_solid_motion
 ) {
-  // Step 1: the checks, in the order of Fails.
-  const bool is_material_right =
-      material_face_velocity.size() == static_cast<std::size_t>(buffers.material_face_count());
-  const bool is_free_right = free_solid_motion.size() == 6 * static_cast<std::size_t>(buffers.free_solid_count());
+  // Step 1: the checks, in the order of Fails. An empty span is right: the values before pressure that the rate points
+  // hold stand for it.
+  const bool is_material_right = material_face_velocity.empty()
+      || material_face_velocity.size() == static_cast<std::size_t>(buffers.material_face_count());
+  const bool is_free_right =
+      free_solid_motion.empty() || free_solid_motion.size() == 6 * static_cast<std::size_t>(buffers.free_solid_count());
   if (!is_material_right || !is_free_right) {
     return std::unexpected(BuildFailure(ViscosityError::kBadInput));
   }
@@ -454,10 +467,19 @@ std::expected<double, ViscosityFailure> ComputePowerLostToViscosity(
     return std::unexpected(BuildFailure(ViscosityError::kInternalFault));
   }
 
-  // Step 2: the partial of every cell block, into power_partials.
+  // Step 2: the partial of every cell block, into power_partials. An empty span with records in the rate points reads
+  // the buffers' values before pressure.
   const RecordValues records = {
-      .material_face_velocity = material_face_velocity.empty() ? nullptr : material_face_velocity.data(),
-      .free_solid_motion = free_solid_motion.empty() ? nullptr : free_solid_motion.data(),
+      .material_face_velocity = ChooseRecordValues(
+          material_face_velocity,
+          arrays.material_face_velocity_before_pressure,
+          buffers.material_face_count() > 0
+      ),
+      .free_solid_motion = ChooseRecordValues(
+          free_solid_motion,
+          arrays.free_solid_motion_before_pressure,
+          buffers.free_solid_count() > 0
+      ),
   };
   const ViscosityPassCall call = BuildPassCall(buffers, velocity.data(), nullptr, records);
   problem = ApplyPowerPartials(buffers.run_on(), call);

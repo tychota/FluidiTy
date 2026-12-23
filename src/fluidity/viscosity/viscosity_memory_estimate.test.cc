@@ -60,7 +60,7 @@ ExpectedEntry BuildExpectedEntry(
   return {.name = name, .given_count = given_count, .bytes_each = bytes_each, .copies = copies, .where = where};
 }
 
-// The 25 entries that come before the sum buffers: one for each array or group of identical arrays.
+// The 28 entries that come before the sum buffers: one for each array or group of identical arrays.
 std::vector<ExpectedEntry> BuildExpectedEntries() {
   return {
       BuildExpectedEntry("viscosity: cell viscosity", 640, 8, 1, kInRunMemory),
@@ -81,8 +81,11 @@ std::vector<ExpectedEntry> BuildExpectedEntries() {
       BuildExpectedEntry("viscosity: sealed gas blob vectors", 2, 8, 70, kInRunMemory),
       BuildExpectedEntry("viscosity: material face vectors", 36, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: material face words", 3, 16, 1, kInRunMemory),
+      BuildExpectedEntry("viscosity: material face velocities before pressure", 3, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: free solid vectors", 144, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: free solid blocks and factors", 72, 8, 2, kInRunMemory),
+      BuildExpectedEntry("viscosity: free solid motions before pressure", 12, 8, 1, kInRunMemory),
+      BuildExpectedEntry("viscosity: free solid entries", 2, 4, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: solid index of rate points", 100, 4, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: solid point coefficients", 600, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: solid viscous push partials", 240, 8, 1, kInRunMemory),
@@ -118,7 +121,7 @@ const MemoryEstimateEntry* FindEntry(const std::vector<MemoryEstimateEntry>& est
 TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheCpu) {
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(BuildTenBlockSettings(RunOn::kCpu));
   const std::vector<ExpectedEntry> expected = BuildExpectedEntries();
-  // The 25 above, then the sum buffers and the order buffers; a CPU run has no status record.
+  // The 28 above, then the sum buffers and the order buffers; a CPU run has no status record.
   ASSERT_EQ(estimate.size(), expected.size() + 2);
   for (std::size_t index = 0; index < expected.size(); ++index) {
     CheckEntryIs(estimate[index], expected[index]);

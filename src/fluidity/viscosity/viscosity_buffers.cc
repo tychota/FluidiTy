@@ -284,9 +284,13 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
   arrays.material_face_vectors =
       taker.TakeBuffer<double>(std::uint64_t{settings.max_material_faces} * kMaterialFaceVectors);
   arrays.material_face_words = taker.TakeBuffer<MaterialFaceWords>(settings.max_material_faces);
+  arrays.material_face_velocity_before_pressure = taker.TakeBuffer<double>(settings.max_material_faces);
   arrays.free_solid_vectors = taker.TakeBuffer<double>(std::uint64_t{settings.max_free_solids} * kFreeSolidVectors);
   arrays.free_solid_blocks = taker.TakeBuffer<double>(std::uint64_t{settings.max_free_solids} * kFreeSolidBlockLength);
   arrays.free_solid_factors = taker.TakeBuffer<double>(std::uint64_t{settings.max_free_solids} * kFreeSolidBlockLength);
+  arrays.free_solid_motion_before_pressure =
+      taker.TakeBuffer<double>(std::uint64_t{settings.max_free_solids} * kFreeSolidMotionValues);
+  arrays.free_solid_entries = taker.TakeBuffer<std::int32_t>(settings.max_free_solids);
   arrays.solid_index_of_point = taker.TakeBuffer<std::int32_t>(points);
   arrays.solid_point_coefficients = taker.TakeBuffer<double>(points * kSolidPointValues);
   arrays.solid_push_partials = taker.TakeBuffer<double>(std::uint64_t{block_count} * settings.max_solids * kPushValues);

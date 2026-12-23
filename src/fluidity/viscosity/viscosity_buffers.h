@@ -20,7 +20,7 @@
 // Owns:    ViscosityBufferSettings, ComputeViscosityBufferBytes, ViscosityBuffers, ViscosityArrays, MaterialFaceWords,
 // BuildViscosityBuffers, kKeptDirectionCount,
 //          kSealedGasBlobVectors, the kBlob...Vector positions, kMaterialFaceVectors, kFreeSolidVectors,
-//          kFreeSolidBlockLength, kFreeSolidEntryVector, kSolidPointValues, kPushValues
+//          kFreeSolidBlockLength, kFreeSolidMotionValues, kSolidPointValues, kPushValues
 // Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), RunOn (base/run_on.h), Buffer
 //          (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers (base/stable_order.h), CellValues and
 //          FaceValues (grid/grid_values.h), DeformationRatePoint and FaceCoefficient (viscosity/deformation_rate.h),
@@ -85,10 +85,8 @@ inline constexpr int kFreeSolidVectors = 12 * 6;
 // Doubles of one free solid's 6 x 6 block, and of its factor (A27).
 inline constexpr int kFreeSolidBlockLength = 36;
 
-// Which of the kFreeSolidVectors vectors of a free solid holds, in its first number, the solid_entry of the free solid
-// (its index in RatePointInputs::solids), as a double. BuildRatePoints writes it, so that a pass finds the free solid
-// whose motion a rate point's stored solid index names.
-inline constexpr int kFreeSolidEntryVector = 11;
+// Doubles of one free solid's motion: V (3, m/s) then Omega (3, rad/s).
+inline constexpr int kFreeSolidMotionValues = 6;
 
 // Doubles beside every rate point for the solid it reads: the six coefficients R (A60). With the 4-byte solid index
 // they are the 52 bytes beside a rate point.
@@ -184,6 +182,9 @@ struct ViscosityArrays {
   // kMaterialFaceVectors + v.
   Buffer<double> material_face_vectors;
   Buffer<MaterialFaceWords> material_face_words;  // One per material face: face f at f.
+  // m/s along +axis, one per material face: face f at f. The velocity before pressure BuildRatePoints was given, which
+  // ComputePowerLostToViscosity reads for an empty span.
+  Buffer<double> material_face_velocity_before_pressure;
   // kFreeSolidVectors per free solid: component k (below 6) of vector v (below 12) of free solid s is at s x
   // kFreeSolidVectors + 6 v + k.
   Buffer<double> free_solid_vectors;
@@ -191,6 +192,12 @@ struct ViscosityArrays {
   // column c of free solid s is at s x kFreeSolidBlockLength + 6 r + c.
   Buffer<double> free_solid_blocks;
   Buffer<double> free_solid_factors;
+  // kFreeSolidMotionValues per free solid: V then Omega before pressure, as BuildRatePoints was given them (component k
+  // of free solid s is at s x kFreeSolidMotionValues + k). ComputePowerLostToViscosity reads them for an empty span.
+  Buffer<double> free_solid_motion_before_pressure;
+  // One per free solid: its solid_entry, its index in RatePointInputs::solids. A rate point that stores a solid index
+  // reads the motion of the free solid whose entry here equals it.
+  Buffer<std::int32_t> free_solid_entries;
   Buffer<std::int32_t> solid_index_of_point;  // One per rate point.
   // kSolidPointValues per rate point: coefficient k (below 6) of rate point p is at p x kSolidPointValues + k.
   Buffer<double> solid_point_coefficients;

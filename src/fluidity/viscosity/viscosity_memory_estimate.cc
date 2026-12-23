@@ -140,6 +140,7 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
           kDoubleBytes
       ),
       BuildEntry("viscosity: material face words", settings.max_material_faces, kElementBytes<MaterialFaceWords>),
+      BuildEntry("viscosity: material face velocities before pressure", settings.max_material_faces, kDoubleBytes),
       BuildEntry(
           "viscosity: free solid vectors",
           std::uint64_t{settings.max_free_solids} * kFreeSolidVectors,
@@ -151,6 +152,12 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
           kDoubleBytes,
           2
       ),
+      BuildEntry(
+          "viscosity: free solid motions before pressure",
+          std::uint64_t{settings.max_free_solids} * kFreeSolidMotionValues,
+          kDoubleBytes
+      ),
+      BuildEntry("viscosity: free solid entries", settings.max_free_solids, kElementBytes<std::int32_t>),
 
       // Step 5: the solid at each rate point and the push on the solids.
       BuildEntry("viscosity: solid index of rate points", points, kElementBytes<std::int32_t>),

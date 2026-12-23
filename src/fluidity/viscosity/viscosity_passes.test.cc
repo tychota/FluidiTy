@@ -651,6 +651,70 @@ TEST(ViscosityPasses, MaterialFaceOrFreeSolidArrayWhileTheRatePointsHoldNone_IsB
   EXPECT_TRUE(ComputePowerLostToViscosity(buffers, velocity->values, {}, {}).has_value());
 }
 
+// With near faces and a free solid in the rate points, an empty span of the power lost stands for the values before
+// pressure that BuildRatePoints was given: the same bits as the spans that hold them, and not the power at rest. The
+// closed box's walls are the free solid (entry 0), so the points at the walls read its motion.
+TEST(ComputePowerLostToViscosity, EmptySpansWithRecords_ReadTheValuesBeforePressure) {
+  const std::unique_ptr<RatePointFixture> fixture = BuildRatePointFixture(testing::ClosedBoxSettings{});
+  ASSERT_NE(fixture, nullptr);
+  const std::array<double, 6> motion = {0.1, -0.2, 0.3, 0.4, 0.5, -0.6};
+  fixture->scene->free_solids = {
+      {
+          .mass = 2.0,
+          .inertia_at_start = {.xx = 0.1, .xy = 0, .xz = 0, .yx = 0, .yy = 0.1, .yz = 0, .zx = 0, .zy = 0, .zz = 0.1},
+          .origin_at_start = {.x = 0.02, .y = 0.02, .z = 0.02},
+          .solid_entry = 0,
+      },
+  };
+  fixture->scene->free_solid_motion_before_pressure.assign(motion.begin(), motion.end());
+  // An interior X face, so that the edge points around it read it as a near face.
+  const grid::FacePlaceIndex near_face = grid::FindFacePlace(
+      fixture->staggered_grid().tables(RunOn::kCpu),
+      grid::ToFacePieceId(Axis::kX, grid::SizeLevel{0}, {.x = 2, .y = 1, .z = 1})
+  );
+  ASSERT_NE(near_face.value, grid::kNoIndex);
+  fixture->scene->material_faces = {
+      {.face_piece_index = near_face, .material_set = 0, .face_mass = 1.0, .velocity_before_pressure = 0.5},
+  };
+  testing::HeldBufferLimits limits;
+  limits.max_solids = 1;
+  limits.max_material_faces = 1;
+  limits.max_free_solids = 1;
+  std::optional<testing::HeldBuffers> buffers = testing::BuildHeldBuffers(fixture->staggered_grid(), limits);
+  ASSERT_TRUE(buffers.has_value());
+  fixture->held_buffers.buffers.reset();
+  fixture->held_buffers.run_memory.reset();
+  fixture->held_buffers = std::move(*buffers);
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
+  ViscosityBuffers& buffers_in_use = fixture->buffers();
+  ASSERT_EQ(buffers_in_use.material_face_count(), 1);
+  ASSERT_EQ(buffers_in_use.free_solid_count(), 1);
+  std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
+  ASSERT_TRUE(velocity.has_value());
+  const std::array<double, 1> near_face_velocity = {0.5};
+  const std::array<double, 1> near_face_at_rest = {0.0};
+  const std::array<double, 6> motion_at_rest = {};
+  const auto find_power = [&](std::span<const double> near_face, std::span<const double> solid_motion) {
+    const std::expected<double, ViscosityFailure> power =
+        ComputePowerLostToViscosity(buffers_in_use, velocity->values, near_face, solid_motion);
+    EXPECT_TRUE(power.has_value());
+    return power.has_value() ? *power : -1.0;
+  };
+  const double from_buffers = find_power({}, {});
+  EXPECT_GT(from_buffers, 0.0);
+  EXPECT_EQ(from_buffers, find_power(near_face_velocity, motion));
+  // Each span alone: the other one still reads the buffers.
+  EXPECT_EQ(from_buffers, find_power({}, motion));
+  EXPECT_EQ(from_buffers, find_power(near_face_velocity, {}));
+  // Another value gives another power, for the near face and for the free solid alone.
+  EXPECT_NE(from_buffers, find_power(near_face_at_rest, {}));
+  EXPECT_NE(from_buffers, find_power({}, motion_at_rest));
+  // The free solid is found by its entry array, not by its working vectors: a solve may use them as it wants.
+  ViscosityArrays& arrays = buffers_in_use.arrays();
+  std::fill_n(arrays.free_solid_vectors.data(), arrays.free_solid_vectors.size(), 7.0);
+  EXPECT_EQ(from_buffers, find_power({}, {}));
+}
+
 TEST(ViscosityPasses, MomentumThatIsTheVelocityOrTheFaceInertia_IsBadInput) {
   const std::unique_ptr<RatePointFixture> fixture = BuildChannel(testing::SceneLayout::kSameSize);
   ASSERT_NE(fixture, nullptr);

@@ -809,14 +809,23 @@ TEST(BuildRatePoints, TwoFreeSolidsOfOneSolidEntry_IsBadInput) {
 }
 
 // The records are stored beside the rate points: the buffers count them, hold the words of each material face (face
-// place and material set, then the bits of the face mass) and each free solid's 6 x 6 mass block and solid entry.
+// place and material set, then the bits of the face mass) and its velocity before pressure, and each free solid's 6 x 6
+// mass block, motion before pressure and solid entry.
 TEST(BuildRatePoints, ValidSolidRecords_AreStoredBesideTheRatePoints) {
   const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
   ASSERT_NE(fixture, nullptr);
-  const std::array<ViscousMaterialFace, 2> material_faces = {BuildMaterialFace(5, 0), BuildMaterialFace(9, 2)};
-  const std::array<FreeSolidForViscousSolve, 1> free_solids = {BuildFreeSolid(0)};
+  ASSERT_EQ(fixture->scene->solids.size(), 1U);
+  const std::array<contact::Solid, 2> solids = {
+      fixture->scene->solids[0],
+      BuildSmallBoxAfter(fixture->scene->solids[0]),
+  };
+  std::array<ViscousMaterialFace, 2> material_faces = {BuildMaterialFace(5, 0), BuildMaterialFace(9, 2)};
+  material_faces[1].velocity_before_pressure = -0.25;
+  const std::array<FreeSolidForViscousSolve, 1> free_solids = {BuildFreeSolid(1)};
   const std::array<double, 6> motion = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6};
   RatePointInputs inputs = fixture->inputs();
+  inputs.solids = solids;
+  inputs.solid_slip_length = {};
   inputs.material_faces = material_faces;
   inputs.free_solids = free_solids;
   inputs.free_solid_motion_before_pressure = motion;
@@ -834,7 +843,13 @@ TEST(BuildRatePoints, ValidSolidRecords_AreStoredBesideTheRatePoints) {
   EXPECT_EQ(block[(6 * 3) + 3], 0.1);
   EXPECT_EQ(block[(6 * 5) + 5], 0.1);
   EXPECT_EQ(block[1], 0.0);
-  EXPECT_EQ(arrays.free_solid_vectors.data()[std::size_t{6} * kFreeSolidEntryVector], 0.0);
+  // The values before pressure, and the free solid's entry (its index in the solids, not its position in the list).
+  EXPECT_EQ(arrays.material_face_velocity_before_pressure.data()[0], 0.5);
+  EXPECT_EQ(arrays.material_face_velocity_before_pressure.data()[1], -0.25);
+  for (std::size_t value = 0; value < motion.size(); ++value) {
+    EXPECT_EQ(arrays.free_solid_motion_before_pressure.data()[value], motion[value]);
+  }
+  EXPECT_EQ(arrays.free_solid_entries.data()[0], 1);
   // A call with none clears the counts.
   ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value());
   EXPECT_EQ(fixture->buffers().material_face_count(), 0);

@@ -164,7 +164,8 @@ struct RatePointInputs {
 //   solid keeps its known velocity in rate_from_solids and R is stored for the force report; a free solid's velocity is
 //   the unknown R xi. A point that reads two solids stores the lower solid index; the other's term stays in
 //   rate_from_solids (a free one at its motion before pressure). The call also writes the near faces and free solids
-//   into the buffers (the words of each material face, each free solid's mass block and solid entry) for the passes.
+//   into the buffers for the passes: for each material face its words and its velocity before pressure, for each free
+//   solid its mass block, its motion before pressure and its solid entry.
 //   Step 5 scales every stored coefficient and every stored R by sqrt(step_duration x point weight), then builds the
 //   list by face from the scaled values (the near face unknowns are the unknowns after the face places):
 //   BuildGroupsByDestination over the coefficients (point_uses, first_use_of_face). It sets the counts, the step

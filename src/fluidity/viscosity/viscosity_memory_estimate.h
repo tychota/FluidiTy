@@ -39,16 +39,18 @@ namespace fluidity::viscosity {
 //   1 cell viscosity (cells, 8 bytes); the cell vectors: pressure candidate, imbalance and pressure diagonal (cells, 8,
 //     copies 3); kept directions (cells, 8, copies 32); kept responses (cells, 8, copies 32).
 //   2 rate points (points, 40 bytes); coefficients by rate point and point uses by face (coefficients each, 16
-//     bytes); first use of face (faces + 1, 4 bytes); the two work arrays of the grouping that makes the two lists
-//     (grouping destination and grouping item order, coefficients each, 4 bytes); rate point rates (points, 8); first
-//     point of block (blocks + 1, 4 bytes); power lost partials (blocks, 8 bytes: one partial of the power lost for
-//     each cell block, which the fixed tree adds).
+//     bytes); first use of face (faces + material faces + 1, 4 bytes); the two work arrays of the grouping that makes
+//     the two lists (grouping destination and grouping item order, coefficients each, 4 bytes); rate point rates
+//     (points, 8); first point of block (blocks + 1, 4 bytes); power lost partials (blocks, 8 bytes: one partial of the
+//     power lost for each cell block, which the fixed tree adds).
 //   3 face inertia (faces, 8 bytes, its own entry: one value per face place, never per cell); the eight other face
 //     vectors: velocity diagonal, base momentum, momentum, candidate velocity, error, scaled error, direction and
 //     operator output (faces, 8, copies 8).
 //   4 sealed gas blob vectors (blobs, 8 bytes, copies 70: 70 arrays of one value for each blob); material face vectors
-//     (material faces x 12 doubles) and material face records (material faces, 16 bytes); free solid vectors (free
-//     solids x 72 doubles) and free solid blocks and factors (free solids x 36 doubles, copies 2).
+//     (material faces x 12 doubles), material face records (material faces, 16 bytes) and material face velocities
+//     before pressure (material faces, 8 bytes); free solid vectors (free solids x 72 doubles), free solid blocks and
+//     factors (free solids x 36 doubles, copies 2), free solid motions before pressure (free solids x 6 doubles) and
+//     free solid entries (free solids, 4 bytes).
 //   5 solid index of each rate point (points, 4 bytes) and solid point coefficients (points x 6 doubles): the 52
 //     bytes beside every rate point; solid push partials (blocks x solids x 6 doubles); push on solids (solids x 6
 //     doubles) and, MemoryWhere::kCpu, its CPU copy (solids x 6 doubles).

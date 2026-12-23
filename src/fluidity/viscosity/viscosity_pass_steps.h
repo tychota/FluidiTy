@@ -196,7 +196,8 @@ struct ViscosityPassCall {
   const double* free_solid_motion = nullptr;  // V then Omega, 6 per free solid.
   const std::int32_t* solid_index_of_point = nullptr;  // point_count entries: the stored solid, or -1.
   const double* solid_point_coefficients = nullptr;  // kSolidPointValues (6) per point: R, scaled.
-  const double* free_solid_vectors = nullptr;  // kFreeSolidVectors per free solid; vector 11 starts with its solid.
+  const double* free_solid_blocks = nullptr;  // 36 per free solid: its 6 x 6 mass block by matrix row.
+  const std::int32_t* free_solid_entries = nullptr;  // One per free solid: its solid_entry.
   std::uint32_t free_solid_count = 0;
   double* point_rate = nullptr;  // Written by ApplyPointRateAt: point_count entries.
   double* momentum = nullptr;  // Written by ApplyFaceMomentumAt: face_place_count entries.
@@ -219,9 +220,7 @@ FindPointSolidInputs(const ViscosityPassCall& call, std::uint32_t point_index) {
   }
   const std::int32_t stored_solid = call.solid_index_of_point[point_index];
   for (std::uint32_t free_solid = 0; free_solid < call.free_solid_count; ++free_solid) {
-    // kFreeSolidVectors = 72 doubles per free solid; kFreeSolidEntryVector = 11, so its solid is at 66.
-    const double entry_value = call.free_solid_vectors[(std::uint64_t{free_solid} * 72U) + 66U];
-    if (static_cast<std::int32_t>(entry_value) == stored_solid) {
+    if (call.free_solid_entries[free_solid] == stored_solid) {
       solids.solid_coefficients = call.solid_point_coefficients + (std::uint64_t{point_index} * 6U);
       solids.free_solid_motion = call.free_solid_motion + (std::uint64_t{free_solid} * 6U);
       return solids;

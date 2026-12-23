@@ -142,8 +142,10 @@ std::expected<void, ViscosityFailure> ComputeMomentumFromVelocity(
 //   g, which BuildRatePoints stored.
 // Requires: `buffers` and `velocity` are on one processor, the CPU or the GPU; the rate points were built
 //   (BuildRatePoints) for the grid `velocity` is bound to. The two spans hold one value for each material face and six
-//   for each free solid of the rate points (empty with none). `buffers` is not const: the call writes power_partials.
-// Fails: kBadInput          material_face_velocity or free_solid_motion is not the size the rate points hold
+//   for each free solid of the rate points; an empty span stands for the values before pressure that BuildRatePoints
+//   was given (the buffers hold them), and for none when the rate points hold no record of its kind. `buffers` is not
+//   const: the call writes power_partials.
+// Fails: kBadInput          a span is neither empty nor the size the rate points hold
 //        kRunOnCallFailed   `buffers` and `velocity` are not on one processor, a build without GPU code is given GPU
 //                           arrays, or on the GPU a launch or the sum of the partials failed
 //        kWrongStageOrder   the rate point mark of `buffers` is 0

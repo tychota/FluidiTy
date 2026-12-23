@@ -209,8 +209,8 @@ ViscosityFailure CheckFreeSolids(const RatePointInputs& inputs) {
 }
 
 // Writes the near faces and the free solids of `inputs` into the buffers' arrays, which the passes read (CPU buffers):
-// the words of each material face (MaterialFaceWords), and for each free solid its mass block, [m I3, 0; 0, I] by
-// matrix row (kFreeSolidBlockLength numbers), and its solid_entry in vector kFreeSolidEntryVector.
+// for each material face its words (MaterialFaceWords) and its velocity before pressure; for each free solid its mass
+// block, [m I3, 0; 0, I] by matrix row (kFreeSolidBlockLength numbers), its motion before pressure and its solid_entry.
 void ApplyRecordsToBuffers(const RatePointInputs& inputs, ViscosityArrays& arrays) {
   for (std::size_t index = 0; index < inputs.material_faces.size(); ++index) {
     const ViscousMaterialFace& face = inputs.material_faces[index];
@@ -218,6 +218,7 @@ void ApplyRecordsToBuffers(const RatePointInputs& inputs, ViscosityArrays& array
         .first_word = std::uint64_t{face.face_piece_index.value} | (std::uint64_t{face.material_set} << 32U),
         .second_word = std::bit_cast<std::uint64_t>(face.face_mass),
     };
+    arrays.material_face_velocity_before_pressure.data()[index] = face.velocity_before_pressure;
   }
   for (std::size_t index = 0; index < inputs.free_solids.size(); ++index) {
     const FreeSolidForViscousSolve& solid = inputs.free_solids[index];
@@ -243,9 +244,12 @@ void ApplyRecordsToBuffers(const RatePointInputs& inputs, ViscosityArrays& array
         block[(6 * (3 + axis)) + 3 + other] = inertia_entries[(3 * axis) + other];
       }
     }
-    arrays.free_solid_vectors
-        .data()[(index * static_cast<std::size_t>(kFreeSolidVectors)) + (std::size_t{6} * kFreeSolidEntryVector)] =
-        static_cast<double>(solid.solid_entry);
+    constexpr auto kMotionValues = static_cast<std::size_t>(kFreeSolidMotionValues);
+    for (std::size_t value = 0; value < kMotionValues; ++value) {
+      arrays.free_solid_motion_before_pressure.data()[(index * kMotionValues) + value] =
+          inputs.free_solid_motion_before_pressure[(index * kMotionValues) + value];
+    }
+    arrays.free_solid_entries.data()[index] = static_cast<std::int32_t>(solid.solid_entry);
   }
 }
 
