@@ -1,0 +1,25 @@
+src/fluidity/viscosity/viscosity_pass_steps.h
+  s_3c9d154010e85d::t_72799443c1942e 17-25,31-34,40,54,62-64,67-69,273-327,348-362
+src/fluidity/viscosity/viscosity_passes.h
+  s_3c9d154010e85d::t_4ab32c9ca56b0b 24-26,98-102,119-122
+src/fluidity/viscosity/viscosity_passes.test.cc
+  s_3c9d154010e85d::t_ca8742a5517d27 35,719-825
+src/fluidity/viscosity/viscosity_passes_cpu.cc
+  s_3c9d154010e85d::t_c1c6b7a9ecf47b 305-308,321-327,339-342,350
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a9d5167b2ca20a9b6d8d3a70bcb2906bfcd04c21",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
