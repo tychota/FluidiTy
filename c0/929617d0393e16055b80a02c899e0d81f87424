@@ -1,0 +1,51 @@
+src/fluidity/viscosity/viscous_push_steps.h
+  s_3c9d154010e85d::t_050e248d7b07b8 1-116
+  s_3c9d154010e85d::t_b52d6ddbaca80d 117-119
+src/fluidity/viscosity/viscous_push.h
+  s_3c9d154010e85d::t_36db3ac0066f03 1-100
+  s_3c9d154010e85d::t_cb8c9a493b513b 101
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_65adfdd98973d4 24-25,41,213-225
+src/fluidity/viscosity/rate_point_steps.h
+  s_3c9d154010e85d::t_845d975b808b31 1339-1350,1352-1354,1361-1367
+src/fluidity/viscosity/solve_viscosity_and_pressure.h
+  s_3c9d154010e85d::t_9b5c7b4a6df618 73-74,148-152,203-205,260-266
+src/fluidity/viscosity/solve_viscosity_and_pressure_cpu.cc
+  s_3c9d154010e85d::t_b3eff24688a4b7 36,1117-1118,1129-1143,1193
+src/fluidity/viscosity/testing/viscosity_scenes.cc
+  s_3c9d154010e85d::t_43ea8d6cec8db0 774-789,793-796,811-816,818,872-887,1453-1454,1474-1507,1510-1511,1515-1516,1524-1537
+src/fluidity/viscosity/testing/viscosity_scenes.h
+  s_3c9d154010e85d::t_b546584c2c4433 102,184-187,196-205
+src/fluidity/viscosity/viscosity_buffers.cc
+  s_3c9d154010e85d::t_d8a32530a215d1 29,307
+src/fluidity/viscosity/viscosity_buffers.h
+  s_3c9d154010e85d::t_24eba8f507aa78 59,246-247
+src/fluidity/viscosity/viscosity_buffers.test.cc
+  s_3c9d154010e85d::t_84d3e17b158037 204
+src/fluidity/viscosity/viscous_push.test.cc
+  s_3c9d154010e85d::t_1b65855323052c 1-296
+src/fluidity/viscosity/viscous_push_cpu.cc
+  s_3c9d154010e85d::t_70783dda55bfba 1-174
+src/fluidity/viscosity/viscous_push_steps.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_6d924ea995e7ab 1-31
+tests/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_a8c2cfab4e7e0c 232-243
+tests/viscosity/solve_viscosity_and_pressure.push.test.cc
+  s_3c9d154010e85d::t_50de3913ca02a3 1-240
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c0929617d0393e16055b80a02c899e0d81f87424",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
