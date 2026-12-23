@@ -21,6 +21,7 @@ fluidity_add_headers(
   viscosity_passes_gpu.h
   viscosity_stack_gpu.h
   viscosity_status_record.h
+  viscous_solid_types.h
 )
 
 target_sources(
@@ -109,6 +110,12 @@ fluidity_add_test(viscosity_status_record_test SOURCES viscosity_status_record.t
 fluidity_add_test(
   viscosity_status_record_shared_gpu_compile_test
   SOURCES viscosity_status_record.shared.gpu_compile.test.cu
+  LABEL no_gpu
+)
+fluidity_add_test(viscosity_viscous_solid_types_test SOURCES viscous_solid_types.test.cc LABEL cpu)
+fluidity_add_test(
+  viscosity_viscous_solid_types_shared_gpu_compile_test
+  SOURCES viscous_solid_types.shared.gpu_compile.test.cu
   LABEL no_gpu
 )
 fluidity_add_test(viscosity_advice_test SOURCES viscosity_advice.test.cc LABEL cpu)

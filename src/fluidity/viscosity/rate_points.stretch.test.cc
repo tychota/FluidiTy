@@ -46,6 +46,7 @@
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -562,6 +563,195 @@ TEST(BuildRatePoints, SlipLengthFreeSlipOrEmpty_IsAccepted) {
   EXPECT_TRUE(BuildRatePoints(inputs, fixture->buffers()).has_value());
   inputs.solid_slip_length = {};
   EXPECT_TRUE(BuildRatePoints(inputs, fixture->buffers()).has_value());
+}
+
+// A near material face at `face_place` of blocking set `material_set`: 1 kg, 0.5 m/s, no blocking face.
+ViscousMaterialFace BuildMaterialFace(std::uint32_t face_place, std::uint32_t material_set) {
+  return {
+      .face_piece_index = {.value = face_place},
+      .material_set = material_set,
+      .face_mass = 1.0,
+      .velocity_before_pressure = 0.5,
+      .blocking_face_index = kNoBlockingFace,
+  };
+}
+
+// A free solid of 2 kg whose shape is the solid at `solid_entry`.
+FreeSolidForViscousSolve BuildFreeSolid(std::uint32_t solid_entry) {
+  return {
+      .mass = 2.0,
+      .inertia_at_start = {.xx = 0.1, .xy = 0, .xz = 0, .yx = 0, .yy = 0.1, .yz = 0, .zx = 0, .zy = 0, .zz = 0.1},
+      .origin_at_start = {.x = 0.5, .y = 0.5, .z = 0.5},
+      .solid_entry = solid_entry,
+  };
+}
+
+// Builds the rate points of `fixture` for `inputs` and gives the error of the call, kNone when it succeeds.
+ViscosityError FindBuildError(const Fixture& fixture, const RatePointInputs& inputs) {
+  const std::expected<void, ViscosityFailure> built = BuildRatePoints(inputs, fixture.buffers());
+  return built.has_value() ? ViscosityError::kNone : built.error().error;
+}
+
+TEST(BuildRatePoints, MaterialFacesOutOfOrder_IsBadInput) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
+  ASSERT_NE(fixture, nullptr);
+  RatePointInputs inputs = fixture->inputs();
+  // Ascending by face place, then by set: accepted.
+  const std::array<ViscousMaterialFace, 3> ascending = {
+      BuildMaterialFace(5, 0),
+      BuildMaterialFace(5, 1),
+      BuildMaterialFace(9, 0),
+  };
+  inputs.material_faces = ascending;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
+  // A smaller face place after a larger one.
+  const std::array<ViscousMaterialFace, 2> by_face_descending = {BuildMaterialFace(9, 0), BuildMaterialFace(5, 0)};
+  inputs.material_faces = by_face_descending;
+  std::expected<void, ViscosityFailure> built = BuildRatePoints(inputs, fixture->buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(built.error().face_piece_index.value, 5U);
+  EXPECT_EQ(built.error().magnitude, 5.0);
+  EXPECT_EQ(fixture->buffers().rate_point_step_try(), 0U);
+  EXPECT_EQ(fixture->buffers().rate_point_count(), 0);
+  // The same face with a smaller set after a larger one.
+  const std::array<ViscousMaterialFace, 2> by_set_descending = {BuildMaterialFace(5, 1), BuildMaterialFace(5, 0)};
+  inputs.material_faces = by_set_descending;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  // A repeated key.
+  const std::array<ViscousMaterialFace, 2> repeated = {BuildMaterialFace(5, 1), BuildMaterialFace(5, 1)};
+  inputs.material_faces = repeated;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+}
+
+TEST(BuildRatePoints, MaterialFaceOfBadValue_IsBadInput) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
+  ASSERT_NE(fixture, nullptr);
+  const std::uint32_t face_place_count =
+      fixture->staggered_grid().counts().cell_blocks * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  const double not_a_number = std::numeric_limits<double>::quiet_NaN();
+  std::array<ViscousMaterialFace, 1> one_face = {BuildMaterialFace(7, 0)};
+  RatePointInputs inputs = fixture->inputs();
+  inputs.material_faces = one_face;
+  ASSERT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
+
+  one_face[0] = BuildMaterialFace(face_place_count, 0);  // A face place that the grid does not have.
+  std::expected<void, ViscosityFailure> built = BuildRatePoints(inputs, fixture->buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(built.error().magnitude, static_cast<double>(face_place_count));
+
+  one_face[0] = BuildMaterialFace(7, 0);
+  one_face[0].face_mass = 0.0;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  one_face[0].face_mass = not_a_number;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  one_face[0].face_mass = 1.0;
+  one_face[0].velocity_before_pressure = std::numeric_limits<double>::infinity();
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  // A blocking face index that no list of one entry holds (the list has entry 0 only).
+  one_face[0] = BuildMaterialFace(7, 0);
+  one_face[0].blocking_face_index = 0;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
+  one_face[0].blocking_face_index = 1;
+  built = BuildRatePoints(inputs, fixture->buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(built.error().magnitude, 1.0);
+}
+
+TEST(BuildRatePoints, FreeSolidMotionWrongSize_IsBadInput) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_EQ(fixture->scene->solids.size(), 1U);
+  const std::array<FreeSolidForViscousSolve, 1> free_solids = {BuildFreeSolid(0)};
+  std::array<double, 7> motion = {0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  RatePointInputs inputs = fixture->inputs();
+  inputs.free_solids = free_solids;
+  inputs.free_solid_motion_before_pressure = std::span<const double>(motion).first(6);
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
+  inputs.free_solid_motion_before_pressure = std::span<const double>(motion).first(5);
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  inputs.free_solid_motion_before_pressure = motion;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  inputs.free_solid_motion_before_pressure = {};
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  // Motion without a free solid.
+  inputs.free_solids = {};
+  inputs.free_solid_motion_before_pressure = std::span<const double>(motion).first(6);
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  // A motion that is not finite.
+  inputs.free_solids = free_solids;
+  motion[3] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  EXPECT_EQ(fixture->buffers().rate_point_step_try(), 0U);
+}
+
+TEST(BuildRatePoints, FreeSolidSlipLengthNonzero_IsBadInput) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
+  ASSERT_NE(fixture, nullptr);
+  const std::array<FreeSolidForViscousSolve, 1> free_solids = {BuildFreeSolid(0)};
+  const std::array<double, 6> still = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  RatePointInputs inputs = fixture->inputs();
+  inputs.free_solids = free_solids;
+  inputs.free_solid_motion_before_pressure = still;
+  // Slip length 0 (and none given at all): the free solid sticks.
+  const std::array<double, 1> sticks = {0.0};
+  inputs.solid_slip_length = sticks;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
+  inputs.solid_slip_length = {};
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
+  const std::array<double, 1> slips = {0.01};
+  inputs.solid_slip_length = slips;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  EXPECT_EQ(fixture->buffers().rate_point_step_try(), 0U);
+  const std::array<double, 1> slips_freely = {std::numeric_limits<double>::infinity()};
+  inputs.solid_slip_length = slips_freely;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  // A solid_entry that is no solid, and a mass that is not above 0.
+  inputs.solid_slip_length = {};
+  const std::array<FreeSolidForViscousSolve, 1> beyond_solids = {BuildFreeSolid(1)};
+  inputs.free_solids = beyond_solids;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  std::array<FreeSolidForViscousSolve, 1> massless = {BuildFreeSolid(0)};
+  massless[0].mass = 0.0;
+  inputs.free_solids = massless;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+}
+
+// The rate points do not read the records yet: with valid material faces and free solids the call gives the points,
+// the coefficients and the list by face that it gives with none.
+TEST(BuildRatePoints, ValidSolidRecords_LeaveTheRatePointsAsTheyAre) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value());
+  const RatePointsSnapshot without_records = ReadRatePoints(fixture->buffers());
+
+  const std::array<ViscousMaterialFace, 2> material_faces = {BuildMaterialFace(5, 0), BuildMaterialFace(9, 2)};
+  const std::array<FreeSolidForViscousSolve, 1> free_solids = {BuildFreeSolid(0)};
+  const std::array<double, 6> motion = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6};
+  RatePointInputs inputs = fixture->inputs();
+  inputs.material_faces = material_faces;
+  inputs.free_solids = free_solids;
+  inputs.free_solid_motion_before_pressure = motion;
+  ASSERT_TRUE(BuildRatePoints(inputs, fixture->buffers()).has_value());
+  const RatePointsSnapshot with_records = ReadRatePoints(fixture->buffers());
+
+  ASSERT_EQ(with_records.points.size(), without_records.points.size());
+  ASSERT_EQ(with_records.coefficients.size(), without_records.coefficients.size());
+  for (std::size_t index = 0; index < with_records.points.size(); ++index) {
+    const DeformationRatePoint& point = with_records.points[index];
+    const DeformationRatePoint& plain = without_records.points[index];
+    EXPECT_EQ(point.cell.value, plain.cell.value);
+    EXPECT_EQ(point.first_coefficient, plain.first_coefficient);
+    EXPECT_EQ(point.coefficient_count, plain.coefficient_count);
+    EXPECT_EQ(point.point_weight, plain.point_weight);
+    EXPECT_EQ(point.rate_from_solids, plain.rate_from_solids);
+  }
+  for (std::size_t index = 0; index < with_records.coefficients.size(); ++index) {
+    EXPECT_EQ(with_records.coefficients[index].coefficient, without_records.coefficients[index].coefficient);
+  }
+  EXPECT_EQ(with_records.first_use_of_face, without_records.first_use_of_face);
 }
 
 TEST(BuildRatePoints, StaleGeometry_IsWrongStageOrder) {

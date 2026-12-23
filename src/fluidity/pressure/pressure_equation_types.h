@@ -99,7 +99,8 @@ struct FreeSolidPush {
 
 // One free solid as the pressure solve sees it, in FreeSolidPush::solid_index order. 80 bytes.
 // M = diag(mass identity, inertia_at_start): the six axes are the linear velocity V then the angular velocity Omega,
-// in world axes. torque_per_pressure of FreeSolidPush is about origin_at_start.
+// in world axes. torque_per_pressure of FreeSolidPush is about origin_at_start, which is the solid's centre of mass at
+// the start of the step; inertia_at_start is in world axes about that centre.
 struct FreeSolidInertia {
   double mass = 0;  // kg, > 0.
   Mat3 inertia_at_start{};  // kg m2, world axes, about origin_at_start; symmetric positive.

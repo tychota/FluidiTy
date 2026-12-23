@@ -69,6 +69,7 @@
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 
@@ -87,6 +88,18 @@ struct RatePointInputs {
   std::span<const contact::Solid> solids;  // Ascending solid_id.
   // m, one per entry of `solids`, or empty (every solid sticks). 0 is full stick; +infinity is free slip.
   std::span<const double> solid_slip_length;
+  // The near faces of every blocking material set: velocity unknowns of the joint solve. Sorted by face_piece_index,
+  // then material_set, each pair once. May be empty. BuildRatePoints checks them and does not read them yet.
+  // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
+  std::span<const ViscousMaterialFace> material_faces{};
+  // One for each free solid of the try, in pressure::FreeSolidPush::solid_index order. May be empty. Each one's slip
+  // length (solid_slip_length at its solid_entry) is 0: a free solid sticks. Checked, not read yet.
+  // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
+  std::span<const FreeSolidForViscousSolve> free_solids{};
+  // V (m/s) then Omega (rad/s), 6 for each entry of free_solids: the motion before pressure. Empty with no free solid.
+  // Checked, not read yet.
+  // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
+  std::span<const double> free_solid_motion_before_pressure{};
   // kg; 0 marks a given face. Read by the edge shear points (rule M: a face is solved when its inertia is above 0 and
   // it is not closed). Null: a face has inertia when its piece ends are liquid to liquid or liquid to air.
   const grid::FaceValues<double>* face_inertia = nullptr;
@@ -162,6 +175,15 @@ struct RatePointInputs {
 //                            eighths, face piece centres or arrays_step_try, the one entry of cells_from_particles);
 //                            the ingredient viscosities are not one finite non-negative value per ingredient; the slip
 //                            lengths are neither empty nor one value for each solid, or one is negative or NaN;
+//                            a material face has a face place outside the grid, a face mass that is not finite and
+//                            above 0, a velocity before pressure that is not finite, or a blocking_face_index that is
+//                            neither kNoBlockingFace nor below material_faces.size() (a BlockingMaterialFace has
+//                            an entry pointing at it, so the list is no longer than that; the joint solve checks the
+//                            index against the equations' list), or the list is not strictly ascending by (face place,
+//                            material_set); a free solid has a mass that is not finite and above 0, an inertia or
+//                            an origin that is not finite, a solid_entry that is not an index of `solids`, or a
+//                            nonzero slip length; free_solid_motion_before_pressure is not 6 finite values for each
+//                            free solid (the failure names the face place and the value of a material face);
 //                            step_duration is not positive and finite; the range reaches past the grid's blocks;
 //                            ingredient_volume is shorter than the grid's cells need;
 //                            velocity_before_pressure is null

@@ -6,8 +6,10 @@
 #include <span>
 
 #include "fluidity/base/buffer.h"
+#include "fluidity/base/mat3.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/stable_order.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
@@ -24,6 +26,7 @@
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 #if defined(FLUIDITY_HAS_GPU)
 #include "fluidity/base/run_on_call.h"
@@ -90,6 +93,85 @@ bool AreSlipLengthsUsable(const RatePointInputs& inputs) {
   });
 }
 
+// The first problem with the material faces, else kNone: a face place outside the grid, a face mass that is not
+// finite and above 0, a velocity that is not finite, a blocking_face_index that is neither kNoBlockingFace nor below
+// the number of faces, or a face that does not come strictly after the one before it by (face place, material_set). The
+// blocking faces of the equations are at most as many as the material faces that point at them, so an index at or above
+// the number of faces points at none. The failure names the face place and, as the magnitude, the offending value.
+ViscosityFailure CheckMaterialFaces(const RatePointInputs& inputs) {
+  const std::uint64_t face_place_count =
+      std::uint64_t{inputs.grid->counts().cell_blocks} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock);
+  const std::span<const ViscousMaterialFace> faces = inputs.material_faces;
+  for (std::size_t index = 0; index < faces.size(); ++index) {
+    const ViscousMaterialFace& face = faces[index];
+    const bool is_blocking_face_listed =
+        face.blocking_face_index == kNoBlockingFace || face.blocking_face_index < faces.size();
+    double offending_value = 0.0;
+    bool is_bad = true;
+    if (face.face_piece_index.value >= face_place_count) {
+      offending_value = static_cast<double>(face.face_piece_index.value);
+    } else if (!std::isfinite(face.face_mass) || face.face_mass <= 0.0) {
+      offending_value = face.face_mass;
+    } else if (!std::isfinite(face.velocity_before_pressure)) {
+      offending_value = face.velocity_before_pressure;
+    } else if (!is_blocking_face_listed) {
+      offending_value = static_cast<double>(face.blocking_face_index);
+    } else {
+      is_bad = false;
+    }
+    if (!is_bad && index > 0) {
+      const ViscousMaterialFace& previous = faces[index - 1];
+      const bool is_after_previous = previous.face_piece_index.value < face.face_piece_index.value
+          || (previous.face_piece_index.value == face.face_piece_index.value
+              && previous.material_set < face.material_set);
+      if (!is_after_previous) {
+        is_bad = true;
+        offending_value = static_cast<double>(face.face_piece_index.value);
+      }
+    }
+    if (is_bad) {
+      ViscosityFailure failure = BuildFailure(ViscosityError::kBadInput);
+      failure.face_piece_index = face.face_piece_index;
+      failure.magnitude = offending_value;
+      return failure;
+    }
+  }
+  return {};
+}
+
+// Whether a free solid's mass is finite and above 0, its inertia and origin are finite, and its solid_entry is an index
+// of the solids.
+bool IsFreeSolidUsable(const FreeSolidForViscousSolve& solid, std::size_t solid_count) {
+  const Mat3& inertia = solid.inertia_at_start;
+  const Vec3& origin = solid.origin_at_start;
+  const bool is_mass_usable = std::isfinite(solid.mass) && solid.mass > 0.0;
+  const bool is_inertia_finite = std::isfinite(inertia.xx) && std::isfinite(inertia.xy) && std::isfinite(inertia.xz)
+      && std::isfinite(inertia.yx) && std::isfinite(inertia.yy) && std::isfinite(inertia.yz)
+      && std::isfinite(inertia.zx) && std::isfinite(inertia.zy) && std::isfinite(inertia.zz);
+  const bool is_origin_finite = std::isfinite(origin.x) && std::isfinite(origin.y) && std::isfinite(origin.z);
+  return is_mass_usable && is_inertia_finite && is_origin_finite && solid.solid_entry < solid_count;
+}
+
+// Whether the free solids and their motion before pressure are usable: each solid passes IsFreeSolidUsable, its slip
+// length is 0 when slip lengths are given (it sticks), and the motion is 6 finite values for each solid.
+bool AreFreeSolidsUsable(const RatePointInputs& inputs) {
+  const std::size_t solid_count = inputs.solids.size();
+  if (inputs.free_solid_motion_before_pressure.size() != 6 * inputs.free_solids.size()) {
+    return false;
+  }
+  for (const FreeSolidForViscousSolve& solid : inputs.free_solids) {
+    if (!IsFreeSolidUsable(solid, solid_count)) {
+      return false;
+    }
+    if (!inputs.solid_slip_length.empty() && inputs.solid_slip_length[solid.solid_entry] != 0.0) {
+      return false;
+    }
+  }
+  return std::ranges::all_of(inputs.free_solid_motion_before_pressure, [](double motion) {
+    return std::isfinite(motion);
+  });
+}
+
 // Whether the range lies inside the grid's blocks.
 bool IsRangeInsideGrid(const RatePointInputs& inputs) {
   const std::uint64_t end_block =
@@ -112,6 +194,9 @@ ViscosityFailure CheckValues(const RatePointInputs& inputs) {
   if (!AreIngredientViscositiesUsable(inputs, *inputs.cells_from_particles[0]) || !AreSlipLengthsUsable(inputs)) {
     return BuildFailure(ViscosityError::kBadInput);
   }
+  if (!AreFreeSolidsUsable(inputs)) {
+    return BuildFailure(ViscosityError::kBadInput);
+  }
   if (!(inputs.step_duration > 0.0) || !std::isfinite(inputs.step_duration) || !IsRangeInsideGrid(inputs)) {
     return BuildFailure(ViscosityError::kBadInput);
   }
@@ -121,7 +206,7 @@ ViscosityFailure CheckValues(const RatePointInputs& inputs) {
   if (amounts.ingredient_volume.size() < cell_place_count * amounts.ingredient_count) {
     return BuildFailure(ViscosityError::kBadInput);
   }
-  return {};
+  return CheckMaterialFaces(inputs);
 }
 
 // The first problem with where the inputs live and which grid they were built for, else kNone.
