@@ -499,5 +499,106 @@ TEST(ViscousScenesFunctional, HeatedPocket_HasTheStatedGasAndHeat) {
   EXPECT_NEAR(scene->sealed_gas_blobs[0].heat_volume_rate, ((0.4 / 1.4) * 4.375) / 101325.0, 1e-18);
 }
 
+// The cells of `scene` whose content is `content`.
+std::uint32_t FindCellCountOfContent(const ViscousScene& scene, pressure::CellContent content) {
+  const grid::GridTables tables = FindTables(scene);
+  std::uint32_t count = 0;
+  for (std::uint32_t place = 0; place < ComputeCellPlaceCount(tables); ++place) {
+    if (grid::ComputeIsActiveCellPlace(tables, grid::CellPlaceIndex{place})
+        && scene.pressure_scene->geometry.cells->data()[place].content == content) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, FloatingCubeWithLiquidHeight_HasAnOpenTopAndTheLiquidToTheHeight) {
+  FloatingCubeSettings settings = {
+      .domain = {.x = 0.12, .y = 0.12, .z = 0.12},
+      .w = 0.01,
+      .cube = {.centre = {.x = 0.06, .y = 0.06, .z = 0.06}, .side = 0.04},
+      .densities = {.liquid = 1000.0, .cube = 625.0},
+      .viscosity = 10.0,
+      .liquid_height = 0.06,
+  };
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(settings);
+  ASSERT_NE(scene, nullptr);
+  EXPECT_EQ(FindCellCountOfContent(*scene, pressure::CellContent::kSolid), 64U);  // The box: 4 x 4 x 4 cells.
+  // Liquid below z 0.06 less the box's lower half: 12 x 12 x 6 cells less 4 x 4 x 2.
+  EXPECT_EQ(FindCellCountOfContent(*scene, pressure::CellContent::kLiquid), (12U * 12U * 6U) - (4U * 4U * 2U));
+  // Air above z 0.06 less the box's upper half: 12 x 12 x 6 cells less 4 x 4 x 2.
+  EXPECT_EQ(FindCellCountOfContent(*scene, pressure::CellContent::kAir), (12U * 12U * 6U) - (4U * 4U * 2U));
+  EXPECT_TRUE(CheckSolidFacesClosed(*scene, 2).has_value());
+  // A liquid height off a cell plane is not a whole number of cells.
+  settings.liquid_height = 0.065;
+  const std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> bad = BuildViscousScene(settings);
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_EQ(bad.error().error, pressure::PressureError::kBadInput);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, BoxInLiquidBlock_FreeBoxClosesItsFacesAndMovesAtTheGivenMotion) {
+  BoxInLiquidBlockSettings settings;
+  settings.body_turn_rate = {.x = 0.0, .y = 0.0, .z = 0.5};
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(settings);
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->solids.size(), 2U);
+  ASSERT_EQ(scene->free_solids.size(), 1U);
+  EXPECT_TRUE(scene->material_faces.empty());
+  EXPECT_TRUE(CheckSolidFacesClosed(*scene, 2).has_value());
+  EXPECT_NEAR(scene->free_solids[0].mass, 1000.0 * 0.02 * 0.02 * 0.02, 1e-15);
+  ASSERT_EQ(scene->free_solid_motion_before_pressure.size(), 6U);
+  EXPECT_EQ(scene->free_solid_motion_before_pressure[0], 0.01);
+  EXPECT_EQ(scene->free_solid_motion_before_pressure[5], 0.5);
+  // 16^3 cells; the liquid is the 8^3 cells of 4 to 12 less the box's 2^3 cells.
+  EXPECT_EQ(FindCellCountOfContent(*scene, pressure::CellContent::kLiquid), (8U * 8U * 8U) - 8U);
+  EXPECT_EQ(FindCellCountOfContent(*scene, pressure::CellContent::kSolid), 8U);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, BoxInLiquidBlock_SpringyCubeHasTwentyFourFacesAndNoSolid) {
+  BoxInLiquidBlockSettings settings;
+  settings.is_springy = true;
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(settings);
+  ASSERT_NE(scene, nullptr);
+  EXPECT_EQ(scene->solids.size(), 1U);
+  EXPECT_TRUE(scene->free_solids.empty());
+  // A cube of 2 x 2 x 2 cells has 6 sides of 2 x 2 faces against the liquid.
+  ASSERT_EQ(scene->material_faces.size(), 24U);
+  ASSERT_EQ(scene->blocking_faces.size(), 24U);
+  double total_mass = 0.0;
+  for (const ViscousMaterialFace& face : scene->material_faces) {
+    total_mass += face.face_mass;
+    EXPECT_EQ(face.coverage_volume_rate, 0.0);
+    EXPECT_GT(face.blocked_area, 0.0);
+    EXPECT_NE(face.blocking_face_index, kNoBlockingFace);
+  }
+  EXPECT_NEAR(total_mass, 1000.0 * 0.02 * 0.02 * 0.02, 1e-15);
+}
+
+TEST(ViscousScenesFunctional, BoxInLiquidBlock_BodyOutsideTheLiquidIsBadInput) {
+  BoxInLiquidBlockSettings settings;
+  settings.body.centre = {.x = 0.08, .y = 0.08, .z = 0.045};  // A face on the liquid's own face plane.
+  const std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> built = BuildViscousScene(settings);
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, pressure::PressureError::kBadInput);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, ShearedPlate_HasTheStatedCellsAndGivenEnds) {
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(ShearedPlateSettings{});
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->solids.size(), 2U);
+  EXPECT_EQ(FindCellCountOfContent(*scene, pressure::CellContent::kLiquid), 16U * 16U * 8U);
+  EXPECT_EQ(FindCellCountOfContent(*scene, pressure::CellContent::kAir), 16U * 2U * 8U);
+  EXPECT_TRUE(CheckSolidFacesClosed(*scene, 1).has_value());
+  EXPECT_TRUE(CheckSolidFacesClosed(*scene, 2).has_value());
+  EXPECT_EQ(scene->solid_slip_length[0], 0.0);
+  EXPECT_EQ(scene->solid_slip_length[1], 0.0);
+  EXPECT_EQ(scene->step_duration, 0.01);
+  EXPECT_EQ(scene->gravity, 0.0);
+}
+
 }  // namespace
 }  // namespace fluidity::viscosity::testing

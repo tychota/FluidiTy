@@ -29,9 +29,9 @@
 // Owns:    SceneLayout, ShearChannelSettings, PlanarExtensionSettings, LiquidBlockInAirSettings,
 //          SyrupColumnSettings, ClosedBoxSettings, CubePlacement, CubeDensities, FloatingCubeSettings,
 //          CoupledTermsSceneSettings, SpringyLayerSettings, BathLayerSettings, GasColumnSettings, HeatedPocketSettings,
-//          DraggedLayerSettings, FreeCubeShape, ViscousScene, BuildViscousScene (twelve overloads),
-//          ApplyDraggedLayerEnds, ApplyFreeSolidFlows, SnapSolidDistance, SolidFacesProblem, SolidFacesFailure,
-//          CheckSolidFacesClosed
+//          DraggedLayerSettings, BoxInLiquidBlockSettings, ShearedPlateSettings, FreeCubeShape, ViscousScene,
+//          BuildViscousScene (fourteen overloads), ApplyDraggedLayerEnds, ApplyFreeSolidFlows, SnapSolidDistance,
+//          SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, Solid, Box, ClosedSides (contact/solid_shapes.h),
 //          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
 //          PressureEquations, PressureFailure (pressure/testing/pressure_scenes.h and the pressure headers it
@@ -205,6 +205,61 @@ struct FloatingCubeSettings {
   bool is_in_shear_channel = false;
   double plate_speed = 0;  // m/s along +x, of the plate; the channel only.
   // m/s along +x as a function of the height z (m) of the face's centre; the channel only. Empty gives 0.
+  std::function<double(double height)> profile = nullptr;
+  // m. 0: the liquid fills the box. Above 0 (a whole number of cells, below the box's top): the domain box is open at
+  // the top and the liquid reaches this height, air above it, so a cube that crosses the height floats half out of the
+  // liquid. The closed box only.
+  double liquid_height = 0;
+};
+
+// A block of liquid in air with a body in its middle, for the momentum balance of rigid motion.
+//
+// Grid: `cells_across`^3 cells of `w` m over [0, cells_across w]^3. Liquid: the cube of cells [`air_layer_cells`,
+//   cells_across - `air_layer_cells`]^3, `density`, `viscosity`, no gravity, air around it. Solids: 1 the domain box,
+//   closed on every side, slip length +infinity, `air_layer_cells` cells from the liquid.
+// The body is a cube `body.side` m across centred at `body.centre`, its faces on cell planes, at least one cell inside
+//   the liquid, moving at `body_velocity` before pressure. With `is_springy` false it is solid 2, a free contact::Box
+//   of `body_density` at slip length 0, with the inertia, the rate point record, the pushes of every liquid cell beside
+//   it and the flow of its motion through the pieces it closes, as FloatingCubeSettings gives, turning at
+//   `body_turn_rate` before pressure. With
+//   `is_springy` true no solid is added: the cube is a material that the geometry treats as solid, and each face piece
+//   it closes against the liquid (every axis, ascending face place) is a blocking-material face with the near face that
+//   stands behind it; the faces share the mass `body_density` x side^3 equally, and each is at the component of
+//   `body_velocity` along its axis before pressure.
+struct BoxInLiquidBlockSettings {
+  int cells_across = 16;  // At least 2 x air_layer_cells + 3.
+  double w = 0.01;  // m, the cell width.
+  int air_layer_cells = 4;  // At least 1.
+  double density = 1000;  // kg/m3, of the liquid.
+  double viscosity = 1;  // Pa s.
+  CubePlacement body = {.centre = {.x = 0.08, .y = 0.08, .z = 0.08}, .side = 0.02};
+  double body_density = 1000;  // kg/m3.
+  Vec3 body_velocity = {.x = 0.01, .y = 0, .z = 0};  // m/s.
+  // rad/s, about the body's centre: the free box's turn rate before pressure (a springy body has no turn).
+  Vec3 body_turn_rate = {.x = 0, .y = 0, .z = 0};
+  bool is_springy = false;
+  double dt = 0.01;  // s.
+};
+
+// A channel of liquid sheared by a plate, with an air layer beyond each y side.
+//
+// Grid: `cells_along_x` x (`cells_across_y` + 2) x `cells_along_z` cells of `w` m over [0, cells_along_x w] x [0,
+//   (cells_across_y + 2) w] x [0, cells_along_z w]. Liquid: `density`, `viscosity`, in y from w to (cells_across_y + 1)
+//   w and the whole x and z, no gravity, so one layer of air cells lies beyond each y side. Solids: 1 the domain box,
+//   closed at the low x, high x and bottom sides only (the y sides and the top open), slip length 0; 2 the plate, a
+//   driven contact::FlatSolid at z = cells_along_z w (normal -z) that moves +x at `plate_speed`, slip length 0. The X
+//   faces at both x ends are given at `profile` evaluated at the face's height, in both arrays; every other velocity
+//   is 0 before the caller sets the liquid's own. The liquid's free surface at each y side holds no stress.
+struct ShearedPlateSettings {
+  int cells_along_x = 16;
+  int cells_across_y = 16;  // Of liquid.
+  int cells_along_z = 8;
+  double w = 0.0125;  // m.
+  double density = 1000;  // kg/m3.
+  double viscosity = 10;  // Pa s.
+  double plate_speed = 0.01;  // m/s along +x.
+  double dt = 0.01;  // s.
+  // m/s along +x as a function of the height z (m) of the face's centre. Empty gives 0.
   std::function<double(double height)> profile = nullptr;
 };
 
@@ -490,6 +545,12 @@ std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildVis
 );
 std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
     const DraggedLayerSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const BoxInLiquidBlockSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const ShearedPlateSettings& settings
 );
 
 // Gives the X faces at both x ends of a scene built from DraggedLayerSettings the velocity `profile(height)` along +x,

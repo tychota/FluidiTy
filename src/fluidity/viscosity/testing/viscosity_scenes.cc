@@ -1547,7 +1547,7 @@ SceneResult BuildViscousScene(const ClosedBoxSettings& settings) {
 SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
   const bool is_valid = settings.w > 0.0 && std::isfinite(settings.w) && settings.viscosity > 0.0
       && settings.densities.liquid > 0.0 && settings.densities.cube > 0.0 && settings.cube.side > 0.0
-      && settings.dt > 0.0;
+      && settings.dt > 0.0 && std::isfinite(settings.liquid_height) && settings.liquid_height >= 0.0;
   if (!is_valid) {
     return BuildBadInput();
   }
@@ -1557,6 +1557,13 @@ SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
       .z = ComputeWholeCellCount(settings.domain.z, settings.w),
   };
   if (cells.x < 0 || cells.y < 0 || cells.z < 0) {
+    return BuildBadInput();
+  }
+  const bool has_open_top = settings.liquid_height > 0.0;
+  const bool is_liquid_height_allowed = !has_open_top
+      || (!settings.is_in_shear_channel && ComputeWholeCellCount(settings.liquid_height, settings.w) >= 0
+          && settings.liquid_height < settings.domain.z);
+  if (!is_liquid_height_allowed) {
     return BuildBadInput();
   }
   const Vec3 high_corner = ToBoxCorner(cells, settings.w);
@@ -1599,7 +1606,10 @@ SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
       },
   };
   const double viscosity = settings.viscosity;
-  std::vector<contact::Solid> solids = {BuildDomainSolid(high_corner, kAllSidesClosed), cube_solid};
+  const double liquid_height = settings.liquid_height;
+  contact::ClosedSides box_sides_closed = kAllSidesClosed;
+  box_sides_closed.top = !has_open_top;
+  std::vector<contact::Solid> solids = {BuildDomainSolid(high_corner, box_sides_closed), cube_solid};
   std::vector<double> solid_slip_length = {0.0, 0.0};
   if (settings.is_in_shear_channel) {
     // The domain box closes the x and y sides only, at slip length +infinity; then the base, the plate and the cube.
@@ -1638,8 +1648,8 @@ SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
       .solids = std::move(solids),
       .solid_slip_length = std::move(solid_slip_length),
       .free_solids = {cube_inertia_record},
-      .distance_to_surface = ComputeDistanceInsideLiquid,
-      .surface_context = nullptr,
+      .distance_to_surface = has_open_top ? ComputeDistanceBelowHeight : ComputeDistanceInsideLiquid,
+      .surface_context = has_open_top ? &liquid_height : nullptr,
       .given_velocity = settings.is_in_shear_channel ? ComputeShearEndVelocity : nullptr,
       .given_velocity_context = settings.is_in_shear_channel ? &ends : nullptr,
       .density = settings.densities.liquid,
@@ -1738,6 +1748,248 @@ SceneResult BuildViscousScene(const HeatedPocketSettings& settings) {
 
 SceneResult BuildViscousScene(const DraggedLayerSettings& settings) {
   return BuildDraggedLayerScene(settings);
+}
+
+// ---- The scenes of a body in a block of liquid, and of the sheared plate ----
+
+namespace {
+
+constexpr double kBodyPlaneTolerance = 1e-9;  // Cell widths: how far the centre coordinates of a body may differ.
+
+// The material cube of the springy case: every closed face piece with a liquid cell at one end and a solid cell at the
+// other (every axis, ascending face place) becomes a blocking-material face and the near face that stands behind it.
+// The faces share `total_mass` equally, and each is at the component of `velocity` along its axis before pressure.
+// Its geometry carries no flow through the cube (the material is at rest to the geometry), so the coverage of each
+// blocking face is 0, as the springy layer's.
+std::expected<void, pressure::PressureFailure> ApplyCubeFaces(ViscousScene& scene, double total_mass, Vec3 velocity) {
+  const pressure::EquationScene& pressure_scene = *scene.pressure_scene;
+  const grid::GridTables tables = pressure_scene.test_grid.grid.tables(RunOn::kCpu);
+  const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  std::vector<grid::FacePlaceIndex> cube_faces;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells
+        || pressure_scene.geometry.face_pieces->data()[place].open_area > 0.0) {
+      continue;
+    }
+    const pressure::CellContent low_content =
+        pressure_scene.geometry.cells->data()[grid::FindCellLow(tables, face).value].content;
+    const pressure::CellContent high_content =
+        pressure_scene.geometry.cells->data()[grid::FindCellHigh(tables, face).value].content;
+    const bool is_liquid_beside_solid =
+        (low_content == pressure::CellContent::kLiquid && high_content == pressure::CellContent::kSolid)
+        || (low_content == pressure::CellContent::kSolid && high_content == pressure::CellContent::kLiquid);
+    if (is_liquid_beside_solid) {
+      cube_faces.push_back(face);
+    }
+  }
+  if (cube_faces.empty()) {
+    return BuildFailureAt(pressure::PressureError::kInternalFault);
+  }
+  const double face_mass = total_mass / static_cast<double>(cube_faces.size());
+  scene.blocking_faces.clear();
+  scene.material_faces.clear();
+  for (const grid::FacePlaceIndex face : cube_faces) {
+    const double face_velocity = math::ComputeAlongAxis(velocity, grid::ToAxis(face));
+    const double face_area = grid::ComputeFaceArea(tables, face);
+    scene.material_faces.push_back({
+        .face_piece_index = face,
+        .material_set = 0,
+        .face_mass = face_mass,
+        .velocity_before_pressure = face_velocity,
+        .blocked_area = face_area,
+        .coverage_volume_rate = 0.0,
+        .blocking_face_index = static_cast<std::uint32_t>(scene.blocking_faces.size()),
+    });
+    scene.blocking_faces.push_back({
+        .face_piece_index = face,
+        .material_set = 0,
+        .blocked_area = face_area,
+        .face_mass = face_mass,
+        .velocity_before_pressure = face_velocity,
+        .coverage_volume_rate = 0.0,
+    });
+  }
+  return {};
+}
+
+SceneResult BuildBoxInLiquidBlockScene(const BoxInLiquidBlockSettings& settings) {
+  const int air_layer = settings.air_layer_cells;
+  const int across = settings.cells_across;
+  const bool is_valid = settings.w > 0.0 && std::isfinite(settings.w) && settings.dt > 0.0 && air_layer >= 1
+      && across >= (2 * air_layer) + 3 && settings.density > 0.0 && settings.viscosity > 0.0 && settings.body.side > 0.0
+      && settings.body_density > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const double w = settings.w;
+  const GridCells cells = {.x = across, .y = across, .z = across};
+  const Vec3 high_corner = ToBoxCorner(cells, w);
+  const LiquidCube liquid = {
+      .low = static_cast<double>(air_layer) * w,
+      .high = static_cast<double>(across - air_layer) * w,
+  };
+  const double half_side = 0.5 * settings.body.side;
+  const Vec3 centre = settings.body.centre;
+  // To the geometry the body is the cube [low, high]^3: it lies a cell or more inside the liquid, and its centre has
+  // one coordinate on every axis.
+  const bool is_body_inside_liquid = centre.x - half_side > liquid.low + w && centre.x + half_side < liquid.high - w
+      && std::abs(centre.x - centre.y) < kBodyPlaneTolerance * w
+      && std::abs(centre.x - centre.z) < kBodyPlaneTolerance * w;
+  if (!is_body_inside_liquid) {
+    return BuildBadInput();
+  }
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, w, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  std::vector<contact::Solid> solids = {BuildDomainSolid(high_corner, kAllSidesClosed)};
+  std::vector<double> solid_slip_length = {kInfinity};
+  const LiquidCube body_cube = {.low = centre.x - half_side, .high = centre.x + half_side};
+  if (!settings.is_springy) {
+    const contact::Box box = {
+        .center = centre,
+        .axes = kIdentity,
+        .half_size = {.x = half_side, .y = half_side, .z = half_side},
+    };
+    contact::Solid box_solid = contact::ToSolid(box, kNoMotion, 2);
+    box_solid.reports_reaction = true;
+    solids.push_back(box_solid);
+    solid_slip_length.push_back(0.0);
+  }
+  const double viscosity = settings.viscosity;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = std::move(solids),
+      .solid_slip_length = std::move(solid_slip_length),
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceToLiquidCube,
+      .surface_context = &liquid,
+      .given_velocity = nullptr,
+      .given_velocity_context = nullptr,
+      .material_distance = settings.is_springy ? ComputeDistanceToLiquidCube : nullptr,
+      .material_context = settings.is_springy ? &body_cube : nullptr,
+      .density = settings.density,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = settings.dt,
+      .gravity = 0.0,
+      .max_blocking_material_faces = settings.is_springy ? 6U * 64U : 0U,
+      .max_sealed_gas_blobs = 0,
+      .prepare_equation_inputs = [&settings, w](ViscousScene& scene) -> std::expected<void, pressure::PressureFailure> {
+        const double body_mass = settings.body_density * settings.body.side * settings.body.side * settings.body.side;
+        if (settings.is_springy) {
+          return ApplyCubeFaces(scene, body_mass, settings.body_velocity);
+        }
+        const std::expected<void, pressure::PressureFailure> applied = ApplyFreeCube(
+            scene,
+            {
+                .cube = settings.body,
+                .density = settings.body_density,
+                .gravity = 0.0,
+                .step_duration = settings.dt,
+                .cell_width = w,
+                .solid_entry = 1,
+                .has_solid_flow = true,
+            }
+        );
+        if (applied.has_value()) {
+          scene.free_solid_motion_before_pressure = {
+              settings.body_velocity.x,
+              settings.body_velocity.y,
+              settings.body_velocity.z,
+              settings.body_turn_rate.x,
+              settings.body_turn_rate.y,
+              settings.body_turn_rate.z,
+          };
+          ApplyFreeSolidFlows(scene);
+        }
+        return applied;
+      },
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+// The liquid of the sheared plate: between two y planes, negative inside.
+struct BetweenYPlanes {
+  double low = 0;  // m.
+  double high = 0;  // m.
+};
+
+double ComputeDistanceBetweenYPlanes(Vec3 position, const void* context) {
+  const BetweenYPlanes& planes = *static_cast<const BetweenYPlanes*>(context);
+  return std::max(planes.low - position.y, position.y - planes.high);
+}
+
+SceneResult BuildShearedPlateScene(const ShearedPlateSettings& settings) {
+  const bool is_valid = settings.cells_along_x >= 2 && settings.cells_across_y >= 2 && settings.cells_along_z >= 2
+      && settings.w > 0.0 && std::isfinite(settings.w) && settings.density > 0.0 && settings.viscosity > 0.0
+      && std::isfinite(settings.plate_speed) && settings.dt > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const double w = settings.w;
+  const GridCells cells = {.x = settings.cells_along_x, .y = settings.cells_across_y + 2, .z = settings.cells_along_z};
+  const Vec3 high_corner = ToBoxCorner(cells, w);
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, w, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  const contact::ClosedSides sides_closed = {
+      .left = true,
+      .right = true,
+      .front = false,
+      .back = false,
+      .bottom = true,
+      .top = false,
+  };
+  const contact::FlatSolid plate = {
+      .point_on_surface = {.x = 0.5 * high_corner.x, .y = 0.5 * high_corner.y, .z = high_corner.z},
+      .normal_out_of_solid = {.x = 0.0, .y = 0.0, .z = -1.0},
+  };
+  const contact::SolidMotion plate_motion = {.linear_velocity = {.x = settings.plate_speed, .y = 0.0, .z = 0.0}};
+  contact::Solid plate_solid = contact::ToSolid(plate, plate_motion, 2);
+  plate_solid.reports_reaction = true;
+  const ShearEnds ends = {
+      .profile = &settings.profile,
+      .low_end_x = 0.0,
+      .high_end_x = high_corner.x,
+      .tolerance = 0.5 * w,
+  };
+  const BetweenYPlanes liquid = {.low = w, .high = high_corner.y - w};
+  const double viscosity = settings.viscosity;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(high_corner, sides_closed), plate_solid},
+      .solid_slip_length = {0.0, 0.0},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceBetweenYPlanes,
+      .surface_context = &liquid,
+      .given_velocity = ComputeShearEndVelocity,
+      .given_velocity_context = &ends,
+      .density = settings.density,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = settings.dt,
+      .gravity = 0.0,
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+}  // namespace
+
+SceneResult BuildViscousScene(const BoxInLiquidBlockSettings& settings) {
+  return BuildBoxInLiquidBlockScene(settings);
+}
+
+SceneResult BuildViscousScene(const ShearedPlateSettings& settings) {
+  return BuildShearedPlateScene(settings);
 }
 
 void ApplyDraggedLayerEnds(ViscousScene& scene, const std::function<double(double height)>& profile) {
