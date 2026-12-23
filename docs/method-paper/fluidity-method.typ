@@ -5848,7 +5848,8 @@ rule (a) at the free solid: the point has the coefficient $minus.plus 1 \/ h$ on
 on the six numbers of the solid through $R$ at $Q$. A fitted shear point takes, for a material, the nearest near face
 of its axis (first order), and for a free solid the velocity $R bold(xi)$ at its solid point. A driven or fixed solid
 stays in `rate_from_solids`; its six coefficients $R$ are also stored beside the rate point, with the index of the
-solid, and read only for the force below. A rate point that reads two solids stores the lower index.
+solid, and read only for the force below. A rate point stores the lowest-index solid that has a coefficient other
+than 0, since a solid at slip length $+infinity$ is read by no rate point.
 
 *The force on every solid.* After the solve, the momentum that the viscous drag gives solid $s$ in the step is
 $ "viscous_push"_s = - Delta t thin R^T E_s^T W (E bold(x) + bold(g)), $

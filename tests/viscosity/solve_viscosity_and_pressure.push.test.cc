@@ -24,6 +24,7 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/coupled_solve_pieces.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
@@ -180,12 +181,53 @@ testing::FloatingCubeSettings BuildNeutralCubeSettings() {
   };
 }
 
+// The push along x on the plate (the top layer of cells, speed U) or on the base (the bottom layer, speed 0), found
+// from the accepted velocity without the coefficients R of the rate points: dt times the sum, over the X faces of the
+// layer of cells that touches the solid, of viscosity x A_face x (u_face - U) / (w / 2), the shear force of a sticking
+// solid half a cell from the face. A solved face counts whole. A face at an x end is given, not solved; its edge point
+// under the solid carries half a face (measured: with the half the sum equals the solve's push to the last digits;
+// without the end faces it falls short by 1.6e-5 N s, with them at a whole face it overshoots by as much).
+double ComputeStickShearPushOfLayer(
+    const testing::FloatingCubeSettings& settings,
+    const grid::GridTables& tables,
+    const double* face_inertia,
+    const grid::FaceValues<double>& velocity,
+    bool is_plate
+) {
+  constexpr double kEndFaceShare = 0.5;
+  const double face_area = settings.w * settings.w;
+  const double solid_speed = is_plate ? settings.plate_speed : 0.0;
+  const double layer_height = is_plate ? settings.domain.z - 0.5 * settings.w : 0.5 * settings.w;
+  const std::size_t face_places = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  double shear_force_sum = 0;
+  for (std::size_t place = 0; place < face_places; ++place) {
+    const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+    const Vec3 position = grid::ComputeFacePosition(tables, face);
+    const bool is_in_layer = grid::ToAxis(face) == Axis::kX && std::abs(position.z - layer_height) < 0.5 * settings.w
+        && position.y > 0.0 && position.y < settings.domain.y;
+    const bool is_end_face = position.x < 1e-9 || std::abs(position.x - settings.domain.x) < 1e-9;
+    const bool is_solved_face = face_inertia[place] > 0.0;
+    double face_share = 0.0;
+    if (is_in_layer && is_end_face) {
+      face_share = kEndFaceShare;
+    } else if (is_in_layer && is_solved_face) {
+      face_share = 1.0;
+    }
+    shear_force_sum +=
+        face_share * settings.viscosity * face_area * (velocity.data()[place] - solid_speed) / (0.5 * settings.w);
+  }
+  return settings.dt * shear_force_sum;
+}
+
 // The result holds one push for each solid, in the order of the scene's solid list: the domain box (slip length
 // +infinity, so no force), the base, the plate and the cube. The plate is held back and the base pulled forward by the
-// shear: at the liquid's own linear profile each is dt mu A U / H (0.000288 N s here), and after the step the cube's
-// presence and the pressure it raises move them off that by 27 % (plate) and 14 % (base), measured, so the test takes
-// the sign of each and a magnitude within 40 % of the profile's value. The cube starts at the liquid's speed at its
-// centre and at no turn, in a flow that turns at 0.1 rad/s about +y, so the liquid pushes it to turn.
+// shear, each by dt mu A U / H = 0.000288 N s at the liquid's own linear profile. The scene is not at that profile
+// after the step: its x ends are free slip (the domain box) while the end faces are given at the profile, so the first
+// columns of cells beside the ends lag it (joint_solve.test.cc measured this), and the plate's push is 27 % and the
+// base's 14 % off the profile's value. The cube is not the cause. The test therefore checks each push against the stick
+// shear force summed from the accepted velocity (ComputeStickShearPushOfLayer), and the sign of each. The cube starts
+// at the liquid's speed at its centre and at no turn, in a flow that turns at 0.1 rad/s about +y, so the liquid pushes
+// it to turn.
 TEST(SolveViscosityAndPressure, ViscousPushOnSolids_OnePerSolidInOrder) {
   const testing::FloatingCubeSettings settings = BuildNeutralCubeSettings();
   const std::unique_ptr<PushRun> run = BuildPushRun(settings);
@@ -227,8 +269,26 @@ TEST(SolveViscosityAndPressure, ViscousPushOnSolids_OnePerSolidInOrder) {
        }) {
     EXPECT_EQ(value, 0.0);
   }
-  EXPECT_NEAR(plate.push.x, -expected, 0.4 * expected);
-  EXPECT_NEAR(base.push.x, expected, 0.4 * expected);
+  const double independent_plate_push = ComputeStickShearPushOfLayer(
+      settings,
+      tables,
+      fixture.face_inertia_data(),
+      *run->solved->arrays.velocity_after_pressure,
+      true
+  );
+  const double independent_base_push = ComputeStickShearPushOfLayer(
+      settings,
+      tables,
+      fixture.face_inertia_data(),
+      *run->solved->arrays.velocity_after_pressure,
+      false
+  );
+  std::cout << "plate " << plate.push.x << " against " << independent_plate_push << " (relative difference "
+            << std::abs(plate.push.x - independent_plate_push) / expected << "), base " << base.push.x << " against "
+            << independent_base_push << " (relative difference "
+            << std::abs(base.push.x - independent_base_push) / expected << ")\n";
+  EXPECT_NEAR(plate.push.x, independent_plate_push, 1e-10 * expected);
+  EXPECT_NEAR(base.push.x, independent_base_push, 1e-10 * expected);
   EXPECT_LT(plate.push.x, 0.0);
   EXPECT_GT(base.push.x, 0.0);
   EXPECT_GT(cube.turning_push.y, 0.0);
