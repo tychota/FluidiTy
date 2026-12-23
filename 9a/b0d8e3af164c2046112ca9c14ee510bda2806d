@@ -1,0 +1,25 @@
+src/fluidity/viscosity/solve_viscosity_and_pressure.solids.test.cc
+  s_3c9d154010e85d::t_14ade003ce8df2 778-826
+src/fluidity/viscosity/testing/rate_point_fixture.cc
+  s_3c9d154010e85d::t_723c10f898c501 186-187,195,222-224
+src/fluidity/viscosity/testing/rate_point_fixture.h
+  s_3c9d154010e85d::t_7766df02d24824 231-235,239-243
+tests/viscosity/coupled_scenes.test.cc
+  s_3c9d154010e85d::t_a39deb707a2264 467-469,473-478,597-599,878-885,922,976-983,1010-1011,1013-1016,1304-1305
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9ab0d8e3af164c2046112ca9c14ee510bda2806d",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
