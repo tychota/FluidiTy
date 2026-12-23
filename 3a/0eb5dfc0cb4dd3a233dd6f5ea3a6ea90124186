@@ -1,0 +1,37 @@
+docs/method-paper/fluidity-method.typ
+  s_3c9d154010e85d::t_10b87804d31e8a 5843-5845
+src/fluidity/viscosity/rate_point_steps.h
+  s_3c9d154010e85d::t_400cf6da0e6eea 15-20,78-80,324-344,346,1336-1338,1341,1352,1357,1363-1369,1371,1379-1392,1395-1411,1415-1427,1445,1489,1491,1525-1530,1554,1598-1608
+src/fluidity/viscosity/rate_points.h
+  s_3c9d154010e85d::t_4189b0b9ba9b26 13-14,103-104,145-148
+src/fluidity/viscosity/rate_points.solids.test.cc
+  s_3c9d154010e85d::t_0ed875c2e9da86 319-327,329-356,358-361,371,373-376,379-384,392,394-396,399-404
+src/fluidity/viscosity/solve_viscosity_and_pressure.solids.test.cc
+  s_3c9d154010e85d::t_c1c81a4496e317 21,30,32-33,35,319-321,328-355,357,362-366,583-585,602-609,615-820
+src/fluidity/viscosity/testing/viscosity_scenes.cc
+  s_3c9d154010e85d::t_69b1f7f2c9eb1a 563,769
+src/fluidity/viscosity/viscous_solid_types.h
+  s_3c9d154010e85d::t_ba824dd03dba0c 21-22,53-54,66-69,99-101
+src/fluidity/viscosity/viscous_solid_types.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_955cf68ff0b870 23-25
+src/fluidity/viscosity/viscous_solid_types.test.cc
+  s_3c9d154010e85d::t_ebfd8ce3085243 16,22-26
+tests/viscosity/coupled_scenes.test.cc
+  s_3c9d154010e85d::t_271dfd12c6e5f6 283-297,302-304,308,332-335
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3a0eb5dfc0cb4dd3a233dd6f5ea3a6ea90124186",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
