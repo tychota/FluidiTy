@@ -19,7 +19,6 @@
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -72,13 +71,14 @@ struct TwoProcessors {
 bool ApplyWorkArrayBinding(ViscosityBuffers& buffers, const grid::StaggeredGrid& staggered_grid) {
   ViscosityArrays& arrays = buffers.arrays();
   bool is_every_array_bound = true;
-  for (grid::FaceValues<double>* array :
-       {&arrays.face_inertia,
-        &arrays.velocity_diagonal,
-        &arrays.error,
-        &arrays.scaled_error,
-        &arrays.direction,
-        &arrays.operator_output}) {
+  for (grid::FaceValues<double>* array : {
+           &arrays.face_inertia,
+           &arrays.velocity_diagonal,
+           &arrays.error,
+           &arrays.scaled_error,
+           &arrays.direction,
+           &arrays.operator_output,
+       }) {
     is_every_array_bound = is_every_array_bound && grid::ApplyGridVersion(*array, staggered_grid).has_value();
   }
   return is_every_array_bound;
@@ -294,8 +294,8 @@ TEST(SolveVelocity, OnGpuWithMomentumOfNaN_IsTheCpuFailureAtTheSmallestFace) {
   EXPECT_EQ(gpu.report.error().face_piece_index.value, cpu.report.error().face_piece_index.value);
 }
 
-// kVelocitySolveStackBytes is the first value, an estimate that the CUDA check replaces with the compiler's figure;
-// this compares the constant with the compiler's own figure: the function keeps at most the constant.
+// kVelocitySolveStackBytes is 512, measured with ptxas for sm_86, sm_89 and sm_120; this compares the constant with
+// the compiler's own figure: the function keeps at most the constant.
 TEST(ReadVelocitySolveStackOnGpu, StackOfTheSolve_IsWithinTheConstant) {
   std::uint64_t largest_bytes = 0;
   ASSERT_EQ(ReadVelocitySolveStackOnGpu(&largest_bytes), RunOnCallStatus::kDone);

@@ -1,7 +1,5 @@
 // Needs a build with GPU code on a machine without a usable GPU: label no_gpu. Runs in the CUDA container only.
 
-#include "fluidity/viscosity/velocity_solve.h"
-
 #include <gtest/gtest.h>
 
 #include <cstddef>

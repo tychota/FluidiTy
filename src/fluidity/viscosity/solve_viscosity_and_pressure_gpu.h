@@ -14,10 +14,10 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container) gives the GPU function of
 //   viscosity/solve_viscosity_and_pressure_gpu.cu a stack frame for each thread. kJointSolveStackBytes is its size. The
-//   first value below is an estimate, not a measurement: the one-thread steps sum the block partials with
-//   math::TreeSumOf, which keeps 64 doubles (512 bytes) on the stack, and the CUDA check measures the frame and the
-//   constant is then set to the measurement. viscosity/viscosity_stack_gpu.h takes the largest of the constants of the
-//   module's GPU files for the stack it reserves once at setup.
+//   value below, 512, is measured with ptxas for sm_86, sm_89 and sm_120 (no spills): the one-thread steps sum the
+//   block partials with math::TreeSumOf, which keeps 64 doubles (512 bytes) on the stack.
+//   viscosity/viscosity_stack_gpu.h takes the largest of the constants of the module's GPU files for the stack it
+//   reserves once at setup.
 //
 // Owns:    kJointSolveStackBytes, ReadJointSolveStackOnGpu, ApplyJointStageOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), JointState, JointStage, JointStageArgs
@@ -35,9 +35,8 @@
 
 namespace fluidity::viscosity {
 
-// The local bytes per thread of the GPU function of the joint steps: the first value is the estimate the header's stack
-// paragraph gives, 512, until the CUDA check measures it (ptxas -Xptxas=-v on sm_86, sm_89 and sm_120); the GPU test
-// pins the number. Bytes.
+// The local bytes per thread of the GPU function of the joint steps: 512, measured with ptxas for sm_86, sm_89 and
+// sm_120; the GPU test pins the number. Bytes.
 inline constexpr std::uint64_t kJointSolveStackBytes = 512;
 
 // Raises *largest_bytes to the local memory per thread that the GPU function of the joint steps keeps, as the compiler

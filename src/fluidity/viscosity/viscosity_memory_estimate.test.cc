@@ -367,8 +367,7 @@ TEST(ViscosityStack, EntryIsAtLeastTheFrameOfEveryGpuFile) {
   const std::vector<MeasuredFileFrame> frames = {
       {.file = "rate_points_gpu", .constant_bytes = kRatePointStackBytes, .measured_bytes = 7776},
       {.file = "viscosity_passes_gpu", .constant_bytes = kViscosityPassStackBytes, .measured_bytes = 0},
-      // The first values of the two solve files, 512 bytes each, are estimates (the frame of math::TreeSumOf); the CUDA
-      // check measures them and this table and the constants are then set to the measurement.
+      // The frames of the two solve files, 512 bytes each, are measured with ptxas for sm_86, sm_89 and sm_120.
       {.file = "velocity_solve_gpu", .constant_bytes = kVelocitySolveStackBytes, .measured_bytes = 512},
       {.file = "solve_viscosity_and_pressure_gpu", .constant_bytes = kJointSolveStackBytes, .measured_bytes = 512},
   };

@@ -29,11 +29,15 @@
 #include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/run_on_call.h"
+#include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/testing/gpu_equation_mirror.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/viscosity/rate_points.h"
@@ -42,7 +46,6 @@
 #include "fluidity/viscosity/testing/gpu_rate_point_mirror.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
-#include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 
 namespace fluidity::viscosity {
@@ -191,6 +194,10 @@ Solved SolveOnCpu(TwoProcessors& both, const ViscositySettings& settings) {
 void ApplyGpuSentinels(TwoProcessors& both) {
   const std::vector<double> cell_sentinels(both.cell_place_count, kSentinel);
   const std::vector<double> face_sentinels(both.face_place_count, kSentinel);
+  if (!both.gpu_pressure.has_value() || !both.gpu_velocity.has_value()) {
+    ADD_FAILURE() << "the GPU output arrays are missing";
+    return;
+  }
   EXPECT_TRUE(WriteBuffer<double>(std::span<const double>(cell_sentinels), both.gpu_pressure->buffer()).has_value());
   EXPECT_TRUE(WriteBuffer<double>(std::span<const double>(face_sentinels), both.gpu_velocity->buffer()).has_value());
   both.gpu_arrays.step_try = kStaleMark;
@@ -205,6 +212,10 @@ Solved SolveOnGpu(TwoProcessors& both, const ViscositySettings& settings) {
   solved.step_try = both.gpu_arrays.step_try;
   solved.pressure.resize(both.cell_place_count);
   solved.velocity.resize(both.face_place_count);
+  if (!both.gpu_pressure.has_value() || !both.gpu_velocity.has_value()) {
+    ADD_FAILURE() << "the GPU output arrays are missing";
+    return solved;
+  }
   EXPECT_TRUE(ReadBuffer<double>(both.gpu_pressure->buffer(), std::span<double>(solved.pressure)).has_value());
   EXPECT_TRUE(ReadBuffer<double>(both.gpu_velocity->buffer(), std::span<double>(solved.velocity)).has_value());
   return solved;
@@ -308,8 +319,8 @@ TEST(SolveViscosityAndPressure, OnGpuWithAFreeSolid_IsRunOnCallFailedWithOutputs
   }));
 }
 
-// kJointSolveStackBytes is the first value, an estimate that the CUDA check replaces with the compiler's figure; the
-// function keeps at most the constant.
+// kJointSolveStackBytes is 512, measured with ptxas for sm_86, sm_89 and sm_120; the function keeps at most the
+// constant.
 TEST(ReadJointSolveStackOnGpu, StackOfTheJointSteps_IsWithinTheConstant) {
   std::uint64_t largest_bytes = 0;
   ASSERT_EQ(ReadJointSolveStackOnGpu(&largest_bytes), RunOnCallStatus::kDone);
