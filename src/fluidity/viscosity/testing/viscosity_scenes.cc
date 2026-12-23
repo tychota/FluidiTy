@@ -558,9 +558,9 @@ ApplyCoupledTermsInputs(ViscousScene& scene, const CoupledTermsSceneSettings& se
             .material_set = 0,
             .face_mass = settings.near_face_mass,
             .velocity_before_pressure = settings.near_face_velocity_before,
-            .blocking_face_index = 0,
             .blocked_area = settings.near_face_blocked_area,
             .coverage_volume_rate = blocked_flow,
+            .blocking_face_index = 0,
         },
     };
   }
@@ -764,9 +764,9 @@ std::expected<void, pressure::PressureFailure> ApplyLayerFaces(
         .material_set = face.material_set,
         .face_mass = face.face_mass,
         .velocity_before_pressure = face.velocity_before_pressure,
-        .blocking_face_index = static_cast<std::uint32_t>(scene.blocking_faces.size()),
         .blocked_area = face.blocked_area,
         .coverage_volume_rate = face.coverage_volume_rate,
+        .blocking_face_index = static_cast<std::uint32_t>(scene.blocking_faces.size()),
     });
     scene.blocking_faces.push_back(face);
   }

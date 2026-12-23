@@ -316,32 +316,49 @@ TEST(BuildRatePoints, RigidRotationWithWideBox_EveryRateZero) {
   EXPECT_GT(turning_point_count, 0);
 }
 
-// The stretch point of `axis` that the cell at `coord` (size level 0) builds, as its index among the built points, or
-// -1 when there is none.
-std::int32_t FindStretchPointOfCell(const RatePointFixture& fixture, grid::CellCoord coord, Axis axis) {
-  const ViscosityArrays& arrays = fixture.buffers().arrays();
-  for (std::int32_t point = 0; point < fixture.buffers().rate_point_count(); ++point) {
-    const DeformationRatePoint& built = arrays.points.data()[point];
-    const grid::CellCoord built_coord = grid::ToCellCoord(built.cell);
-    const bool is_same_cell = built_coord.x == coord.x && built_coord.y == coord.y && built_coord.z == coord.z;
-    if (built.kind == RatePointKind::kStretch && built.first_axis == axis && is_same_cell) {
-      return point;
-    }
-  }
-  return -1;
-}
+// The x stretch point of the cell at `coord` (size level 0) of `scene`, built for that cell alone
+// (BuildStretchPointsOfCell on the scene's step inputs, not the whole build, which took about 15 ms more in the debug
+// build), with the solid it
+// stores beside it. The coefficients are plain: the scale sqrt(dt W) comes later, in the whole build.
+struct CellStretchX {
+  bool is_built = false;
+  DeformationRatePoint point{};
+  PointSolid solid{};
+};
 
-// The stored solid coefficients R of `point`, with the scale sqrt(dt W) divided out.
-std::array<double, 6> ReadPlainSolidCoefficients(const RatePointFixture& fixture, std::int32_t point) {
-  const ViscosityArrays& arrays = fixture.buffers().arrays();
-  const DeformationRatePoint& built = arrays.points.data()[point];
-  const double scale = std::sqrt(fixture.buffers().rate_point_step_duration() * built.point_weight);
-  std::array<double, 6> plain{};
-  for (std::size_t value = 0; value < plain.size(); ++value) {
-    plain[value] =
-        arrays.solid_point_coefficients.data()[(std::size_t{6} * static_cast<std::size_t>(point)) + value] / scale;
+CellStretchX BuildCellStretchX(const SolidsScene& scene, grid::CellCoord coord) {
+  CellStretchX built;
+  const RatePointFixture& fixture = *scene.fixture;
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  const grid::CellPlaceIndex cell = grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, coord));
+  if (cell.value == grid::kNoIndex) {
+    ADD_FAILURE() << "no cell there";
+    return built;
   }
-  return plain;
+  std::vector<double> cell_viscosity;
+  const EdgeShearInputs inputs = fixture.ToStepInputs(cell_viscosity);
+  std::array<DeformationRatePoint, 3> points{};
+  std::array<PointSolid, 3> solids{};
+  std::vector<FaceCoefficient> coefficients(static_cast<std::size_t>(ComputeStretchCoefficientCount(inputs, cell)));
+  const RatePointItemResult item = BuildStretchPointsOfCell(
+      inputs,
+      cell,
+      cell_viscosity[cell.value],
+      {
+          .points = points.data(),
+          .coefficients = coefficients.data(),
+          .first_coefficient = 0,
+          .solids = solids.data(),
+      }
+  );
+  if (item.error != ViscosityError::kNone) {
+    ADD_FAILURE() << "error " << static_cast<int>(item.error);
+    return built;
+  }
+  built.is_built = true;
+  built.point = points[0];
+  built.solid = solids[0];
+  return built;
 }
 
 // A stretch point reads the piece that a free solid closes at the solid's unknown motion, R xi, and not at its motion
@@ -351,19 +368,20 @@ std::array<double, 6> ReadPlainSolidCoefficients(const RatePointFixture& fixture
 // -8 on V_x, and the arm from the box's origin to the piece's centre, (0.0625, 0, 0), lies along the axis, so the
 // Omega parts are 0; rate_from_solids is 0 (the translation's flow through the box piece, -8 x 0.3, before).
 TEST(BuildRatePoints, FreeBoxClosedPiece_StretchPointStoresTheBoxMotion) {
-  std::optional<SolidsScene> narrow = BuildSolidsScene(ComputeTranslation, {.x = 0.0, .y = 0.0, .z = 0.0}, false);
+  const std::optional<SolidsScene> narrow = BuildSolidsScene(ComputeTranslation, {.x = 0.0, .y = 0.0, .z = 0.0}, false);
   ASSERT_TRUE(narrow.has_value());
-  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*narrow->fixture).has_value());
-  const std::int32_t beside_narrow = FindStretchPointOfCell(*narrow->fixture, {.x = 4, .y = 3, .z = 4}, Axis::kX);
-  ASSERT_GE(beside_narrow, 0);
-  const ViscosityArrays& narrow_arrays = narrow->fixture->buffers().arrays();
-  EXPECT_EQ(narrow_arrays.solid_index_of_point.data()[beside_narrow], kBoxSolidIndex);
-  EXPECT_EQ(narrow_arrays.points.data()[beside_narrow].rate_from_solids, 0.0);
+  const CellStretchX beside_narrow = BuildCellStretchX(*narrow, {.x = 4, .y = 3, .z = 4});
+  ASSERT_TRUE(beside_narrow.is_built);
+  EXPECT_EQ(beside_narrow.solid.solid_index, kBoxSolidIndex);
+  EXPECT_EQ(beside_narrow.point.rate_from_solids, 0.0);
   const std::array<double, 6> narrow_expected = {-8.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-  const std::array<double, 6> narrow_plain = ReadPlainSolidCoefficients(*narrow->fixture, beside_narrow);
   for (std::size_t value = 0; value < narrow_expected.size(); ++value) {
-    EXPECT_NEAR(narrow_plain[value], narrow_expected[value], 1e-15 + (1e-13 * std::abs(narrow_expected[value])))
-        << "value " << value;
+    EXPECT_NEAR(
+        beside_narrow.solid.coefficients[value],
+        narrow_expected[value],
+        1e-15 + (1e-13 * std::abs(narrow_expected[value]))
+    ) << "value "
+      << value;
   }
 }
 
@@ -371,17 +389,19 @@ TEST(BuildRatePoints, FreeBoxClosedPiece_StretchPointStoresTheBoxMotion) {
 // (0.625, 0.4375, 0.4375), arm (0.125, -0.0625, -0.0625) from the origin (0.5, 0.5, 0.5): arm x e_x =
 // (0, -0.0625, 0.0625), so R = -8 x (1, 0, 0, 0, -0.0625, 0.0625) = (-8, 0, 0, 0, 0.5, -0.5).
 TEST(BuildRatePoints, FreeBoxClosedPieceOffTheAxis_StretchPointStoresTheTurnOfTheArm) {
-  std::optional<SolidsScene> wide = BuildSolidsScene(ComputeRotation, kTurn, false, BoxKind::kTwoCells);
+  const std::optional<SolidsScene> wide = BuildSolidsScene(ComputeRotation, kTurn, false, BoxKind::kTwoCells);
   ASSERT_TRUE(wide.has_value());
-  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*wide->fixture).has_value());
-  const std::int32_t beside_wide = FindStretchPointOfCell(*wide->fixture, {.x = 5, .y = 3, .z = 3}, Axis::kX);
-  ASSERT_GE(beside_wide, 0);
-  EXPECT_EQ(wide->fixture->buffers().arrays().solid_index_of_point.data()[beside_wide], kBoxSolidIndex);
+  const CellStretchX beside_wide = BuildCellStretchX(*wide, {.x = 5, .y = 3, .z = 3});
+  ASSERT_TRUE(beside_wide.is_built);
+  EXPECT_EQ(beside_wide.solid.solid_index, kBoxSolidIndex);
   const std::array<double, 6> wide_expected = {-8.0, 0.0, 0.0, 0.0, 0.5, -0.5};
-  const std::array<double, 6> wide_plain = ReadPlainSolidCoefficients(*wide->fixture, beside_wide);
   for (std::size_t value = 0; value < wide_expected.size(); ++value) {
-    EXPECT_NEAR(wide_plain[value], wide_expected[value], 1e-15 + (1e-13 * std::abs(wide_expected[value])))
-        << "value " << value;
+    EXPECT_NEAR(
+        beside_wide.solid.coefficients[value],
+        wide_expected[value],
+        1e-15 + (1e-13 * std::abs(wide_expected[value]))
+    ) << "value "
+      << value;
   }
 }
 

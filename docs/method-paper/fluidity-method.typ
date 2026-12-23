@@ -5840,7 +5840,9 @@ rate points that read it. A near material face that a rate point misses takes th
 of @sec-viscosity-solids at $d = h \/ 2$, with $minus.plus 1 \/ h$ on the point and $plus.minus 1 \/ h$ on $w_k$. The
 stretch points of the two cells read the blocked part of the face on $w_k$, with $plus.minus A_k \/ V_"open"$, and keep
 in $bold(g)$ only the rest of the piece's `solid_volume_rate`, less the material's `coverage_volume_rate`, so the
-viscous normal stress of the material's change of velocity in the step is given to the liquid and to the material.
+viscous normal stress of the material's change of velocity in the step is given to the liquid and to the material. A
+piece that two blocking sets hold has a near face for each, and the stretch points read every one of them on its own
+$w_k$ with its own $A_k$ and coverage, as pressure replaces the coverage of every set.
 
 *Sticking to a free solid or a material.* A free solid and a blocking material always stick, with the surface on the
 face plane at $d = h \/ 2$ (a slip length of 0 in the sense of Navier [45]). A missing face of kind (m3) takes

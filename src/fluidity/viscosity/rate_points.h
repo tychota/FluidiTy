@@ -10,7 +10,8 @@
 //   the coefficient `sign x open_area / open_volume`, and the known flow that fixed or driven solids push through
 //   blocked pieces goes into its `rate_from_solids`. A piece closed by a free solid moves with the solid's unknown
 //   motion, so the point stores `sign x area / open_volume` times the solid's velocity there, R, beside it; the blocked
-//   part of a blocking near material face moves with the face's unknown w, `sign x blocked_area / open_volume` on w.
+//   part of each blocking near material face moves with the face's unknown w, `sign x blocked_area / open_volume` on w,
+//   for every blocking set that holds the piece.
 //   Pressure's flow imbalance counts the same pieces, so in a cell with an equation the three stretch rates add up to
 //   minus the flow imbalance over the open volume. The stretch points
 //   are read from the geometry alone, not from the equations, so a surface cell whose centre is in air but that
@@ -99,7 +100,8 @@ struct RatePointInputs {
   // reads a near face as a missing face of its pair (rule M, (m2)) sticks to the material at half a cell width and
   // holds a coefficient on the face's unknown w (the entry kFirstMaterialUnknown + the index in this list). A blocking
   // material face joins the wet quarters of an edge (ComputeIsOpenConnection), although its open area is 0, and the
-  // stretch points of its two cells read its blocked_area on w (its coverage_volume_rate left out of rate_from_solids).
+  // stretch points of its two cells read its blocked_area on w (its coverage_volume_rate left out of rate_from_solids),
+  // each blocking near face of a piece that two sets hold on its own w.
   // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
   std::span<const ViscousMaterialFace> material_faces{};
   // One for each free solid of the try, in pressure::FreeSolidPush::solid_index order. May be empty. Each one's slip
@@ -140,9 +142,10 @@ struct RatePointInputs {
 //   and its rate_from_solids is the sum of `sign x solid_volume_rate / open_volume` over its pieces but those closed
 //   by a free solid (open area 0, centre in or on the solid by rule M's (m3) test). Such a piece adds
 //   `sign x area / open_volume` x R(piece centre) to the point's stored solid coefficients: the solid's flow through
-//   it at the unknown motion. A piece that is a blocking near material face adds `sign x blocked_area / open_volume` on
-//   the face's unknown w (after the point's face places) and takes the blocking face's share, `sign x
-//   coverage_volume_rate / open_volume`, out of the piece's part of rate_from_solids, as pressure replaces it. The
+//   it at the unknown motion. A piece that blocking sets hold adds, for each set's blocking near material face,
+//   `sign x blocked_area / open_volume` on the face's unknown w (after the point's face places, by piece then entry)
+//   and takes the face's share, `sign x coverage_volume_rate / open_volume`, out of the piece's part of
+//   rate_from_solids, as pressure replaces it for every set. The
 //   weight is 2 x viscosity x filled_volume. Points are written compactly from index 0. first_point_of_block is
 //   written for every block of the grid: 0 up to the first block of the range, the index of the block's first point
 //   for each block of the range, and the number of points from the end of the range on.

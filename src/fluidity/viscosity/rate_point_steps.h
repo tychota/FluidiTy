@@ -12,11 +12,12 @@
 //   a blocked piece is known, so it goes into `rate_from_solids` as `sign x solid_volume_rate / open_volume`. A piece
 //   that a free solid closes moves with the solid's unknown motion xi: the point stores `sign x area / open_volume`
 //   times the solid's velocity at the piece's centre, R xi, beside it, and nothing of the piece in `rate_from_solids`.
-//   The blocked part of a blocking near material face moves with the face's unknown w: `sign x blocked_area /
-//   open_volume` on w. Pressure counts the same face pieces with the same values (a free solid's at xi, a material's
-//   at w), so in a cell with an equation the three stretch rates of the cell add up to minus its flow imbalance over
-//   its open volume. The divisor is the open volume, the part of the cell outside every solid, so a cell cut by the
-//   liquid surface keeps the exact derivative; the weight uses the filled volume, the liquid that the point stands for.
+//   The blocked part of each blocking set that holds a piece moves with that set's unknown w: `sign x blocked_area /
+//   open_volume` on w, for every set. Pressure counts the same face pieces with the same values (a free solid's at
+//   xi, a material's at w), so in a cell with an equation the three stretch rates of the cell add up to minus its flow
+//   imbalance over its open volume. The divisor is the open volume, the part of the cell outside every solid, so a
+//   cell cut by the liquid surface keeps the exact derivative; the weight uses the filled volume, the liquid that the
+//   point stands for.
 //   An edge shear point measures the shear between two axes at a cell edge that four cells of one size share. It
 //   is the half sum of two derivatives, each a difference of two faces of one axis a cell width apart, with
 //   coefficients -/+ 0.5 / cell width. Each face of the pair is read or missing (rule M). A pair with one missing face
@@ -74,8 +75,9 @@
 //          ApplyBetterReplacementPair, FindReplacementPair, kMaxEdgeShearCoefficients, EdgeShearTerms, ApplyFaceTerm,
 //          ApplyDerivativeTerms, SolidRecordInputs, FindMaterialFaceEntry, FindFreeSolidEntry, kSolidCoefficientCount,
 //          PointSolid, SolidTermSet, FindSolidOrigin, ApplySolidTerm, ApplyFinalSolidTerms, FindFreeSolidAtFace,
-//          FindBlockingMaterialEntry, kMaxStretchAxisPieces, StretchAxisTerms, ApplyBlockingMaterialStretchPiece,
-//          ApplyClosedStretchPiece, StretchPieceResult, ApplyStretchPiece
+//          ComputeIsBlockingMaterialEntry, ComputeBlockingMaterialEntryCount, StretchAxisTerms,
+//          ApplyBlockingMaterialStretchPiece, ApplyBlockingMaterialCoefficients, ApplyClosedStretchPiece,
+//          StretchPieceResult, ApplyStretchPiece
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h),
 //          GridTables, FindCellLow, ToCellId, ToAxis, FindCellPlace, FindFacePlace, ComputeFaceArea,
 //          ComputeFacePosition, ComputeCellCenter, ComputeCellWidth (grid/grid_tables.h), FindFacePieces,
@@ -319,14 +321,29 @@ FLUIDITY_CPU_AND_GPU inline int FindMaterialFaceEntry(const SolidRecordInputs& r
   return best_entry;
 }
 
-// The entry of records.material_faces that stands for `face` (FindMaterialFaceEntry) when it has a blocking-material
-// face behind it, or -1: a near face with no blocking_face_index (kNoBlockingFace) blocks no part of the piece.
-FLUIDITY_CPU_AND_GPU inline int FindBlockingMaterialEntry(const SolidRecordInputs& records, grid::FacePlaceIndex face) {
-  const int material_entry = FindMaterialFaceEntry(records, face);
-  if (material_entry < 0 || records.material_faces[material_entry].blocking_face_index == kNoBlockingFace) {
-    return -1;
+// Whether entry `entry` of records.material_faces lies on `face` and has a blocking-material face behind it: a set
+// that blocks part of the piece and moves that part with the entry's own unknown w. A piece that two or more blocking
+// sets hold has one such entry for each set; a near face with no blocking_face_index (kNoBlockingFace) blocks no part.
+// Requires: 0 <= entry < records.material_face_count.
+FLUIDITY_CPU_AND_GPU inline bool
+ComputeIsBlockingMaterialEntry(const SolidRecordInputs& records, int entry, grid::FacePlaceIndex face) {
+  const ViscousMaterialFace& near_face = records.material_faces[entry];
+  const bool is_on_face = near_face.face_piece_index.value == face.value;
+  const bool has_blocking_face = near_face.blocking_face_index != kNoBlockingFace;
+  return is_on_face && has_blocking_face;
+}
+
+// The number of entries of records.material_faces that block part of `face` (ComputeIsBlockingMaterialEntry): 0 for a
+// piece no blocking set holds, 2 for a piece two sets hold.
+FLUIDITY_CPU_AND_GPU inline int
+ComputeBlockingMaterialEntryCount(const SolidRecordInputs& records, grid::FacePlaceIndex face) {
+  int blocking_entry_count = 0;
+  for (int entry = 0; entry < records.material_face_count; ++entry) {
+    if (ComputeIsBlockingMaterialEntry(records, entry, face)) {
+      ++blocking_entry_count;
+    }
   }
-  return material_entry;
+  return blocking_entry_count;
 }
 
 // The index in records.free_solids of the free solid that is the solid `solid_index` of the inputs' solids, or -1 when
@@ -1316,11 +1333,12 @@ ApplyFinalSolidTerms(const EdgeShearInputs& inputs, const SolidTermSet& terms, d
 // ---- Stretch points ----
 
 // Counts the coefficients the three stretch points of the active cell at `cell` hold: one for each of its face pieces
-// with an open area above 0, on every side, and one for each of its pieces that is a blocking near material face
-// (FindBlockingMaterialEntry), the coefficient on the face's unknown w. Any other piece is blocked and adds none.
+// with an open area above 0, on every side, and one for each blocking set that holds one of its pieces
+// (ComputeBlockingMaterialEntryCount), the coefficient on that set's unknown w. Any other piece is blocked and adds
+// none.
 //
 // Example: a cell with all six sides open as one piece each: 6. The same cell with its high x side blocked: 5. The
-//   same cell with its high x side closed by a blocking near face: 6 again.
+//   same cell with its high x side closed by a blocking near face: 6 again; closed by two blocking sets: 7.
 // Requires: `cell` is an active place of inputs.tables; inputs.geometry covers the cell's face places.
 FLUIDITY_CPU_AND_GPU inline std::int32_t
 ComputeStretchCoefficientCount(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell) {
@@ -1331,35 +1349,26 @@ ComputeStretchCoefficientCount(const EdgeShearInputs& inputs, grid::CellPlaceInd
     if (inputs.geometry.face_pieces[face.value].open_area > 0.0) {
       ++coefficient_count;
     }
-    if (FindBlockingMaterialEntry(inputs.records, face) >= 0) {
-      ++coefficient_count;
-    }
+    coefficient_count += ComputeBlockingMaterialEntryCount(inputs.records, face);
   }
   return coefficient_count;
 }
 
-// The most pieces of one axis of a cell: two sides, each split into at most four pieces by a size change.
-inline constexpr int kMaxStretchAxisPieces = 8;
-
-// What the face pieces of one axis add to a stretch point beyond their open coefficients.
+// What the face pieces of one axis add to a stretch point beyond their coefficients.
 struct StretchAxisTerms {
   double rate_from_solids = 0;  // 1/s.
   SolidTermSet free_solid_terms{};
-  // The coefficients on the unknowns w of the axis's blocking near faces, in the order of the pieces (ascending face
-  // place, so ascending material entry): they come after the open pieces' coefficients.
-  FaceCoefficient material_coefficients[kMaxStretchAxisPieces]{};  // NOLINT(modernize-avoid-c-arrays)
-  int material_coefficient_count = 0;
 };
 
-// Adds the blocked part of the face piece `face` of the active cell at `cell` to `terms` when the piece is a blocking
-// near material face (FindBlockingMaterialEntry): its material moves with the unknown w of entry m, so the piece's
-// blocked flow is blocked_area x w, as pressure's flow imbalance holds it (pressure replaces the material's share of
-// solid_volume_rate, the near face's coverage_volume_rate, with blocked_area x w). The point gets the coefficient
-// sign x blocked_area / open_volume on kFirstMaterialUnknown + m, and rate_from_solids gets `solid_rate` - sign x
-// coverage_volume_rate / open_volume (the piece's known flow less the material's share), both values the near face's
-// own (ViscousMaterialFace). Gives false and adds nothing for any other piece.
+// Adds the known part of the face piece `face` of the active cell at `cell` to terms.rate_from_solids when one or more
+// blocking sets hold the piece (ComputeIsBlockingMaterialEntry): each set's material moves with its own unknown w, so
+// the piece's blocked flow is the sum of blocked_area x w over the sets, as pressure's flow imbalance holds it
+// (pressure replaces each set's share of solid_volume_rate, its near face's coverage_volume_rate, with blocked_area x
+// w). rate_from_solids gets `solid_rate` less sign x coverage_volume_rate / open_volume of every set, in ascending
+// entry, each value the near face's own (ViscousMaterialFace); the coefficients on w are written by
+// ApplyBlockingMaterialCoefficients. Gives false and adds nothing for a piece no blocking set holds.
 // Units: `solid_rate` in 1/s (sign x solid_volume_rate / open_volume). Requires: the cell's open volume is above 0 and
-//   finite; terms.material_coefficient_count is below kMaxStretchAxisPieces.
+//   finite.
 FLUIDITY_CPU_AND_GPU inline bool ApplyBlockingMaterialStretchPiece(
     const EdgeShearInputs& inputs,
     grid::CellPlaceIndex cell,
@@ -1367,23 +1376,55 @@ FLUIDITY_CPU_AND_GPU inline bool ApplyBlockingMaterialStretchPiece(
     double solid_rate,
     StretchAxisTerms& terms
 ) {
-  const int material_entry = FindBlockingMaterialEntry(inputs.records, face);
-  if (material_entry < 0) {
-    return false;
-  }
-  const ViscousMaterialFace& near_face = inputs.records.material_faces[material_entry];
   const bool is_high_side = grid::FindCellLow(inputs.tables, face).value == cell.value;
   const double side_sign = is_high_side ? 1.0 : -1.0;
   const double open_volume = inputs.geometry.cells[cell.value].open_volume;
-  const double coefficient_on_material = side_sign * near_face.blocked_area / open_volume;
-  const double covered_rate = side_sign * near_face.coverage_volume_rate / open_volume;
-  terms.rate_from_solids += solid_rate - covered_rate;
-  terms.material_coefficients[terms.material_coefficient_count] = {
-      .face_piece_index = {.value = kFirstMaterialUnknown + static_cast<std::uint32_t>(material_entry)},
-      .coefficient = coefficient_on_material,
-  };
-  ++terms.material_coefficient_count;
+  bool is_held_by_a_set = false;
+  double piece_rate = solid_rate;
+  for (int entry = 0; entry < inputs.records.material_face_count; ++entry) {
+    if (!ComputeIsBlockingMaterialEntry(inputs.records, entry, face)) {
+      continue;
+    }
+    is_held_by_a_set = true;
+    const double covered_rate = side_sign * inputs.records.material_faces[entry].coverage_volume_rate / open_volume;
+    piece_rate -= covered_rate;
+  }
+  if (!is_held_by_a_set) {
+    return false;
+  }
+  terms.rate_from_solids += piece_rate;
   return true;
+}
+
+// Writes, from `coefficients`, one coefficient for each blocking set that holds the face piece `face` of the active
+// cell at `cell` (ComputeIsBlockingMaterialEntry), in ascending entry m: sign x blocked_area / open_volume on
+// kFirstMaterialUnknown + m, the set's blocked part moving with its unknown w. Returns how many it wrote,
+// ComputeBlockingMaterialEntryCount(inputs.records, face).
+// Example: a cell of open volume 1e-4 m3 whose high y piece two sets hold, of blocked areas 4e-4 and 2e-4 m2: +4 on
+//   the first set's w and +2 on the second's.
+// Requires: the cell's open volume is above 0 and finite; `coefficients` has room for that many entries.
+FLUIDITY_CPU_AND_GPU inline int ApplyBlockingMaterialCoefficients(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    grid::FacePlaceIndex face,
+    FaceCoefficient* coefficients
+) {
+  const bool is_high_side = grid::FindCellLow(inputs.tables, face).value == cell.value;
+  const double side_sign = is_high_side ? 1.0 : -1.0;
+  const double open_volume = inputs.geometry.cells[cell.value].open_volume;
+  int written_count = 0;
+  for (int entry = 0; entry < inputs.records.material_face_count; ++entry) {
+    if (!ComputeIsBlockingMaterialEntry(inputs.records, entry, face)) {
+      continue;
+    }
+    const double coefficient_on_material = side_sign * inputs.records.material_faces[entry].blocked_area / open_volume;
+    coefficients[written_count] = {
+        .face_piece_index = {.value = kFirstMaterialUnknown + static_cast<std::uint32_t>(entry)},
+        .coefficient = coefficient_on_material,
+    };
+    ++written_count;
+  }
+  return written_count;
 }
 
 // Where BuildStretchPointsOfCell writes: three points, one per axis in x, y, z order, the coefficients of all three one
@@ -1401,7 +1442,7 @@ struct StretchPointOutputs {
 // (m3), FindFreeSolidAtFace) moves with the solid's unknown motion xi: it adds sign x area / open_volume times the
 // solid's velocity along the axis at the piece's centre to that solid's terms in terms.free_solid_terms
 // (ApplySolidTerm), and nothing to terms.rate_from_solids. Any other piece adds its `solid_rate` (1/s, sign x
-// solid_volume_rate / open_volume) to terms.rate_from_solids. A blocking near face is read before this, by
+// solid_volume_rate / open_volume) to terms.rate_from_solids. A piece that blocking sets hold is read before this, by
 // ApplyBlockingMaterialStretchPiece. Requires: the cell's open volume is above 0 and finite.
 FLUIDITY_CPU_AND_GPU inline void ApplyClosedStretchPiece(
     const EdgeShearInputs& inputs,
@@ -1445,10 +1486,9 @@ struct StretchPieceResult {
 };
 
 // Adds face piece `face` of `cell` to the stretch point of its axis: an open piece gives a coefficient on its own w
-// (returned), and its known flow joins terms.rate_from_solids unless a blocking near face moves part of it
+// (returned), and its known flow joins terms.rate_from_solids unless blocking sets move part of it
 // (ApplyBlockingMaterialStretchPiece); a closed piece goes to ApplyClosedStretchPiece. Fails as
-// ComputeStretchPieceValues does, or with kInternalFault (face_place the piece) when terms already holds
-// kMaxStretchAxisPieces near-face coefficients.
+// ComputeStretchPieceValues does.
 FLUIDITY_CPU_AND_GPU inline StretchPieceResult ApplyStretchPiece(
     const EdgeShearInputs& inputs,
     grid::CellPlaceIndex cell,
@@ -1467,10 +1507,6 @@ FLUIDITY_CPU_AND_GPU inline StretchPieceResult ApplyStretchPiece(
     result.has_face_coefficient = true;
     result.face_coefficient = {.face_piece_index = face, .coefficient = values.coefficient};
   }
-  if (terms.material_coefficient_count >= kMaxStretchAxisPieces) {
-    result.item = {.error = ViscosityError::kInternalFault, .face_place = face.value};
-    return result;
-  }
   if (ApplyBlockingMaterialStretchPiece(inputs, cell, face, values.solid_rate, terms)) {
     return result;
   }
@@ -1486,11 +1522,12 @@ FLUIDITY_CPU_AND_GPU inline StretchPieceResult ApplyStretchPiece(
 //
 // Method: for each axis, in x, y, z order, the face pieces of the cell on that axis in ascending face place. A piece
 //   on the high side has sign +1, one on the low side -1 (the cell is the piece's low end on the high side). A piece
-//   with open area above 0 adds the coefficient sign x open_area / open_volume. A piece that is a blocking near
-//   material face, open or closed, moves its blocked part with the face's unknown w: it adds c = sign x blocked_area /
-//   open_volume on w (kFirstMaterialUnknown + its entry, after the open pieces' coefficients of the point) and
-//   sign x (solid_volume_rate - coverage_volume_rate) / open_volume to rate_from_solids, the piece's flow without the
-//   material's share (ApplyBlockingMaterialStretchPiece). A
+//   with open area above 0 adds the coefficient sign x open_area / open_volume. A piece that blocking sets hold (one
+//   blocking near material face for each set), open or closed, moves each set's blocked part with that set's unknown
+//   w: it adds c = sign x blocked_area / open_volume on the w of every such set (kFirstMaterialUnknown + its entry,
+//   after the open pieces' coefficients of the point, by piece then entry) and sign x (solid_volume_rate - the sets'
+//   coverage_volume_rate) / open_volume to rate_from_solids, the piece's flow without the materials' shares
+//   (ApplyBlockingMaterialStretchPiece, ApplyBlockingMaterialCoefficients). A
 //   closed piece that is not a near material face and whose centre lies in or on a free solid (rule M's (m3) test)
 //   moves with the solid's unknown motion xi: it adds sign x area / open_volume times the solid's velocity along the
 //   axis at the piece's centre, R xi, to the coefficients R of that solid, and nothing to rate_from_solids. Every other
@@ -1514,8 +1551,7 @@ FLUIDITY_CPU_AND_GPU inline StretchPieceResult ApplyStretchPiece(
 //                       value; face_place the piece for an area)
 //        kNotFinite     a coefficient, a solid rate, rate_from_solids or the weight is not finite (face_place the
 //                       piece for the first two)
-//        kInternalFault a point reads three distinct free solids (SolidTermSet::is_over_full), or more blocking near
-//                       faces than kMaxStretchAxisPieces (face_place the piece)
+//        kInternalFault a point reads three distinct free solids (SolidTermSet::is_over_full)
 // Requires: `cell` is an active place of inputs.tables, with filled_volume above 0; inputs.geometry covers its face
 //   places; viscosity (Pa s) is finite and not negative; `outputs` has room for 3 points, 3 solids and
 //   ComputeStretchCoefficientCount(...) coefficients from first_coefficient.
@@ -1559,11 +1595,17 @@ FLUIDITY_CPU_AND_GPU inline RatePointItemResult BuildStretchPointsOfCell(
     if (terms.free_solid_terms.is_over_full) {
       return {.error = ViscosityError::kInternalFault};
     }
-    // The near faces' unknowns come after the face places, as in every rate point.
-    for (int material = 0; material < terms.material_coefficient_count; ++material) {
-      outputs.coefficients[next_coefficient] = terms.material_coefficients[material];
-      ++next_coefficient;
-      ++axis_coefficient_count;
+    // The near faces' unknowns come after the face places, as in every rate point: every blocking set of each piece,
+    // the pieces in ascending face place and the sets of a piece in ascending entry, so ascending unknown.
+    for (int piece = 0; piece < pieces.count; ++piece) {
+      const grid::FacePlaceIndex face = pieces.faces[piece];
+      if (grid::ToAxis(face) != axis) {
+        continue;
+      }
+      const int written_count =
+          ApplyBlockingMaterialCoefficients(inputs, cell, face, outputs.coefficients + next_coefficient);
+      next_coefficient += written_count;
+      axis_coefficient_count += written_count;
     }
     outputs.solids[axis_number] = ApplyFinalSolidTerms(inputs, terms.free_solid_terms, terms.rate_from_solids);
     if (!math::IsFinite(terms.rate_from_solids)) {

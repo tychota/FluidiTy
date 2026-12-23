@@ -20,9 +20,9 @@ static_assert(offsetof(ViscousMaterialFace, face_piece_index) == 0, "one layout 
 static_assert(offsetof(ViscousMaterialFace, material_set) == 4, "one layout of ViscousMaterialFace");
 static_assert(offsetof(ViscousMaterialFace, face_mass) == 8, "one layout of ViscousMaterialFace");
 static_assert(offsetof(ViscousMaterialFace, velocity_before_pressure) == 16, "one layout of ViscousMaterialFace");
-static_assert(offsetof(ViscousMaterialFace, blocking_face_index) == 24, "one layout of ViscousMaterialFace");
-static_assert(offsetof(ViscousMaterialFace, blocked_area) == 32, "one layout of ViscousMaterialFace");
-static_assert(offsetof(ViscousMaterialFace, coverage_volume_rate) == 40, "one layout of ViscousMaterialFace");
+static_assert(offsetof(ViscousMaterialFace, blocked_area) == 24, "one layout of ViscousMaterialFace");
+static_assert(offsetof(ViscousMaterialFace, coverage_volume_rate) == 32, "one layout of ViscousMaterialFace");
+static_assert(offsetof(ViscousMaterialFace, blocking_face_index) == 40, "one layout of ViscousMaterialFace");
 static_assert(sizeof(FreeSolidForViscousSolve) == 112, "one layout of FreeSolidForViscousSolve on both processors");
 static_assert(offsetof(FreeSolidForViscousSolve, mass) == 0, "one layout of FreeSolidForViscousSolve");
 static_assert(offsetof(FreeSolidForViscousSolve, inertia_at_start) == 8, "one layout of FreeSolidForViscousSolve");

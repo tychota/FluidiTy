@@ -18,8 +18,8 @@
 //   diagonal (0.2 x 0.1^2 / 6), origin (0, 0, 0), solid_entry its index in the rate point inputs' solids.
 //
 // Sizes and offsets (static_assert below): ViscousMaterialFace 48 bytes (face_piece_index 0, material_set 4,
-//   face_mass 8, velocity_before_pressure 16, blocking_face_index 24, 4 bytes of padding, blocked_area 32,
-//   coverage_volume_rate 40),
+//   face_mass 8, velocity_before_pressure 16, blocked_area 24, coverage_volume_rate 32, blocking_face_index 40, 4
+//   bytes of tail padding),
 //   FreeSolidForViscousSolve 112 bytes (mass 0, inertia_at_start 8, origin_at_start 80, solid_entry 104, 4 bytes of
 //   tail padding), ViscousPushOnSolid 48 bytes (push 0, turning_push 24).
 //
@@ -50,23 +50,23 @@ inline constexpr std::uint32_t kNoBlockingFace = 0xFFFFFFFFU;
 // One face piece of a blocking material set within kFitReach cell widths of the centre of a cell with filled_volume >
 // 0: a velocity unknown of the joint solve. A list of them is sorted by face_piece_index, then material_set, each pair
 // once. 48 bytes: face_piece_index at 0, material_set at 4, face_mass at 8, velocity_before_pressure at 16,
-// blocking_face_index at 24, 4 bytes of padding, blocked_area at 32, coverage_volume_rate at 40 (the padding is never
-// compared by memcmp).
+// blocked_area at 24, coverage_volume_rate at 32, blocking_face_index at 40, 4 bytes of tail padding (no padding in the
+// middle, so the GPU copy reads the same layout; the padding is never compared by memcmp).
 struct ViscousMaterialFace {
   grid::FacePlaceIndex face_piece_index{.value = grid::kNoIndex};
   std::uint32_t material_set = 0;  // Index into the step's blocking sets, as BlockingMaterialFace's.
   double face_mass = 0;  // kg, > 0.
   double velocity_before_pressure = 0;  // m/s along +axis, after forces and solid contact.
-  // Its pressure::BlockingMaterialFace entry, or kNoBlockingFace. An entry that has one is on the same face piece and
-  // holds the same face_mass, velocity_before_pressure, blocked_area and coverage_volume_rate bits as that
-  // BlockingMaterialFace, and every BlockingMaterialFace has exactly one entry pointing at it.
-  std::uint32_t blocking_face_index = kNoBlockingFace;
   // m2, finite and > 0 with a blocking_face_index: the part of the piece that the material blocks and moves, which the
   // stretch points read on the unknown w. Not read without one.
   double blocked_area = 0;
   // m3/s along +axis, finite with a blocking_face_index: the material's share of the piece's solid_volume_rate, which
   // pressure replaces with blocked_area x w and the stretch points leave out of rate_from_solids. Not read without one.
   double coverage_volume_rate = 0;
+  // Its pressure::BlockingMaterialFace entry, or kNoBlockingFace. An entry that has one is on the same face piece and
+  // holds the same face_mass, velocity_before_pressure, blocked_area and coverage_volume_rate bits as that
+  // BlockingMaterialFace, and every BlockingMaterialFace has exactly one entry pointing at it.
+  std::uint32_t blocking_face_index = kNoBlockingFace;
 };
 
 // One free solid of the try, in pressure::FreeSolidPush::solid_index order, with its six free motions (V, then Omega
@@ -96,9 +96,9 @@ static_assert(offsetof(ViscousMaterialFace, face_piece_index) == 0, "one layout 
 static_assert(offsetof(ViscousMaterialFace, material_set) == 4, "one layout of ViscousMaterialFace");
 static_assert(offsetof(ViscousMaterialFace, face_mass) == 8, "one layout of ViscousMaterialFace");
 static_assert(offsetof(ViscousMaterialFace, velocity_before_pressure) == 16, "one layout of ViscousMaterialFace");
-static_assert(offsetof(ViscousMaterialFace, blocking_face_index) == 24, "one layout of ViscousMaterialFace");
-static_assert(offsetof(ViscousMaterialFace, blocked_area) == 32, "one layout of ViscousMaterialFace");
-static_assert(offsetof(ViscousMaterialFace, coverage_volume_rate) == 40, "one layout of ViscousMaterialFace");
+static_assert(offsetof(ViscousMaterialFace, blocked_area) == 24, "one layout of ViscousMaterialFace");
+static_assert(offsetof(ViscousMaterialFace, coverage_volume_rate) == 32, "one layout of ViscousMaterialFace");
+static_assert(offsetof(ViscousMaterialFace, blocking_face_index) == 40, "one layout of ViscousMaterialFace");
 
 static_assert(
     sizeof(FreeSolidForViscousSolve) == 112,

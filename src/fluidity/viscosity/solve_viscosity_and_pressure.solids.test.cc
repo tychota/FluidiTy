@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <expected>
 #include <iostream>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -19,6 +18,7 @@
 #include <vector>
 
 #include "fluidity/base/axis.h"
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -27,8 +27,12 @@
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_equations_steps.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/solve_pieces_steps.h"
+#include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/testing/coupled_terms_reference.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
@@ -50,8 +54,6 @@ using testing::RatePointFixture;
 
 constexpr double kViscosity = 50;  // Pa s, the coupled terms scene's.
 constexpr double kSentinel = 7.0;  // What the outputs hold before a call: no solve writes it.
-// The spacing of doubles at 1, 2^-52: eps x |w| is at least one unit in the last place of w.
-constexpr double kMachineEpsilon = std::numeric_limits<double>::epsilon();
 constexpr std::uint64_t kStaleMark = 99;  // A mark left by an earlier call.
 
 // The limits of the comparison with the dense reference, as the coupled blob test derives them: the outer loop stops
@@ -314,30 +316,54 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingFaceOnAnotherPiece_IsBadInput)
   CheckOutputsAreUntouched(*run);
 }
 
-// A blocking face whose face mass or velocity before pressure differs by one unit in the last place from its near
-// face's is not one source: kBadInput naming the near face's piece, with the near face's value and the blocking face's.
+// A blocking face whose face mass, velocity before pressure, blocked area or coverage differs by one unit in the last
+// place from its near face's is not one source: kBadInput naming the near face's piece, with the near face's value and
+// the blocking face's. Each of the four fields is changed on its own.
 TEST(SolveViscosityAndPressureWithSolids, BlockingFaceValuesDiffer_IsBadInput) {
   const std::unique_ptr<SolidsRun> run = BuildSolidsRun(BuildFullSceneSettings());
   ASSERT_NE(run, nullptr);
   const std::vector<pressure::BlockingMaterialFace>& blocking_faces = run->fixture->scene->blocking_faces;
   ASSERT_EQ(blocking_faces.size(), 1U);
   const ViscousMaterialFace& near_face = run->fixture->scene->material_faces[0];
-  for (const bool is_mass_changed : {true, false}) {
+  struct OneSourceField {
+    const char* name;
+    double pressure::BlockingMaterialFace::* blocking_value;
+    double ViscousMaterialFace::* near_value;
+  };
+  const std::array<OneSourceField, 4> fields = {
+      OneSourceField{
+          .name = "face_mass",
+          .blocking_value = &pressure::BlockingMaterialFace::face_mass,
+          .near_value = &ViscousMaterialFace::face_mass,
+      },
+      OneSourceField{
+          .name = "velocity_before_pressure",
+          .blocking_value = &pressure::BlockingMaterialFace::velocity_before_pressure,
+          .near_value = &ViscousMaterialFace::velocity_before_pressure,
+      },
+      OneSourceField{
+          .name = "blocked_area",
+          .blocking_value = &pressure::BlockingMaterialFace::blocked_area,
+          .near_value = &ViscousMaterialFace::blocked_area,
+      },
+      OneSourceField{
+          .name = "coverage_volume_rate",
+          .blocking_value = &pressure::BlockingMaterialFace::coverage_volume_rate,
+          .near_value = &ViscousMaterialFace::coverage_volume_rate,
+      },
+  };
+  for (const OneSourceField& field : fields) {
     std::vector<pressure::BlockingMaterialFace> changed = blocking_faces;
-    if (is_mass_changed) {
-      changed[0].face_mass = std::nextafter(changed[0].face_mass, 1e9);
-    } else {
-      changed[0].velocity_before_pressure = std::nextafter(changed[0].velocity_before_pressure, 1e9);
-    }
+    changed[0].*field.blocking_value = std::nextafter(changed[0].*field.blocking_value, 1e9);
     ViscosityInputs inputs = run->fixture->ToViscosityInputs();
     inputs.blocking_material_faces = changed;
     ApplySentinels(*run);
     const std::expected<ViscosityResult, ViscosityFailure> result = SolveWithInputs(*run, inputs);
-    ASSERT_FALSE(result.has_value()) << "mass changed " << is_mass_changed;
-    EXPECT_EQ(result.error().error, ViscosityError::kBadInput);
-    EXPECT_EQ(result.error().face_piece_index.value, near_face.face_piece_index.value);
-    EXPECT_EQ(result.error().magnitude, is_mass_changed ? near_face.face_mass : near_face.velocity_before_pressure);
-    EXPECT_EQ(result.error().limit, is_mass_changed ? changed[0].face_mass : changed[0].velocity_before_pressure);
+    ASSERT_FALSE(result.has_value()) << field.name;
+    EXPECT_EQ(result.error().error, ViscosityError::kBadInput) << field.name;
+    EXPECT_EQ(result.error().face_piece_index.value, near_face.face_piece_index.value) << field.name;
+    EXPECT_EQ(result.error().magnitude, near_face.*field.near_value) << field.name;
+    EXPECT_EQ(result.error().limit, changed[0].*field.blocking_value) << field.name;
     CheckOutputsAreUntouched(*run);
   }
   // The scene's own values are one source: the same call with the unchanged list solves.
@@ -554,8 +580,9 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
   // 0.002 m2 area is now the first entry): the first near face still meets the 0.004 m2 area, now listed second, and
   // the second near face the 0.002 m2 area, now listed first. Each near face's push follows the blocking face it
   // points at, so each w is the one of the first case. The pressure sums of the two listings add the same numbers in
-  // another order, (s + a) + b against (s + b) + a, so the match is to rounding: within 4 units in the last place
-  // (measured: 0 units for near face 0, 2 for near face 1, in the debug build).
+  // another order, (s + a) + b against (s + b) + a, so the match is to rounding: the bit patterns of the two w differ
+  // by at most 4, 4 units in the last place (both w are positive, so the patterns order as the values do; measured
+  // 0 for near face 0 and 1 for near face 1, in the debug build).
   SwappableFacesRun reversed = BuildSwappableFacesRun(true);
   ASSERT_NE(reversed.two.run, nullptr);
   reversed.two.near_faces[0].blocking_face_index = 1;
@@ -572,10 +599,223 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
     const double reversed_w = reversed.two.material_face_velocity[near_face];
     std::cout << "near face " << near_face << ": w " << near_by_case[0][near_face] << ", listed in the other order "
               << reversed_w << "\n";
-    EXPECT_NEAR(reversed_w, near_by_case[0][near_face], 4.0 * kMachineEpsilon * std::abs(near_by_case[0][near_face]));
+    ASSERT_GT(reversed_w, 0.0);
+    ASSERT_GT(near_by_case[0][near_face], 0.0);
+    const std::uint64_t reversed_bits = ToBits(reversed_w);
+    const std::uint64_t first_bits = ToBits(near_by_case[0][near_face]);
+    const std::uint64_t unit_count =
+        reversed_bits > first_bits ? reversed_bits - first_bits : first_bits - reversed_bits;
+    std::cout << "near face " << near_face << ": " << unit_count << " units in the last place apart\n";
+    EXPECT_LE(unit_count, 4U);
   }
   EXPECT_EQ(ToBits(reversed.blocking_velocity[1]), ToBits(reversed.two.material_face_velocity[0]));
   EXPECT_EQ(ToBits(reversed.blocking_velocity[0]), ToBits(reversed.two.material_face_velocity[1]));
+}
+
+// The swap scene's first case solved: near face 0 (material set 0) points at blocking face 0 of 0.004 m2, near face 1
+// (set 1) at blocking face 1 of 0.002 m2, both on the piece between cells 1 and 3, beside the free plate.
+struct TwoSetsSolved {
+  SwappableFacesRun swappable;
+  bool is_solved = false;
+};
+
+void ApplyTwoSetsSolve(TwoSetsSolved& two_sets) {
+  two_sets.swappable = BuildSwappableFacesRun(false);
+  if (two_sets.swappable.two.run == nullptr) {
+    return;
+  }
+  // The run was moved here: the blocking velocities' span points at this copy's array.
+  two_sets.swappable.two.run->solved->arrays.blocking_material_velocity_after_pressure =
+      std::span<double>(two_sets.swappable.blocking_velocity);
+  two_sets.swappable.two.near_faces[0].blocking_face_index = 0;
+  two_sets.swappable.two.near_faces[1].blocking_face_index = 1;
+  ApplyBlockedParts(two_sets.swappable);
+  ViscosityInputs inputs = two_sets.swappable.two.run->fixture->ToViscosityInputs();
+  inputs.rate_point_inputs.material_faces = two_sets.swappable.two.near_faces;
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveWithInputs(*two_sets.swappable.two.run, inputs);
+  if (!result.has_value()) {
+    ADD_FAILURE() << "error " << static_cast<int>(result.error().error);
+    return;
+  }
+  PrintCounts("two sets on one piece", *result);
+  two_sets.is_solved = true;
+}
+
+// The y stretch point of the cell numbered `cell_number`, as its index among the built points, or -1.
+std::int32_t FindStretchYPointOfCell(const RatePointsSnapshot& snapshot, int cell_number) {
+  const grid::CellId wanted = grid::ToCellId(grid::SizeLevel{0}, ToCoord(cell_number));
+  for (std::size_t point = 0; point < snapshot.points.size(); ++point) {
+    const DeformationRatePoint& built = snapshot.points[point];
+    if (built.kind == RatePointKind::kStretch && built.first_axis == Axis::kY && built.cell.value == wanted.value) {
+      return static_cast<std::int32_t>(point);
+    }
+  }
+  return -1;
+}
+
+// A piece that two blocking sets hold moves each set's blocked part with that set's own w, so the y stretch points of
+// its two cells hold one coefficient on each w: sign x blocked_area / open_volume, +0.004 / 0.001 = +4 and +0.002 /
+// 0.001 = +2 in cell 1 (the piece on its high side), -4 and -2 in cell 3. Pressure replaces both sets' coverage with
+// A_k w_k, so reading only one set would leave the other's part at w_before.
+TEST(SolveViscosityAndPressureWithSolids, TwoSetsOnOnePiece_StretchPointsReadEachSetOnItsW) {
+  TwoSetsSolved two_sets;
+  ApplyTwoSetsSolve(two_sets);
+  ASSERT_TRUE(two_sets.is_solved);
+  const RatePointFixture& fixture = *two_sets.swappable.two.run->fixture;
+  const RatePointsSnapshot snapshot = ReadRatePoints(fixture.buffers());
+  const std::vector<pressure::BlockingMaterialFace>& blocking_faces = fixture.scene->blocking_faces;
+  ASSERT_EQ(blocking_faces.size(), 2U);
+  for (const int cell_number : {1, 3}) {
+    const std::int32_t point = FindStretchYPointOfCell(snapshot, cell_number);
+    ASSERT_GE(point, 0) << "cell " << cell_number;
+    const DeformationRatePoint& built = snapshot.points[static_cast<std::size_t>(point)];
+    const double open_volume = fixture.geometry.cells->data()[FindCellPlaceOf(fixture, cell_number).value].open_volume;
+    const double side_sign = cell_number == 1 ? 1.0 : -1.0;
+    std::vector<FaceCoefficient> material_coefficients;
+    for (std::int32_t entry = 0; entry < built.coefficient_count; ++entry) {
+      const FaceCoefficient& coefficient =
+          snapshot.coefficients[static_cast<std::size_t>(built.first_coefficient) + static_cast<std::size_t>(entry)];
+      if (coefficient.face_piece_index.value >= kFirstMaterialUnknown) {
+        material_coefficients.push_back(coefficient);
+      }
+    }
+    ASSERT_EQ(material_coefficients.size(), 2U) << "cell " << cell_number;
+    for (std::uint32_t material = 0; material < 2; ++material) {
+      const FaceCoefficient& coefficient = material_coefficients[material];
+      const double expected = side_sign * blocking_faces[material].blocked_area / open_volume;
+      EXPECT_EQ(coefficient.face_piece_index.value, kFirstMaterialUnknown + material) << "cell " << cell_number;
+      EXPECT_NEAR(coefficient.coefficient, expected, 1e-13 * std::abs(expected)) << "cell " << cell_number;
+    }
+    EXPECT_NEAR(material_coefficients[0].coefficient, 4.0 * side_sign, 1e-12);
+    EXPECT_NEAR(material_coefficients[1].coefficient, 2.0 * side_sign, 1e-12);
+  }
+}
+
+// The stretch rate of `point` (1/s) at the solved state of `run`: each face coefficient times the solved face velocity,
+// each material coefficient times the solved w of its near face, the stored solid coefficients R (scale divided out)
+// times the free plate's solved motion, then rate_from_solids. Adds the size of each term to `term_size_sum`.
+double ComputeSolvedStretchRate(
+    const SolidsRun& run,
+    const RatePointsSnapshot& snapshot,
+    std::size_t point,
+    std::span<const double> material_face_velocity,
+    double& term_size_sum
+) {
+  const DeformationRatePoint& built = snapshot.points[point];
+  const double* face_velocity = run.solved->arrays.velocity_after_pressure->data();
+  double rate = 0.0;
+  for (std::int32_t entry = 0; entry < built.coefficient_count; ++entry) {
+    const FaceCoefficient& coefficient =
+        snapshot.coefficients[static_cast<std::size_t>(built.first_coefficient) + static_cast<std::size_t>(entry)];
+    const std::uint32_t unknown = coefficient.face_piece_index.value;
+    const bool is_material = unknown >= kFirstMaterialUnknown;
+    const double velocity =
+        is_material ? material_face_velocity[unknown - kFirstMaterialUnknown] : face_velocity[unknown];
+    rate += coefficient.coefficient * velocity;
+    term_size_sum += std::abs(coefficient.coefficient * velocity);
+  }
+  const ViscosityArrays& arrays = run.fixture->buffers().arrays();
+  const auto plate_entry = static_cast<std::int32_t>(run.fixture->scene->free_solids[0].solid_entry);
+  if (arrays.solid_index_of_point.data()[point] == plate_entry) {
+    const double scale = std::sqrt(run.fixture->buffers().rate_point_step_duration() * built.point_weight);
+    for (std::size_t value = 0; value < 6; ++value) {
+      const double stored = arrays.solid_point_coefficients.data()[(std::size_t{6} * point) + value];
+      const double motion_term = stored / scale * run.solved->extra.free_solid_motion[value];
+      rate += motion_term;
+      term_size_sum += std::abs(motion_term);
+    }
+  }
+  term_size_sum += std::abs(built.rate_from_solids);
+  return rate + built.rate_from_solids;
+}
+
+// The sign of the stretch invariant with a free solid and two blocking sets on one piece, at the solved state: in every
+// cell with an equation, pressure's flow at the solved velocities (the faces, each blocking face's w as A_k w_k -
+// coverage, the plate's motion as push . (xi - xi_before); ComputeVolumeError with the given velocities, less the
+// added volume rate and the squeeze term) is minus the open volume times the sum of the cell's three stretch rates
+// there. A stretch point that read one set only would miss the other's A (w - w_before) / V in cells 1 and 3.
+TEST(
+    SolveViscosityAndPressureWithSolids,
+    TwoSetsOnOnePieceBesideAFreePlate_StretchRatesAreMinusTheSolvedFlowImbalance
+) {
+  TwoSetsSolved two_sets;
+  ApplyTwoSetsSolve(two_sets);
+  ASSERT_TRUE(two_sets.is_solved);
+  const SolidsRun& run = *two_sets.swappable.two.run;
+  const RatePointFixture& fixture = *run.fixture;
+  const pressure::SolvedArrays& outputs = run.solved->arrays;
+  const pressure::PressureEquations& equations = fixture.scene->equations;
+  ASSERT_EQ(equations.blocking_material_face_count, 2U);
+  ASSERT_EQ(fixture.scene->free_solids.size(), 1U);
+
+  // Pressure's flow at the solved state, with the solved blocking velocities and plate motion given.
+  std::expected<Buffer<double>, BufferError> blocking_velocity = BuildBuffer<double>(RunOn::kCpu, 2);
+  std::expected<Buffer<double>, BufferError> plate_motion = BuildBuffer<double>(RunOn::kCpu, 6);
+  std::expected<Buffer<double>, BufferError> blob_pressure =
+      BuildBuffer<double>(RunOn::kCpu, outputs.sealed_gas_pressure.size());
+  std::expected<Buffer<double>, BufferError> blob_volume_error =
+      BuildBuffer<double>(RunOn::kCpu, outputs.sealed_gas_pressure.size());
+  ASSERT_TRUE(blocking_velocity.has_value() && plate_motion.has_value());
+  ASSERT_TRUE(blob_pressure.has_value() && blob_volume_error.has_value());
+  std::ranges::copy(two_sets.swappable.blocking_velocity, blocking_velocity->data());
+  std::ranges::copy(run.solved->extra.free_solid_motion, plate_motion->data());
+  std::ranges::copy(outputs.sealed_gas_pressure, blob_pressure->data());
+  std::optional<pressure::HeldCellValues<double>> volume_error =
+      pressure::BuildHeldCellValues<double>(fixture.staggered_grid(), 0.0);
+  ASSERT_TRUE(volume_error.has_value());
+  ASSERT_TRUE(
+      pressure::ComputeVolumeError(
+          equations,
+          *outputs.pressure,
+          *blob_pressure,
+          *outputs.velocity_after_pressure,
+          {.blocking_material_velocity = &*blocking_velocity, .free_solid_motion = &*plate_motion},
+          pressure::GivenTerms::kIncluded,
+          volume_error->values,
+          *blob_volume_error
+      )
+          .has_value()
+  );
+
+  // The three stretch rates of each cell at the solved state.
+  const RatePointsSnapshot snapshot = ReadRatePoints(fixture.buffers());
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  const std::size_t cell_places =
+      std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kCellPlacesPerBlock;
+  std::vector<double> rate_sum(cell_places, 0.0);
+  std::vector<double> term_size_sum(cell_places, 0.0);
+  for (std::size_t point = 0; point < snapshot.points.size(); ++point) {
+    if (snapshot.points[point].kind != RatePointKind::kStretch) {
+      continue;
+    }
+    const grid::CellPlaceIndex cell = grid::FindCellPlace(tables, snapshot.points[point].cell);
+    rate_sum[cell.value] += ComputeSolvedStretchRate(
+        run,
+        snapshot,
+        point,
+        two_sets.swappable.two.material_face_velocity,
+        term_size_sum[cell.value]
+    );
+  }
+
+  const pressure::EquationArrays& equation_arrays = *equations.arrays;
+  const double* pressure_values = outputs.pressure->data();
+  int compared_cell_count = 0;
+  for (std::size_t place = 0; place < cell_places; ++place) {
+    const std::uint32_t equation_index = equation_arrays.equation_of_cell[place];
+    if (equation_index == pressure::kNoEquation) {
+      continue;
+    }
+    const pressure::CellEquation& equation = equation_arrays.cell_equations[equation_index];
+    const double squeeze_term = equation.squeeze_allowance * (pressure_values[place] - equation.carried_pressure);
+    const double solved_flow = volume_error->values.data()[place] - equation.added_volume_rate + squeeze_term;
+    const double open_volume = fixture.geometry.cells->data()[place].open_volume;
+    const double expected = -open_volume * rate_sum[place];
+    const double scale = open_volume * term_size_sum[place];
+    EXPECT_NEAR(solved_flow, expected, 1e-12 * scale) << "cell place " << place;
+    ++compared_cell_count;
+  }
+  EXPECT_EQ(compared_cell_count, 7);
 }
 
 // A span that does not have the size the scene gives it is kBadInput and writes nothing: the blocking velocities
