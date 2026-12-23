@@ -155,6 +155,22 @@ BuildHeldSolvedArrays(const grid::StaggeredGrid& staggered_grid, std::size_t sea
   return held;
 }
 
+std::unique_ptr<HeldSolvedArrays> BuildHeldSolvedArrays(const RatePointFixture& fixture) {
+  const ViscousScene& scene = *fixture.scene;
+  std::unique_ptr<HeldSolvedArrays> held =
+      BuildHeldSolvedArrays(fixture.staggered_grid(), scene.sealed_gas_blobs.size());
+  if (held == nullptr) {
+    return nullptr;
+  }
+  held->blocking_material_velocity.resize(scene.blocking_faces.size(), 0.0);
+  held->material_face_velocity.resize(scene.material_faces.size(), 0.0);
+  held->free_solid_motion.resize(scene.free_solids.size() * kFreeSolidMotionValues, 0.0);
+  held->arrays.blocking_material_velocity_after_pressure = std::span<double>(held->blocking_material_velocity);
+  held->extra.material_face_velocity_after_solve = std::span<double>(held->material_face_velocity);
+  held->extra.free_solid_motion = std::span<double>(held->free_solid_motion);
+  return held;
+}
+
 void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity) {
   fixture.ingredient_viscosity = {viscosity};
   for (double& cell_viscosity : fixture.scene->cell_viscosity) {
@@ -165,11 +181,14 @@ void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity) {
 std::expected<void, ViscosityFailure> ApplyStepStart(
     RatePointFixture& fixture,
     const grid::FaceValues<double>* last_velocity,
-    std::span<const double> last_sealed_gas_pressure
+    std::span<const double> last_sealed_gas_pressure,
+    std::span<const double> last_free_solid_motion
 ) {
   ViscousScene& scene = *fixture.scene;
   const bool is_carry_the_wrong_size =
-      !last_sealed_gas_pressure.empty() && last_sealed_gas_pressure.size() != scene.sealed_gas_blobs.size();
+      (!last_sealed_gas_pressure.empty() && last_sealed_gas_pressure.size() != scene.sealed_gas_blobs.size())
+      || (!last_free_solid_motion.empty()
+          && last_free_solid_motion.size() != scene.free_solid_motion_before_pressure.size());
   if (is_carry_the_wrong_size) {
     return std::unexpected(ViscosityFailure{.error = ViscosityError::kBadInput});
   }
@@ -186,6 +205,13 @@ std::expected<void, ViscosityFailure> ApplyStepStart(
       velocity += gravity_change;
     }
     velocity_before_pressure.data()[place] = velocity;
+  }
+  // The motion of each free solid before pressure is the motion the step before solved, plus gravity x step duration
+  // along -z on its velocity.
+  for (std::size_t value = 0; value < last_free_solid_motion.size(); ++value) {
+    const bool is_velocity_z = value % kFreeSolidMotionValues == 2;
+    scene.free_solid_motion_before_pressure[value] =
+        last_free_solid_motion[value] + (is_velocity_z ? gravity_change : 0.0);
   }
   pressure::EquationInputs inputs = scene.pressure_scene->inputs();
   inputs.blocking_material_faces = std::span<const pressure::BlockingMaterialFace>(scene.blocking_faces);
@@ -217,20 +243,28 @@ std::expected<std::vector<ViscosityResult>, ViscosityFailure> RunViscousSceneSte
   std::vector<ViscosityResult> results;
   const grid::FaceValues<double>* last_velocity = nullptr;
   std::span<const double> last_sealed_gas_pressure;
+  std::span<const double> last_free_solid_motion;
   for (int step = 0; step < step_count; ++step) {
     const std::expected<void, ViscosityFailure> started =
-        ApplyStepStart(fixture, last_velocity, last_sealed_gas_pressure);
+        ApplyStepStart(fixture, last_velocity, last_sealed_gas_pressure, last_free_solid_motion);
     if (!started.has_value()) {
       return std::unexpected(started.error());
     }
-    const std::expected<ViscosityResult, ViscosityFailure> result =
-        SolveViscosityAndPressure(fixture.ToViscosityInputs(), settings, nullptr, fixture.buffers(), solved.arrays);
+    const std::expected<ViscosityResult, ViscosityFailure> result = SolveViscosityAndPressure(
+        fixture.ToViscosityInputs(),
+        settings,
+        nullptr,
+        fixture.buffers(),
+        solved.arrays,
+        solved.extra
+    );
     if (!result.has_value()) {
       return std::unexpected(result.error());
     }
     results.push_back(*result);
     last_velocity = solved.arrays.velocity_after_pressure;
     last_sealed_gas_pressure = solved.arrays.sealed_gas_pressure;
+    last_free_solid_motion = solved.extra.free_solid_motion;
   }
   return results;
 }

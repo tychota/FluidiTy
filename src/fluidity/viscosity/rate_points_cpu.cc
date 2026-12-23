@@ -99,7 +99,9 @@ bool AreSlipLengthsUsable(const RatePointInputs& inputs) {
 // finite and above 0, a velocity that is not finite, a blocking_face_index that is neither kNoBlockingFace nor below
 // the number of faces, or a face that does not come strictly after the one before it by (face place, material_set). The
 // blocking faces of the equations are at most as many as the material faces that point at them, so an index at or above
-// the number of faces points at none. The failure names the face place and, as the magnitude, the offending value.
+// the number of faces points at none: this is the weak bound, and the joint solve holds the index to the number of
+// blocking faces of its own list (CheckBlockingFacesHaveOneSource). The failure names the face place and, as the
+// magnitude, the offending value.
 ViscosityFailure CheckMaterialFaces(const RatePointInputs& inputs) {
   const std::uint64_t face_place_count =
       std::uint64_t{inputs.grid->counts().cell_blocks} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock);

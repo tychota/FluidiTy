@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -18,6 +20,7 @@
 #include "fluidity/pressure/coupled_solve_pieces.h"
 #include "fluidity/pressure/flow_imbalance.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
@@ -30,9 +33,16 @@
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_passes.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
+
+// The numbers of one free solid's motion: V then Omega.
+constexpr auto kMotionValues = static_cast<std::size_t>(kFreeSolidMotionValues);
+
+// The numbers of one free solid's 6 x 6 block.
+constexpr auto kBlockLength = static_cast<std::size_t>(kFreeSolidBlockLength);
 
 // The vectors of the sealed gas blobs, one entry for each blob of the equations (the unknown q_j of each blob, in Pa
 // above the atmosphere, and what goes with it). Each is one of the viscosity buffers' sealed_gas_blob_vectors, a whole
@@ -58,6 +68,11 @@ struct SolveContext {
   ViscosityBuffers* buffers = nullptr;
   const BlobWork* blobs = nullptr;
   const grid::StaggeredGrid* grid = nullptr;
+  // The near material faces and the blocking-material faces of the call (CPU memory of the caller, alive for the
+  // call), and the number of free solids. Each near face points at one blocking face or at none.
+  std::span<const ViscousMaterialFace> near_faces;
+  std::span<const pressure::BlockingMaterialFace> blocking_faces;
+  std::uint32_t free_solid_count = 0;
   std::uint32_t block_count = 0;
   std::uint32_t face_place_count = 0;
   std::uint32_t cell_place_count = 0;
@@ -99,13 +114,6 @@ template <typename FirstValues, typename SecondValues>
 bool IsSameArray(const FirstValues* first, const SecondValues* second) {
   return first->data() != nullptr
       && static_cast<const void*>(first->data()) == static_cast<const void*>(second->data());
-}
-
-// Whether the equations hold a term that the rate points do not hold yet: a blocking-material face or a free solid. A
-// sealed gas blob is not one: it is an unknown of the outer loop and the rate points never read it.
-bool IsAnyUnbuiltCoupledTermHeld(const pressure::PressureEquations& equations) {
-  return equations.blocking_material_face_count != 0 || !equations.free_solid_pushes.empty()
-      || !equations.free_solid_motion_before_pressure.empty();
 }
 
 // Whether an output array is one of the arrays of the viscosity buffers.
@@ -150,9 +158,16 @@ bool IsOutputAmongTheBufferArrays(const pressure::SolvedArrays& outputs, const V
   return false;
 }
 
+// Whether a push of the equations names a free solid that the rate point inputs do not hold.
+bool IsAnyPushOfUnknownSolid(const pressure::PressureEquations& equations, std::size_t free_solid_count) {
+  return std::ranges::any_of(equations.free_solid_pushes, [free_solid_count](const pressure::FreeSolidPush& push) {
+    return push.solid_index >= free_solid_count;
+  });
+}
+
 // The first problem with the inputs that kBadInput names, else kNone: a missing pointer, a setting out of range, a
-// partial block range, a span of the wrong size, an input that is not the one source, the output array that is an
-// input.
+// partial block range, a span of the wrong size, the output array that is an input. The one-source checks of the near
+// faces need the rate points' room and are made after BuildRatePoints (CheckBlockingFacesHaveOneSource).
 ViscosityFailure FindBadInput(
     const ViscosityInputs& inputs,
     const ViscositySettings& settings,
@@ -172,23 +187,26 @@ ViscosityFailure FindBadInput(
       || settings.kept_response_count > kKeptDirectionCount;
   const bool is_block_range_partial =
       liquid.block_range.first_block != 0 || liquid.block_range.block_count != liquid.grid->counts().cell_blocks;
+  const std::size_t material_face_count = liquid.material_faces.size();
+  const std::size_t motion_value_count = liquid.free_solids.size() * kMotionValues;
+  // The motion of the free solids before pressure has one source, the equations: the solve gives it to the rate
+  // points itself, so the rate point inputs hold none.
+  const bool is_motion_source_other = !liquid.free_solid_motion_before_pressure.empty()
+      || equations.free_solid_motion_before_pressure.size() != motion_value_count
+      || IsAnyPushOfUnknownSolid(equations, liquid.free_solids.size());
   const bool is_span_wrong = inputs.blocking_material_faces.size() != equations.blocking_material_face_count
-      || !outputs.blocking_material_velocity_after_pressure.empty()
+      || outputs.blocking_material_velocity_after_pressure.size() != equations.blocking_material_face_count
       || outputs.sealed_gas_pressure.size() != equations.sealed_gas_blob_count
-      || !extra.material_face_velocity_after_solve.empty() || !extra.free_solid_motion.empty();
-  // The solve does not hold near material faces or free solids as unknowns yet, so records of them in the rate point
-  // inputs would be built into the rate points and then left out of the solve. This lifts when the solve accepts near
-  // faces and free solids.
-  const bool is_solid_record_given = !liquid.material_faces.empty() || !liquid.free_solids.empty()
-      || !liquid.free_solid_motion_before_pressure.empty();
+      || extra.material_face_velocity_after_solve.size() != material_face_count
+      || extra.free_solid_motion.size() != motion_value_count;
   const bool is_velocity_before_pressure_other = liquid.velocity_before_pressure != equations.velocity_before_pressure;
   const bool is_output_an_input = outputs.velocity_after_pressure == liquid.velocity_before_pressure
       || IsSameArray(outputs.velocity_after_pressure, liquid.velocity_before_pressure)
       || IsOutputAmongTheBufferArrays(outputs, buffers.arrays());
   const bool is_pressure_the_velocity = IsSameArray(outputs.pressure, outputs.velocity_after_pressure);
   const bool is_bad = liquid.face_inertia != nullptr || is_setting_out_of_range || is_block_range_partial
-      || is_span_wrong || is_solid_record_given || is_velocity_before_pressure_other
-      || IsAnyUnbuiltCoupledTermHeld(equations) || is_output_an_input || is_pressure_the_velocity;
+      || is_motion_source_other || is_span_wrong || is_velocity_before_pressure_other || is_output_an_input
+      || is_pressure_the_velocity;
   return is_bad ? BuildFailure(ViscosityError::kBadInput) : ViscosityFailure{};
 }
 
@@ -222,6 +240,116 @@ ViscosityFailure CheckInputs(
     return BuildFailure(ViscosityError::kWrongStageOrder);
   }
   return {};
+}
+
+// Whether two doubles hold the same bits.
+bool AreBitsEqual(double first, double second) {
+  return std::bit_cast<std::uint64_t>(first) == std::bit_cast<std::uint64_t>(second);
+}
+
+// The measured number of a kBadInput failure and the limit it is held to.
+struct MeasuredNumber {
+  double magnitude = 0;
+  double limit = 0;
+};
+
+// A kBadInput failure that names the face piece of the offending face and a measured number.
+ViscosityFailure BuildFaceInputFailure(grid::FacePlaceIndex face_piece_index, const MeasuredNumber& measured) {
+  ViscosityFailure failure = BuildFailure(ViscosityError::kBadInput);
+  failure.face_piece_index = face_piece_index;
+  failure.magnitude = measured.magnitude;
+  failure.limit = measured.limit;
+  return failure;
+}
+
+// The one-source rule of the near faces (viscous_solid_types.h), against ViscosityInputs::blocking_material_faces:
+// every blocking_face_index that is not kNoBlockingFace is below the number of blocking faces; no two near faces point
+// at one blocking face; each near face that points at one repeats its face_mass and velocity_before_pressure to the
+// bit; and every blocking face has a near face. Each failure is kBadInput. The first three name the near face's face
+// piece (magnitude the index it points at, limit the number of blocking faces for the first; for the third the value
+// of the near face, limit the value of the blocking face); the fourth names the blocking face's piece (magnitude its
+// index). The buffers' blocking_material_velocity serves as the mark of the blocking faces already pointed at: it is
+// overwritten by the next inner solve.
+//
+// Requires: BuildRatePoints succeeded for these near faces, so the near faces fit the buffers and each index below
+// kNoBlockingFace is below their number.
+std::expected<void, ViscosityFailure> CheckBlockingFacesHaveOneSource(const SolveContext& context) {
+  double* pointed_at = context.buffers->arrays().blocking_material_velocity.data();
+  const std::size_t near_face_count = context.near_faces.size();
+  const std::size_t blocking_face_count = context.blocking_faces.size();
+  for (std::size_t near_face = 0; near_face < near_face_count; ++near_face) {
+    pointed_at[near_face] = 0.0;
+  }
+  for (const ViscousMaterialFace& near_face : context.near_faces) {
+    const std::uint32_t blocking_index = near_face.blocking_face_index;
+    if (blocking_index == kNoBlockingFace) {
+      continue;
+    }
+    const bool is_index_listed = blocking_index < blocking_face_count && blocking_index < near_face_count;
+    if (!is_index_listed) {
+      return std::unexpected(BuildFaceInputFailure(
+          near_face.face_piece_index,
+          {.magnitude = static_cast<double>(blocking_index), .limit = static_cast<double>(blocking_face_count)}
+      ));
+    }
+    if (pointed_at[blocking_index] != 0.0) {
+      return std::unexpected(BuildFaceInputFailure(
+          near_face.face_piece_index,
+          {.magnitude = static_cast<double>(blocking_index), .limit = 0.0}
+      ));
+    }
+    pointed_at[blocking_index] = 1.0;
+    const pressure::BlockingMaterialFace& blocking_face = context.blocking_faces[blocking_index];
+    if (!AreBitsEqual(near_face.face_mass, blocking_face.face_mass)) {
+      return std::unexpected(BuildFaceInputFailure(
+          near_face.face_piece_index,
+          {.magnitude = near_face.face_mass, .limit = blocking_face.face_mass}
+      ));
+    }
+    if (!AreBitsEqual(near_face.velocity_before_pressure, blocking_face.velocity_before_pressure)) {
+      return std::unexpected(BuildFaceInputFailure(
+          near_face.face_piece_index,
+          {.magnitude = near_face.velocity_before_pressure, .limit = blocking_face.velocity_before_pressure}
+      ));
+    }
+  }
+  for (std::size_t blocking_index = 0; blocking_index < blocking_face_count; ++blocking_index) {
+    const bool has_near_face = blocking_index < near_face_count && pointed_at[blocking_index] != 0.0;
+    if (!has_near_face) {
+      return std::unexpected(BuildFaceInputFailure(
+          context.blocking_faces[blocking_index].face_piece_index,
+          {.magnitude = static_cast<double>(blocking_index), .limit = 0.0}
+      ));
+    }
+  }
+  return {};
+}
+
+// Writes into entry k of `blocking_velocity` the velocity w of the near face whose blocking_face_index is k, for every
+// blocking face (the one-source checks leave each one exactly one near face). `near_face_velocity` holds w of near
+// face f at f.
+void GatherBlockingVelocities(
+    const SolveContext& context,
+    const double* near_face_velocity,
+    double* blocking_velocity
+) {
+  for (std::size_t near_face = 0; near_face < context.near_faces.size(); ++near_face) {
+    const std::uint32_t blocking_index = context.near_faces[near_face].blocking_face_index;
+    if (blocking_index != kNoBlockingFace) {
+      blocking_velocity[blocking_index] = near_face_velocity[near_face];
+    }
+  }
+}
+
+// The first value of working vector `vector` of the near faces: vector v of near face f is at v x count + f (the layout
+// of ViscosityArrays::material_face_vectors, following the number of near faces of the rate points).
+double* FindMaterialFaceVector(ViscosityArrays& arrays, int vector, std::size_t near_face_count) {
+  return arrays.material_face_vectors.data() + (static_cast<std::size_t>(vector) * near_face_count);
+}
+
+// The first value of working vector `vector` of the free solids: value k of solid s is at ((v x count + s) x 6) + k.
+double* FindFreeSolidVector(ViscosityArrays& arrays, int vector, std::size_t free_solid_count) {
+  return arrays.free_solid_vectors.data() + (static_cast<std::size_t>(vector) * free_solid_count * kMotionValues);
 }
 
 // Binds every face array and cell array that the call writes to the grid, so no stage reads another grid's values.
@@ -334,14 +462,96 @@ std::expected<void, ViscosityFailure> ApplyDiagonals(const SolveContext& context
     arrays.scaled_error.data()[place] =
         face_inertia == 0.0 ? 0.0 : face_inertia / arrays.velocity_diagonal.data()[place];
   }
+  // The scale of blocking face k is its face mass over the diagonal of the near face that points at it (the one-source
+  // checks gave each blocking face one), kept in the buffers' blocking_material_push, which the first momentum
+  // overwrites. A call with no blocking face gives no scale: g counts as it is.
+  const Buffer<double>* material_face_scale = nullptr;
+  if (!context.blocking_faces.empty()) {
+    const double* material_diagonal =
+        FindMaterialFaceVector(arrays, kMaterialDiagonalVector, context.near_faces.size());
+    for (std::size_t near_face = 0; near_face < context.near_faces.size(); ++near_face) {
+      const std::uint32_t blocking_index = context.near_faces[near_face].blocking_face_index;
+      if (blocking_index != kNoBlockingFace) {
+        arrays.blocking_material_push.data()[blocking_index] =
+            context.blocking_faces[blocking_index].face_mass / material_diagonal[near_face];
+      }
+    }
+    material_face_scale = &arrays.blocking_material_push;
+  }
   return MapPressureResult(
       pressure::ComputeOwnWeight(
           *context.equations,
           &arrays.scaled_error,
+          material_face_scale,
           arrays.pressure_diagonal,
           context.blobs->diagonal
       )
   );
+}
+
+// Step 4 for the near faces: the base momentum of near face f is its face mass x its velocity before pressure, less,
+// for each rate point use of its unknown in rate point order, stored coefficient x sqrt(step duration x weight) x
+// rate_from_solids, into the working vector kMaterialBaseMomentumVector. No pressure enters: the push of the pressure
+// on a blocking face is added with the momentum (ApplyMomentum).
+void ApplyBaseMomentumOfNearFaces(const SolveContext& context) {
+  ViscosityArrays& arrays = context.buffers->arrays();
+  const double step_duration = context.buffers->rate_point_step_duration();
+  double* base_momentum = FindMaterialFaceVector(arrays, kMaterialBaseMomentumVector, context.near_faces.size());
+  for (std::size_t near_face = 0; near_face < context.near_faces.size(); ++near_face) {
+    const ViscousMaterialFace& face = context.near_faces[near_face];
+    double momentum = face.face_mass * face.velocity_before_pressure;
+    const std::size_t unknown = context.face_place_count + near_face;
+    const std::uint32_t first_use = arrays.first_use_of_face.data()[unknown];
+    const std::uint32_t end_use = arrays.first_use_of_face.data()[unknown + 1];
+    for (std::uint32_t use = first_use; use < end_use; ++use) {
+      const RatePointUse& point_use = arrays.point_uses.data()[use];
+      const DeformationRatePoint& point = arrays.points.data()[point_use.point_index];
+      const double scale = std::sqrt(step_duration * point.point_weight);
+      momentum -= point_use.coefficient * (scale * point.rate_from_solids);
+    }
+    base_momentum[near_face] = momentum;
+  }
+}
+
+// Step 4 for the free solids: matrix row r of the base momentum of free solid s is the matrix row of its 6 x 6 mass
+// block times its motion before pressure (the equations' free_solid_motion_before_pressure), one running sum, less the
+// sum over the rate points that store the solid of the stored R[r] x sqrt(step duration x weight) x rate_from_solids:
+// one partial for each cell block, the points of the block in point order, then math::TreeSumOf over the blocks. It is
+// written into the working vector kFreeSolidBaseMomentumVector. The pressure's push is added with the momentum.
+void ApplyBaseMomentumOfFreeSolids(const SolveContext& context) {
+  ViscosityArrays& arrays = context.buffers->arrays();
+  const double step_duration = context.buffers->rate_point_step_duration();
+  const double* motion_before_pressure = context.equations->free_solid_motion_before_pressure.data();
+  double* base_momentum = FindFreeSolidVector(arrays, kFreeSolidBaseMomentumVector, context.free_solid_count);
+  for (std::size_t free_solid = 0; free_solid < context.free_solid_count; ++free_solid) {
+    const double* mass_block = arrays.free_solid_blocks.data() + (free_solid * kBlockLength);
+    const double* motion = motion_before_pressure + (free_solid * kMotionValues);
+    const std::int32_t solid_entry = arrays.free_solid_entries.data()[free_solid];
+    for (std::size_t matrix_row = 0; matrix_row < kMotionValues; ++matrix_row) {
+      double mass_part = 0.0;
+      for (std::size_t column = 0; column < kMotionValues; ++column) {
+        mass_part += mass_block[(kMotionValues * matrix_row) + column] * motion[column];
+      }
+      const double point_part =
+          math::TreeSumOf(context.block_count, [&arrays, step_duration, solid_entry, matrix_row](std::size_t block) {
+            double block_partial = 0.0;
+            for (std::uint32_t point_index = arrays.first_point_of_block.data()[block];
+                 point_index < arrays.first_point_of_block.data()[block + 1];
+                 ++point_index) {
+              if (arrays.solid_index_of_point.data()[point_index] != solid_entry) {
+                continue;
+              }
+              const DeformationRatePoint& point = arrays.points.data()[point_index];
+              const double scale = std::sqrt(step_duration * point.point_weight);
+              const double stored_coefficient =
+                  arrays.solid_point_coefficients.data()[(std::size_t{point_index} * kMotionValues) + matrix_row];
+              block_partial += stored_coefficient * (scale * point.rate_from_solids);
+            }
+            return block_partial;
+          });
+      base_momentum[(free_solid * kMotionValues) + matrix_row] = mass_part - point_part;
+    }
+  }
 }
 
 // Step 4: the base momentum of every face place. A solved face: face inertia x velocity before pressure, plus the push
@@ -385,6 +595,8 @@ std::expected<void, ViscosityFailure> ApplyBaseMomentum(const SolveContext& cont
     }
     arrays.base_momentum.data()[place] = base_momentum;
   }
+  ApplyBaseMomentumOfNearFaces(context);
+  ApplyBaseMomentumOfFreeSolids(context);
   return {};
 }
 
@@ -394,8 +606,9 @@ struct SolveCounts {
   int velocity_iteration_count = 0;
 };
 
-// Solves the velocity of the momentum in the buffers' momentum array into candidate_velocity, and counts the solve.
-// Reads the cancel flag first.
+// Solves the velocity of the momentum in the buffers' momentum array into candidate_velocity (and the near faces' and
+// free solids' momentum into their velocities, when the rate points hold some), gathers the velocity of each blocking
+// face from the near face that points at it, and counts the solve. Reads the cancel flag first.
 std::expected<VelocitySolveReport, ViscosityFailure> ApplyInnerSolve(
     const SolveContext& context,
     const ViscositySettings& settings,
@@ -406,22 +619,35 @@ std::expected<VelocitySolveReport, ViscosityFailure> ApplyInnerSolve(
     return std::unexpected(BuildFailure(ViscosityError::kCancelled));
   }
   ViscosityArrays& arrays = context.buffers->arrays();
+  const bool has_near_faces = !context.near_faces.empty();
+  const bool has_free_solids = context.free_solid_count != 0;
   const std::expected<VelocitySolveReport, ViscosityFailure> report = SolveVelocity(
       *context.buffers,
       settings.velocity_solve,
       arrays.momentum,
-      nullptr,
-      nullptr,
+      has_near_faces ? &arrays.material_face_momentum : nullptr,
+      has_free_solids ? &arrays.free_solid_momentum : nullptr,
       arrays.candidate_velocity,
-      nullptr,
-      nullptr
+      has_near_faces ? &arrays.material_face_velocity : nullptr,
+      has_free_solids ? &arrays.free_solid_motion : nullptr
   );
   if (!report.has_value()) {
     return report;
   }
+  GatherBlockingVelocities(context, arrays.material_face_velocity.data(), arrays.blocking_material_velocity.data());
   ++counts.velocity_solve_count;
   counts.velocity_iteration_count += report->iteration_count;
   return report;
+}
+
+// The velocities that pressure's pieces take as given: the blocking faces' (the solved w of the near face that points
+// at each) and the free solids' motion, both from the last inner solve.
+pressure::CoupledVelocities ToCoupledVelocities(const SolveContext& context) {
+  const ViscosityArrays& arrays = context.buffers->arrays();
+  return {
+      .blocking_material_velocity = &arrays.blocking_material_velocity,
+      .free_solid_motion = &arrays.free_solid_motion,
+  };
 }
 
 // Whether a momentum includes the base momentum.
@@ -432,7 +658,10 @@ enum class BaseMomentum : std::uint8_t {
 
 // The momentum for the pressure `pressure` and the blob pressures `blob_pressure`: the push of the pressure with the
 // given terms left out (the far end of a blob connection at q_j), plus the base momentum when `base_momentum` is
-// kIncluded, into the buffers' momentum.
+// kIncluded, into the buffers' momentum (the faces), material_face_momentum (the near faces) and free_solid_momentum
+// (the free solids). A near face that points at a blocking face gets that face's push dt A_k (p_low - p_high) and
+// the free solid its push of the pressure (pressure::ComputeCoupledPush, which is pressure only: no reference pressure
+// and no given velocity); a near face that points at none gets no push.
 std::expected<void, ViscosityFailure> ApplyMomentum(
     const SolveContext& context,
     const grid::CellValues<double>& pressure,
@@ -449,8 +678,38 @@ std::expected<void, ViscosityFailure> ApplyMomentum(
           arrays.momentum
       )
   );
-  if (!push_written.has_value() || base_momentum == BaseMomentum::kLeftOut) {
+  if (!push_written.has_value()) {
     return push_written;
+  }
+  const std::expected<void, ViscosityFailure> coupled_push_written = MapPressureResult(
+      pressure::ComputeCoupledPush(*context.equations, pressure, arrays.blocking_material_push, arrays.free_solid_push)
+  );
+  if (!coupled_push_written.has_value()) {
+    return coupled_push_written;
+  }
+  const bool is_base_included = base_momentum == BaseMomentum::kIncluded;
+  const std::size_t near_face_count = context.near_faces.size();
+  const double* base_of_near_faces = FindMaterialFaceVector(arrays, kMaterialBaseMomentumVector, near_face_count);
+  for (std::size_t near_face = 0; near_face < near_face_count; ++near_face) {
+    const std::uint32_t blocking_index = context.near_faces[near_face].blocking_face_index;
+    double momentum = blocking_index == kNoBlockingFace ? 0.0 : arrays.blocking_material_push.data()[blocking_index];
+    if (is_base_included) {
+      momentum += base_of_near_faces[near_face];
+    }
+    arrays.material_face_momentum.data()[near_face] = momentum;
+  }
+  const std::size_t motion_value_count = context.free_solid_count * kMotionValues;
+  const double* base_of_free_solids =
+      FindFreeSolidVector(arrays, kFreeSolidBaseMomentumVector, context.free_solid_count);
+  for (std::size_t value = 0; value < motion_value_count; ++value) {
+    double momentum = arrays.free_solid_push.data()[value];
+    if (is_base_included) {
+      momentum += base_of_free_solids[value];
+    }
+    arrays.free_solid_momentum.data()[value] = momentum;
+  }
+  if (!is_base_included) {
+    return {};
   }
   for (std::uint32_t place = 0; place < context.face_place_count; ++place) {
     arrays.momentum.data()[place] += arrays.base_momentum.data()[place];
@@ -602,6 +861,7 @@ std::expected<void, ViscosityFailure> ApplyPressureCorrection(
           direction,
           blobs.direction,
           arrays.candidate_velocity,
+          ToCoupledVelocities(context),
           pressure::GivenTerms::kLeftOut,
           response,
           blobs.response
@@ -686,6 +946,7 @@ std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
             arrays.pressure_candidate,
             blobs.pressure,
             arrays.candidate_velocity,
+            ToCoupledVelocities(context),
             pressure::GivenTerms::kIncluded,
             arrays.imbalance,
             blobs.volume_error
@@ -700,6 +961,7 @@ std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
             arrays.pressure_candidate,
             blobs.pressure,
             arrays.candidate_velocity,
+            ToCoupledVelocities(context),
             settings.pressure_acceptance,
             *context.pressure_buffers
         );
@@ -782,6 +1044,9 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
   context.pressure_buffers = inputs.pressure_buffers;
   context.buffers = &buffers;
   context.grid = inputs.rate_point_inputs.grid;
+  context.near_faces = inputs.rate_point_inputs.material_faces;
+  context.blocking_faces = inputs.blocking_material_faces;
+  context.free_solid_count = static_cast<std::uint32_t>(inputs.rate_point_inputs.free_solids.size());
   context.block_count = context.grid->counts().cell_blocks;
   context.face_place_count = context.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
   context.cell_place_count = context.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
@@ -805,11 +1070,18 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
   if (!inertia_found.has_value()) {
     return std::unexpected(inertia_found.error());
   }
+  // The face inertia and the free solids' motion before pressure have one source, the equations (and their buffers'
+  // face_inertia): the rate points are built with them.
   RatePointInputs rate_point_inputs = inputs.rate_point_inputs;
   rate_point_inputs.face_inertia = &arrays.face_inertia;
+  rate_point_inputs.free_solid_motion_before_pressure = context.equations->free_solid_motion_before_pressure;
   const std::expected<void, ViscosityFailure> built = BuildRatePoints(rate_point_inputs, buffers);
   if (!built.has_value()) {
     return std::unexpected(built.error());
+  }
+  const std::expected<void, ViscosityFailure> one_source = CheckBlockingFacesHaveOneSource(context);
+  if (!one_source.has_value()) {
+    return std::unexpected(one_source.error());
   }
 
   // Steps 3 and 4: the diagonals and the base momentum.
@@ -832,8 +1104,13 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
 
   // Step 8: the power lost at the accepted velocity, and the offset of the accepted pressure. Both can fail, so both
   // come before the first output is written.
+  const std::span<const double> near_face_velocity(arrays.material_face_velocity.data(), context.near_faces.size());
+  const std::span<const double> free_solid_motion(
+      arrays.free_solid_motion.data(),
+      context.free_solid_count * kMotionValues
+  );
   const std::expected<double, ViscosityFailure> power_lost =
-      ComputePowerLostToViscosity(buffers, arrays.candidate_velocity);
+      ComputePowerLostToViscosity(buffers, arrays.candidate_velocity, near_face_velocity, free_solid_motion);
   if (!power_lost.has_value()) {
     return std::unexpected(power_lost.error());
   }
@@ -863,6 +1140,20 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
   }
   if (on_output_array_written && context.blobs->count > 0) {
     on_output_array_written(3);
+  }
+  // The coupling values of the accepted velocity: entry k of the blocking faces' velocity is the solved w of the near
+  // face that points at k (not the elimination of pressure::ComputeBlockingMaterialVelocities), then each near face's
+  // w and each free solid's motion.
+  GatherBlockingVelocities(
+      context,
+      arrays.material_face_velocity.data(),
+      outputs.blocking_material_velocity_after_pressure.data()
+  );
+  for (std::size_t near_face = 0; near_face < near_face_velocity.size(); ++near_face) {
+    extra.material_face_velocity_after_solve[near_face] = near_face_velocity[near_face];
+  }
+  for (std::size_t value = 0; value < free_solid_motion.size(); ++value) {
+    extra.free_solid_motion[value] = free_solid_motion[value];
   }
   outputs.step_try = context.equations->step_try;
   ViscosityResult result;

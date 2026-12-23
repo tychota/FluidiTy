@@ -1,0 +1,660 @@
+#include "fluidity/viscosity/solve_viscosity_and_pressure.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "fluidity/base/axis.h"
+#include "fluidity/base/run_on.h"
+#include "fluidity/grid/grid_ids.h"
+#include "fluidity/grid/grid_tables.h"
+#include "fluidity/grid/grid_values.h"
+#include "fluidity/pressure/coupled_solve_pieces.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_equations.h"
+#include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/viscosity/testing/coupled_terms_reference.h"
+#include "fluidity/viscosity/testing/rate_point_fixture.h"
+#include "fluidity/viscosity/testing/viscosity_scenes.h"
+#include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
+
+namespace fluidity::viscosity {
+namespace {
+
+// NOLINTBEGIN(readability-function-cognitive-complexity): a test expands one branch for each EXPECT_ macro.
+
+using testing::BuildHeldBuffers;
+using testing::BuildHeldSolvedArrays;
+using testing::BuildRatePointFixture;
+using testing::HeldBufferLimits;
+using testing::HeldSolvedArrays;
+using testing::RatePointFixture;
+
+constexpr double kViscosity = 50;  // Pa s, the coupled terms scene's.
+constexpr double kSentinel = 7.0;  // What the outputs hold before a call: no solve writes it.
+constexpr std::uint64_t kStaleMark = 99;  // A mark left by an earlier call.
+
+// The limits of the comparison with the dense reference, as the coupled blob test derives them: the outer loop stops
+// when pressure's check accepts, 1e-11 1/s of each equation's filled volume, and the inner solve at 1e-12 of its
+// largest momentum entry.
+constexpr double kAcceptanceRate = 1e-11;  // 1/s.
+constexpr double kInnerTolerance = 1e-12;
+constexpr double kLimitRelative = 1e-8;
+
+ViscositySettings BuildTightSettings() {
+  ViscositySettings settings;
+  settings.pressure_acceptance.max_volume_error_rate = kAcceptanceRate;
+  settings.velocity_solve.tolerance = kInnerTolerance;
+  return settings;
+}
+
+// The full coupled scene: the sealed gas blob, the near material face between cells 1 and 3, and the free plate.
+testing::CoupledTermsSceneSettings BuildFullSceneSettings() {
+  return {};
+}
+
+// A scene, its fixture and the arrays of a joint solve. Held by a unique_ptr: the arrays point into it.
+struct SolidsRun {
+  std::unique_ptr<RatePointFixture> fixture;
+  std::unique_ptr<HeldSolvedArrays> solved;
+};
+
+std::unique_ptr<SolidsRun> BuildSolidsRun(const testing::CoupledTermsSceneSettings& settings) {
+  auto run = std::make_unique<SolidsRun>();
+  run->fixture = BuildRatePointFixture(settings);
+  if (run->fixture == nullptr) {
+    ADD_FAILURE() << "the scene did not build";
+    return nullptr;
+  }
+  testing::ApplyLiquidViscosity(*run->fixture, kViscosity);
+  run->solved = BuildHeldSolvedArrays(*run->fixture);
+  if (run->solved == nullptr) {
+    ADD_FAILURE() << "the solved arrays did not build";
+    return nullptr;
+  }
+  return run;
+}
+
+std::expected<ViscosityResult, ViscosityFailure>
+SolveSolidsRun(SolidsRun& run, const ViscositySettings& settings, const std::atomic<bool>* cancel_requested = nullptr) {
+  return SolveViscosityAndPressure(
+      run.fixture->ToViscosityInputs(),
+      settings,
+      cancel_requested,
+      run.fixture->buffers(),
+      run.solved->arrays,
+      run.solved->extra
+  );
+}
+
+void PrintCounts(const char* name, const ViscosityResult& result) {
+  std::cout << name << ": " << result.pressure_iteration_count << " outer, " << result.velocity_solve_count
+            << " inner solves, " << result.velocity_iteration_count << " inner iterations\n";
+}
+
+// The axis and the high cell (by number) of each of the scene's 12 liquid faces, in the unknown order of the dense
+// reference: 0-1, 0-2, 0-4, 2-3, 1-5, 2-6, 3-7, 4-5, 4-6, 5-7, 6-7 and the face between cells 1 and 3, the near face.
+struct LiquidFace {
+  Axis axis = Axis::kX;
+  int high_cell_number = 0;
+};
+
+constexpr std::array<LiquidFace, 12> kLiquidFaces = {
+    LiquidFace{.axis = Axis::kX, .high_cell_number = 1},
+    LiquidFace{.axis = Axis::kY, .high_cell_number = 2},
+    LiquidFace{.axis = Axis::kZ, .high_cell_number = 4},
+    LiquidFace{.axis = Axis::kX, .high_cell_number = 3},
+    LiquidFace{.axis = Axis::kZ, .high_cell_number = 5},
+    LiquidFace{.axis = Axis::kZ, .high_cell_number = 6},
+    LiquidFace{.axis = Axis::kZ, .high_cell_number = 7},
+    LiquidFace{.axis = Axis::kX, .high_cell_number = 5},
+    LiquidFace{.axis = Axis::kY, .high_cell_number = 6},
+    LiquidFace{.axis = Axis::kY, .high_cell_number = 7},
+    LiquidFace{.axis = Axis::kX, .high_cell_number = 7},
+    LiquidFace{.axis = Axis::kY, .high_cell_number = 3},
+};
+constexpr std::size_t kInteriorFaces = 11;  // The liquid faces before the near face.
+
+grid::CellCoord ToCoord(int cell_number) {
+  return {.x = cell_number % 2, .y = (cell_number / 2) % 2, .z = cell_number / 4};
+}
+
+grid::FacePlaceIndex FindLiquidFacePlace(const RatePointFixture& fixture, std::size_t index) {
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  return grid::FindFacePlace(
+      tables,
+      grid::ToFacePieceId(kLiquidFaces[index].axis, grid::SizeLevel{0}, ToCoord(kLiquidFaces[index].high_cell_number))
+  );
+}
+
+grid::CellPlaceIndex FindCellPlaceOf(const RatePointFixture& fixture, int cell_number) {
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  return grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, ToCoord(cell_number)));
+}
+
+double FindLargestAbsolute(std::span<const double> values) {
+  double largest = 0;
+  for (const double value : values) {
+    largest = std::max(largest, std::abs(value));
+  }
+  return largest;
+}
+
+std::uint64_t ToBits(double value) {
+  return std::bit_cast<std::uint64_t>(value);
+}
+
+// One joint step of the full scene is the dense reference's step, against both routes of the dense solve: the 11 liquid
+// face velocities, the near face's w, the plate's six numbers, the 7 cell pressures and the blob pressure.
+TEST(SolveViscosityAndPressureWithSolids, FullSceneOneStep_IsTheDenseReferencesStep) {
+  const std::unique_ptr<SolidsRun> run = BuildSolidsRun(BuildFullSceneSettings());
+  ASSERT_NE(run, nullptr);
+  ASSERT_EQ(run->fixture->scene->equations.blocking_material_face_count, 1U);
+  ASSERT_EQ(run->fixture->scene->material_faces.size(), 1U);
+  ASSERT_EQ(run->fixture->scene->free_solids.size(), 1U);
+  const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});
+  const std::optional<DenseStepResult> dense = SolveStepThroughPressure(reference);
+  const std::optional<DenseStepResult> dense_saddle = SolveStepThroughSaddlePoint(reference);
+  ASSERT_TRUE(dense.has_value());
+  ASSERT_TRUE(dense_saddle.has_value());
+
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveSolidsRun(*run, BuildTightSettings());
+  ASSERT_TRUE(result.has_value()) << "error " << static_cast<int>(result.error().error);
+  PrintCounts("full scene, one step", *result);
+  EXPECT_EQ(run->solved->arrays.step_try, run->fixture->scene->equations.step_try);
+
+  const pressure::SolvedArrays& outputs = run->solved->arrays;
+  const std::span<const double> dense_faces(dense->velocity.data(), kInteriorFaces);
+  const double velocity_scale = FindLargestAbsolute(dense_faces);
+  double largest_velocity_difference = 0;
+  for (std::size_t unknown = 0; unknown < kInteriorFaces; ++unknown) {
+    const grid::FacePlaceIndex face = FindLiquidFacePlace(*run->fixture, unknown);
+    ASSERT_NE(face.value, grid::kNoIndex);
+    const double built = outputs.velocity_after_pressure->data()[face.value];
+    largest_velocity_difference = std::max(largest_velocity_difference, std::abs(built - dense->velocity[unknown]));
+    EXPECT_NEAR(built, dense->velocity[unknown], kLimitRelative * velocity_scale) << reference.unknown_names[unknown];
+    EXPECT_NEAR(built, dense_saddle->velocity[unknown], kLimitRelative * velocity_scale)
+        << reference.unknown_names[unknown];
+  }
+  // The near face's w, in the coupling span and in the blocking face's entry.
+  const double dense_near_face_velocity = dense->velocity[kUnknownNearFace];
+  ASSERT_EQ(run->solved->extra.material_face_velocity_after_solve.size(), 1U);
+  const double near_face_velocity = run->solved->extra.material_face_velocity_after_solve[0];
+  EXPECT_NEAR(near_face_velocity, dense_near_face_velocity, kLimitRelative * velocity_scale);
+  EXPECT_EQ(ToBits(outputs.blocking_material_velocity_after_pressure[0]), ToBits(near_face_velocity));
+  // The plate's motion.
+  ASSERT_EQ(run->solved->extra.free_solid_motion.size(), 6U);
+  const std::span<const double> dense_motion(dense->velocity.data() + kUnknownSolidMotion, 6);
+  const double motion_scale = FindLargestAbsolute(dense_motion);
+  double largest_motion_difference = 0;
+  for (std::size_t value = 0; value < 6; ++value) {
+    const double built = run->solved->extra.free_solid_motion[value];
+    largest_motion_difference = std::max(largest_motion_difference, std::abs(built - dense_motion[value]));
+    EXPECT_NEAR(built, dense_motion[value], kLimitRelative * motion_scale) << "motion " << value;
+  }
+  // The pressures.
+  const double pressure_scale = FindLargestAbsolute(dense->pressure);
+  double largest_pressure_difference = 0;
+  for (int cell_number = 1; cell_number < 8; ++cell_number) {
+    const grid::CellPlaceIndex cell = FindCellPlaceOf(*run->fixture, cell_number);
+    ASSERT_NE(cell.value, grid::kNoIndex);
+    const double built = outputs.pressure->data()[cell.value];
+    const double expected = dense->pressure[static_cast<std::size_t>(cell_number - 1)];
+    largest_pressure_difference = std::max(largest_pressure_difference, std::abs(built - expected));
+    EXPECT_NEAR(built, expected, kLimitRelative * pressure_scale) << "cell " << cell_number;
+  }
+  ASSERT_EQ(outputs.sealed_gas_pressure.size(), 1U);
+  EXPECT_NEAR(outputs.sealed_gas_pressure[0], dense->pressure[kPressureBlob], kLimitRelative * pressure_scale);
+  EXPECT_NEAR(outputs.sealed_gas_pressure[0], dense_saddle->pressure[kPressureBlob], kLimitRelative * pressure_scale);
+  std::cout << "full scene: largest velocity difference " << largest_velocity_difference << " m/s (dense scale "
+            << velocity_scale << "), near face w " << near_face_velocity << " (dense " << dense_near_face_velocity
+            << "), largest motion difference " << largest_motion_difference << " (dense scale " << motion_scale
+            << "), largest pressure difference " << largest_pressure_difference << " Pa (dense scale " << pressure_scale
+            << ")\n";
+}
+
+// Every output array holds the sentinel, and the mark is stale, as a caller's arrays do before a call.
+void ApplySentinels(SolidsRun& run) {
+  pressure::SolvedArrays& outputs = run.solved->arrays;
+  const std::size_t cell_places = std::size_t{outputs.pressure->block_count()} * grid::kCellPlacesPerBlock;
+  const std::size_t face_places =
+      std::size_t{outputs.velocity_after_pressure->block_count()} * grid::kFacePlacesPerBlock;
+  std::fill_n(outputs.pressure->data(), cell_places, kSentinel);
+  std::fill_n(outputs.velocity_after_pressure->data(), face_places, kSentinel);
+  std::ranges::fill(outputs.blocking_material_velocity_after_pressure, kSentinel);
+  std::ranges::fill(outputs.sealed_gas_pressure, kSentinel);
+  std::ranges::fill(run.solved->extra.material_face_velocity_after_solve, kSentinel);
+  std::ranges::fill(run.solved->extra.free_solid_motion, kSentinel);
+  outputs.step_try = kStaleMark;
+}
+
+// Whether every output array still holds the sentinel and the mark is 0 (the call failed and wrote nothing).
+void CheckOutputsAreUntouched(const SolidsRun& run) {
+  const pressure::SolvedArrays& outputs = run.solved->arrays;
+  EXPECT_EQ(outputs.step_try, 0U);
+  const std::size_t cell_places = std::size_t{outputs.pressure->block_count()} * grid::kCellPlacesPerBlock;
+  const std::size_t face_places =
+      std::size_t{outputs.velocity_after_pressure->block_count()} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < cell_places; ++place) {
+    ASSERT_EQ(outputs.pressure->data()[place], kSentinel) << "cell place " << place;
+  }
+  for (std::size_t place = 0; place < face_places; ++place) {
+    ASSERT_EQ(outputs.velocity_after_pressure->data()[place], kSentinel) << "face place " << place;
+  }
+  for (const double value : outputs.blocking_material_velocity_after_pressure) {
+    EXPECT_EQ(value, kSentinel);
+  }
+  for (const double value : outputs.sealed_gas_pressure) {
+    EXPECT_EQ(value, kSentinel);
+  }
+  for (const double value : run.solved->extra.material_face_velocity_after_solve) {
+    EXPECT_EQ(value, kSentinel);
+  }
+  for (const double value : run.solved->extra.free_solid_motion) {
+    EXPECT_EQ(value, kSentinel);
+  }
+}
+
+// A joint solve of `run` with the given inputs and the run's own arrays; the outputs must stay untouched when it fails.
+std::expected<ViscosityResult, ViscosityFailure> SolveWithInputs(SolidsRun& run, const ViscosityInputs& inputs) {
+  return SolveViscosityAndPressure(
+      inputs,
+      BuildTightSettings(),
+      nullptr,
+      run.fixture->buffers(),
+      run.solved->arrays,
+      run.solved->extra
+  );
+}
+
+// A blocking face whose face mass or velocity before pressure differs by one unit in the last place from its near
+// face's is not one source: kBadInput naming the near face's piece, with the near face's value and the blocking face's.
+TEST(SolveViscosityAndPressureWithSolids, BlockingFaceValuesDiffer_IsBadInput) {
+  const std::unique_ptr<SolidsRun> run = BuildSolidsRun(BuildFullSceneSettings());
+  ASSERT_NE(run, nullptr);
+  const std::vector<pressure::BlockingMaterialFace>& blocking_faces = run->fixture->scene->blocking_faces;
+  ASSERT_EQ(blocking_faces.size(), 1U);
+  const ViscousMaterialFace& near_face = run->fixture->scene->material_faces[0];
+  for (const bool is_mass_changed : {true, false}) {
+    std::vector<pressure::BlockingMaterialFace> changed = blocking_faces;
+    if (is_mass_changed) {
+      changed[0].face_mass = std::nextafter(changed[0].face_mass, 1e9);
+    } else {
+      changed[0].velocity_before_pressure = std::nextafter(changed[0].velocity_before_pressure, 1e9);
+    }
+    ViscosityInputs inputs = run->fixture->ToViscosityInputs();
+    inputs.blocking_material_faces = changed;
+    ApplySentinels(*run);
+    const std::expected<ViscosityResult, ViscosityFailure> result = SolveWithInputs(*run, inputs);
+    ASSERT_FALSE(result.has_value()) << "mass changed " << is_mass_changed;
+    EXPECT_EQ(result.error().error, ViscosityError::kBadInput);
+    EXPECT_EQ(result.error().face_piece_index.value, near_face.face_piece_index.value);
+    EXPECT_EQ(result.error().magnitude, is_mass_changed ? near_face.face_mass : near_face.velocity_before_pressure);
+    EXPECT_EQ(result.error().limit, is_mass_changed ? changed[0].face_mass : changed[0].velocity_before_pressure);
+    CheckOutputsAreUntouched(*run);
+  }
+  // The scene's own values are one source: the same call with the unchanged list solves.
+  ApplySentinels(*run);
+  EXPECT_TRUE(SolveWithInputs(*run, run->fixture->ToViscosityInputs()).has_value());
+}
+
+// A blocking face that no near face points at has no velocity unknown: kBadInput naming the blocking face's piece, with
+// its index. A near face that points at none leaves the rate points unbuilt (the closed piece joins no wet quarters),
+// so the scene's equations and list are given a second blocking face (the same piece, material set 1) that nothing
+// points at.
+TEST(SolveViscosityAndPressureWithSolids, BlockingFaceWithoutNearFace_IsBadInput) {
+  const std::unique_ptr<SolidsRun> run = BuildSolidsRun(BuildFullSceneSettings());
+  ASSERT_NE(run, nullptr);
+  std::vector<pressure::BlockingMaterialFace> blocking_faces = run->fixture->scene->blocking_faces;
+  ASSERT_EQ(blocking_faces.size(), 1U);
+  blocking_faces.push_back(blocking_faces[0]);
+  blocking_faces[1].material_set = 1;
+  pressure::PressureEquations two_faces = run->fixture->scene->equations;
+  two_faces.blocking_material_face_count = 2;
+  ViscosityInputs inputs = run->fixture->ToViscosityInputs();
+  inputs.pressure_equations = &two_faces;
+  inputs.blocking_material_faces = blocking_faces;
+  std::array<double, 2> two_velocities{};
+  run->solved->arrays.blocking_material_velocity_after_pressure = std::span<double>(two_velocities);
+  ApplySentinels(*run);
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveWithInputs(*run, inputs);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(result.error().face_piece_index.value, blocking_faces[1].face_piece_index.value);
+  EXPECT_EQ(result.error().magnitude, 1.0);
+  EXPECT_EQ(run->solved->arrays.step_try, 0U);
+  EXPECT_EQ(two_velocities[0], kSentinel);
+  EXPECT_EQ(two_velocities[1], kSentinel);
+}
+
+// A second near face on the same piece (material set 1), for the two checks that need two near faces. The buffers are
+// built again with room for both.
+struct TwoNearFacesRun {
+  std::unique_ptr<SolidsRun> run;
+  std::vector<ViscousMaterialFace> near_faces;
+  std::vector<double> material_face_velocity;  // The coupling span for two near faces.
+};
+
+TwoNearFacesRun BuildTwoNearFacesRun() {
+  TwoNearFacesRun two;
+  two.run = BuildSolidsRun(BuildFullSceneSettings());
+  if (two.run == nullptr) {
+    return two;
+  }
+  RatePointFixture& fixture = *two.run->fixture;
+  const testing::ViscousScene& scene = *fixture.scene;
+  HeldBufferLimits limits;
+  limits.max_solids = static_cast<std::uint32_t>(scene.solids.size());
+  limits.max_material_faces = 2;
+  limits.max_free_solids = static_cast<std::uint32_t>(scene.free_solids.size());
+  limits.max_sealed_gas_blobs = static_cast<std::uint32_t>(scene.sealed_gas_blobs.size());
+  std::optional<testing::HeldBuffers> buffers = BuildHeldBuffers(fixture.staggered_grid(), limits);
+  if (!buffers.has_value()) {
+    ADD_FAILURE() << "the buffers did not build";
+    two.run = nullptr;
+    return two;
+  }
+  fixture.held_buffers.buffers.reset();
+  fixture.held_buffers = std::move(*buffers);
+  two.near_faces = scene.material_faces;
+  ViscousMaterialFace second = two.near_faces[0];
+  second.material_set = 1;
+  two.near_faces.push_back(second);
+  two.material_face_velocity.assign(2, kSentinel);
+  two.run->solved->extra.material_face_velocity_after_solve = std::span<double>(two.material_face_velocity);
+  return two;
+}
+
+// Two near faces that point at one blocking face are not one source: kBadInput naming the second one's piece, with the
+// blocking face's index.
+TEST(SolveViscosityAndPressureWithSolids, TwoNearFacesPointAtOne_IsBadInput) {
+  TwoNearFacesRun two = BuildTwoNearFacesRun();
+  ASSERT_NE(two.run, nullptr);
+  ViscosityInputs inputs = two.run->fixture->ToViscosityInputs();
+  inputs.rate_point_inputs.material_faces = two.near_faces;
+  ApplySentinels(*two.run);
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveWithInputs(*two.run, inputs);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(result.error().face_piece_index.value, two.near_faces[1].face_piece_index.value);
+  EXPECT_EQ(result.error().magnitude, 0.0);
+  EXPECT_EQ(result.error().limit, 0.0);
+  EXPECT_EQ(two.run->solved->arrays.step_try, 0U);
+  for (const double value : two.material_face_velocity) {
+    EXPECT_EQ(value, kSentinel);
+  }
+  // The second near face pointing at the blocking face after the last one is the first rejected: when it points at a
+  // blocking face beyond the list instead, the index is named with the size of the list.
+  two.near_faces[1].blocking_face_index = 1;
+  inputs.rate_point_inputs.material_faces = two.near_faces;
+  const std::expected<ViscosityResult, ViscosityFailure> beyond = SolveWithInputs(*two.run, inputs);
+  ASSERT_FALSE(beyond.has_value());
+  EXPECT_EQ(beyond.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(beyond.error().magnitude, 1.0);
+  EXPECT_EQ(beyond.error().limit, 1.0);
+}
+
+// Entry k of blocking_material_velocity_after_pressure is the solved w of the near face that points at k, to the bit
+// (and the same value as the coupling span's), and not what pressure's elimination of the face gives from the
+// accepted pressures. The scene's sealed gas blob is an equation of the solve and is accepted.
+TEST(SolveViscosityAndPressureWithSolids, BlockingVelocityIsSolvedMaterialFaceAndBlobEquationAccepted) {
+  const std::unique_ptr<SolidsRun> run = BuildSolidsRun(BuildFullSceneSettings());
+  ASSERT_NE(run, nullptr);
+  ASSERT_EQ(run->fixture->scene->equations.sealed_gas_blob_count, 1U);
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveSolidsRun(*run, BuildTightSettings());
+  ASSERT_TRUE(result.has_value()) << "error " << static_cast<int>(result.error().error);
+  const pressure::SolvedArrays& outputs = run->solved->arrays;
+  ASSERT_EQ(outputs.blocking_material_velocity_after_pressure.size(), 1U);
+  ASSERT_EQ(run->solved->extra.material_face_velocity_after_solve.size(), 1U);
+  const double solved_w = run->solved->extra.material_face_velocity_after_solve[0];
+  EXPECT_EQ(ToBits(outputs.blocking_material_velocity_after_pressure[0]), ToBits(solved_w));
+  std::array<double, 1> eliminated{};
+  ASSERT_TRUE(
+      pressure::ComputeBlockingMaterialVelocities(run->fixture->scene->equations, *outputs.pressure, eliminated)
+          .has_value()
+  );
+  std::cout << "near face: solved w " << solved_w << " m/s, pressure's elimination " << eliminated[0] << " m/s\n";
+  EXPECT_GT(std::abs(solved_w - eliminated[0]), 1e-4 * std::abs(solved_w));
+  EXPECT_TRUE(std::isfinite(outputs.sealed_gas_pressure[0]));
+  EXPECT_NE(outputs.sealed_gas_pressure[0], 0.0);
+  EXPECT_EQ(outputs.step_try, run->fixture->scene->equations.step_try);
+}
+
+// Two near faces on the piece between cells 1 and 3 (material sets 0 and 1), and two blocking faces on it that differ
+// in blocked area (0.004 and 0.002 m2) and agree in mass and velocity, so either near face can point at either. The
+// equations are built again with both blocking faces.
+struct SwappableFacesRun {
+  TwoNearFacesRun two;
+  std::array<double, 2> blocking_velocity{};
+};
+
+SwappableFacesRun BuildSwappableFacesRun() {
+  SwappableFacesRun swappable;
+  swappable.two = BuildTwoNearFacesRun();
+  if (swappable.two.run == nullptr) {
+    return swappable;
+  }
+  RatePointFixture& fixture = *swappable.two.run->fixture;
+  std::vector<pressure::BlockingMaterialFace>& blocking_faces = fixture.scene->blocking_faces;
+  blocking_faces.push_back(blocking_faces[0]);
+  blocking_faces[1].material_set = 1;
+  blocking_faces[1].blocked_area = 0.002;
+  blocking_faces[1].coverage_volume_rate = blocking_faces[1].blocked_area * blocking_faces[1].velocity_before_pressure;
+  if (!testing::ApplyStepStart(fixture, nullptr).has_value()) {
+    ADD_FAILURE() << "the equations did not build with two blocking faces";
+    swappable.two.run = nullptr;
+    return swappable;
+  }
+  swappable.two.run->solved->arrays.blocking_material_velocity_after_pressure =
+      std::span<double>(swappable.blocking_velocity);
+  return swappable;
+}
+
+// Entry k of the blocking faces' velocity is the w of the near face whose blocking_face_index is k, and not the w of
+// the near face with the same index in the list: with the first near face pointing at blocking face 1 and the second
+// at blocking face 0, the entries are the other way round from the order of the near faces. The two near faces solve
+// to different w, since each is pushed by the pressure over the area of the blocking face it points at.
+TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt_NotTheOneOfItsOwnIndex) {
+  std::array<std::array<double, 2>, 2> blocking_by_case{};
+  std::array<std::array<double, 2>, 2> near_by_case{};
+  for (const std::uint32_t first_points_at : {0U, 1U}) {
+    SwappableFacesRun swappable = BuildSwappableFacesRun();
+    ASSERT_NE(swappable.two.run, nullptr);
+    swappable.two.near_faces[0].blocking_face_index = first_points_at;
+    swappable.two.near_faces[1].blocking_face_index = 1U - first_points_at;
+    ViscosityInputs inputs = swappable.two.run->fixture->ToViscosityInputs();
+    inputs.rate_point_inputs.material_faces = swappable.two.near_faces;
+    ApplySentinels(*swappable.two.run);
+    std::ranges::fill(swappable.blocking_velocity, kSentinel);
+    const std::expected<ViscosityResult, ViscosityFailure> result = SolveWithInputs(*swappable.two.run, inputs);
+    ASSERT_TRUE(result.has_value()) << "error " << static_cast<int>(result.error().error);
+    for (std::size_t entry = 0; entry < 2; ++entry) {
+      blocking_by_case[first_points_at][entry] = swappable.blocking_velocity[entry];
+      near_by_case[first_points_at][entry] = swappable.two.material_face_velocity[entry];
+    }
+    std::cout << "near faces' w " << near_by_case[first_points_at][0] << ", " << near_by_case[first_points_at][1]
+              << "; first points at " << first_points_at << "\n";
+  }
+  for (std::size_t first_points_at = 0; first_points_at < 2; ++first_points_at) {
+    const std::array<double, 2>& near_w = near_by_case[first_points_at];
+    EXPECT_GT(std::abs(near_w[0] - near_w[1]), 1e-6 * std::abs(near_w[0]));
+    // The first near face points at blocking face `first_points_at`, the second at the other one.
+    EXPECT_EQ(ToBits(blocking_by_case[first_points_at][first_points_at]), ToBits(near_w[0]));
+    EXPECT_EQ(ToBits(blocking_by_case[first_points_at][1 - first_points_at]), ToBits(near_w[1]));
+  }
+}
+
+// A span that does not have the size the scene gives it is kBadInput and writes nothing: the blocking velocities
+// (one for each blocking face), the sealed gas pressures, the near faces' w (one for each near face) and the free
+// solids' motion (six for each).
+TEST(SolveViscosityAndPressureWithSolids, CouplingSpansWrongSize_IsBadInput) {
+  const std::unique_ptr<SolidsRun> run = BuildSolidsRun(BuildFullSceneSettings());
+  ASSERT_NE(run, nullptr);
+  std::array<double, 12> room{};
+  for (const std::size_t size : {std::size_t{0}, std::size_t{2}}) {
+    for (int which = 0; which < 3; ++which) {
+      ApplySentinels(*run);
+      std::ranges::fill(room, kSentinel);
+      pressure::SolvedArrays outputs = run->solved->arrays;
+      ViscousCouplingArrays extra = run->solved->extra;
+      if (which == 0) {
+        outputs.blocking_material_velocity_after_pressure = std::span<double>(room.data(), size);
+      } else if (which == 1) {
+        extra.material_face_velocity_after_solve = std::span<double>(room.data(), size);
+      } else {
+        extra.free_solid_motion = std::span<double>(room.data(), size == 0 ? 0 : 7);
+      }
+      const std::expected<ViscosityResult, ViscosityFailure> result = SolveViscosityAndPressure(
+          run->fixture->ToViscosityInputs(),
+          BuildTightSettings(),
+          nullptr,
+          run->fixture->buffers(),
+          outputs,
+          extra
+      );
+      ASSERT_FALSE(result.has_value()) << "span " << which << " size " << size;
+      EXPECT_EQ(result.error().error, ViscosityError::kBadInput);
+      EXPECT_EQ(outputs.step_try, 0U);
+      for (const double value : room) {
+        EXPECT_EQ(value, kSentinel);
+      }
+    }
+  }
+  // The sealed gas span of another size, as the blob scenes pin it.
+  ApplySentinels(*run);
+  pressure::SolvedArrays outputs = run->solved->arrays;
+  outputs.sealed_gas_pressure = std::span<double>(room.data(), 2);
+  EXPECT_FALSE(SolveViscosityAndPressure(
+                   run->fixture->ToViscosityInputs(),
+                   BuildTightSettings(),
+                   nullptr,
+                   run->fixture->buffers(),
+                   outputs,
+                   run->solved->extra
+  )
+                   .has_value());
+  // The call cleared the mark of its own copy of the arrays.
+  run->solved->arrays.step_try = outputs.step_try;
+  CheckOutputsAreUntouched(*run);
+}
+
+// The motion of the free solids before pressure has one source, the equations: a motion given to the rate points is
+// kBadInput, and so is a motion in the equations that is not six numbers for each free solid.
+TEST(SolveViscosityAndPressureWithSolids, MotionBeforePressureFromAnotherSource_IsBadInput) {
+  const std::unique_ptr<SolidsRun> run = BuildSolidsRun(BuildFullSceneSettings());
+  ASSERT_NE(run, nullptr);
+  ViscosityInputs inputs = run->fixture->ToViscosityInputs();
+  inputs.rate_point_inputs.free_solid_motion_before_pressure = run->fixture->scene->free_solid_motion_before_pressure;
+  ApplySentinels(*run);
+  const std::expected<ViscosityResult, ViscosityFailure> given = SolveWithInputs(*run, inputs);
+  ASSERT_FALSE(given.has_value());
+  EXPECT_EQ(given.error().error, ViscosityError::kBadInput);
+  CheckOutputsAreUntouched(*run);
+  // The equations' motion cut to five numbers.
+  pressure::PressureEquations cut = run->fixture->scene->equations;
+  cut.free_solid_motion_before_pressure = cut.free_solid_motion_before_pressure.first(5);
+  ViscosityInputs cut_inputs = run->fixture->ToViscosityInputs();
+  cut_inputs.pressure_equations = &cut;
+  const std::expected<ViscosityResult, ViscosityFailure> short_motion = SolveWithInputs(*run, cut_inputs);
+  ASSERT_FALSE(short_motion.has_value());
+  EXPECT_EQ(short_motion.error().error, ViscosityError::kBadInput);
+  CheckOutputsAreUntouched(*run);
+}
+
+// The flag set before the first inner solve: kCancelled, every output array as it was, the mark 0.
+TEST(SolveViscosityAndPressureWithSolids, CancelWithCoupling_AllOutputsUntouched) {
+  const std::unique_ptr<SolidsRun> run = BuildSolidsRun(BuildFullSceneSettings());
+  ASSERT_NE(run, nullptr);
+  ApplySentinels(*run);
+  const std::atomic<bool> cancel_requested{true};
+  const std::expected<ViscosityResult, ViscosityFailure> result =
+      SolveSolidsRun(*run, BuildTightSettings(), &cancel_requested);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, ViscosityError::kCancelled);
+  CheckOutputsAreUntouched(*run);
+}
+
+// Two calls on equal inputs give equal bits in every output, the coupling spans included.
+TEST(SolveViscosityAndPressureWithSolids, TwoCallsOnEqualInputs_GiveEqualBits) {
+  const std::unique_ptr<SolidsRun> first = BuildSolidsRun(BuildFullSceneSettings());
+  const std::unique_ptr<SolidsRun> second = BuildSolidsRun(BuildFullSceneSettings());
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_TRUE(SolveSolidsRun(*first, BuildTightSettings()).has_value());
+  ASSERT_TRUE(SolveSolidsRun(*second, BuildTightSettings()).has_value());
+  const pressure::SolvedArrays& first_outputs = first->solved->arrays;
+  const pressure::SolvedArrays& second_outputs = second->solved->arrays;
+  const std::size_t face_places =
+      std::size_t{first_outputs.velocity_after_pressure->block_count()} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_places; ++place) {
+    ASSERT_EQ(
+        ToBits(first_outputs.velocity_after_pressure->data()[place]),
+        ToBits(second_outputs.velocity_after_pressure->data()[place])
+    );
+  }
+  for (std::size_t value = 0; value < first->solved->extra.free_solid_motion.size(); ++value) {
+    EXPECT_EQ(
+        ToBits(first->solved->extra.free_solid_motion[value]),
+        ToBits(second->solved->extra.free_solid_motion[value])
+    );
+  }
+  EXPECT_EQ(
+      ToBits(first_outputs.blocking_material_velocity_after_pressure[0]),
+      ToBits(second_outputs.blocking_material_velocity_after_pressure[0])
+  );
+}
+
+// The motion of each free solid before pressure in step n + 1 is the motion step n solved, plus gravity x step duration
+// along -z on its velocity, and not the scene's own motion.
+TEST(RunViscousSceneSteps, FreeSolidMotion_IsLastMotionPlusGravityDt) {
+  constexpr double kGravity = 9.81;  // m/s2, along -z.
+  const std::unique_ptr<SolidsRun> one_step = BuildSolidsRun(BuildFullSceneSettings());
+  const std::unique_ptr<SolidsRun> two_steps = BuildSolidsRun(BuildFullSceneSettings());
+  ASSERT_NE(one_step, nullptr);
+  ASSERT_NE(two_steps, nullptr);
+  one_step->fixture->scene->gravity = kGravity;
+  two_steps->fixture->scene->gravity = kGravity;
+  const std::vector<double> own_motion = two_steps->fixture->scene->free_solid_motion_before_pressure;
+  const double step_duration = one_step->fixture->scene->step_duration;
+  ASSERT_TRUE(
+      testing::RunViscousSceneSteps(*one_step->fixture, *one_step->solved, 1, BuildTightSettings()).has_value()
+  );
+  const std::vector<double> motion_after_one = one_step->solved->free_solid_motion;
+  ASSERT_EQ(motion_after_one.size(), 6U);
+  ASSERT_TRUE(
+      testing::RunViscousSceneSteps(*two_steps->fixture, *two_steps->solved, 2, BuildTightSettings()).has_value()
+  );
+  const std::vector<double>& second_step_motion = two_steps->fixture->scene->free_solid_motion_before_pressure;
+  ASSERT_EQ(second_step_motion.size(), 6U);
+  for (std::size_t value = 0; value < 6; ++value) {
+    const double expected = motion_after_one[value] + (value == 2 ? -kGravity * step_duration : 0.0);
+    EXPECT_EQ(ToBits(second_step_motion[value]), ToBits(expected)) << "value " << value;
+  }
+  EXPECT_NE(ToBits(second_step_motion[0]), ToBits(own_motion[0]));
+  // The equations of step 2 hold that motion.
+  const pressure::PressureEquations& equations = two_steps->fixture->scene->equations;
+  ASSERT_EQ(equations.free_solid_motion_before_pressure.size(), 6U);
+  EXPECT_EQ(ToBits(equations.free_solid_motion_before_pressure[2]), ToBits(second_step_motion[2]));
+  // The carry fails when it does not hold six numbers for each free solid.
+  const std::array<double, 5> short_motion{};
+  EXPECT_FALSE(testing::ApplyStepStart(*two_steps->fixture, nullptr, {}, short_motion).has_value());
+}
+
+// NOLINTEND(readability-function-cognitive-complexity)
+
+}  // namespace
+}  // namespace fluidity::viscosity

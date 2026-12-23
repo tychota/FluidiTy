@@ -416,25 +416,6 @@ TEST(SolveViscosityAndPressureWithBlob, SealedGasPressureSpanOfAnotherSize_IsBad
   }
 }
 
-// A blocking-material face (with its blob) and a free solid stay kBadInput until the rate points hold them.
-TEST(SolveViscosityAndPressureWithBlob, BlockingFaceOrFreeSolid_IsStillBadInput) {
-  testing::CoupledTermsSceneSettings with_material = BuildBlobSceneSettings();
-  with_material.has_near_material_face = true;
-  testing::CoupledTermsSceneSettings with_free_solid = BuildBlobSceneSettings();
-  with_free_solid.has_free_solid = true;
-  for (const testing::CoupledTermsSceneSettings& settings : {with_material, with_free_solid}) {
-    const std::unique_ptr<BlobRun> run = BuildBlobRun(settings);
-    ASSERT_NE(run, nullptr);
-    run->solved->arrays.sealed_gas_pressure[0] = kSentinel;
-    run->solved->arrays.step_try = kStaleMark;
-    const std::expected<ViscosityResult, ViscosityFailure> result = SolveBlobRun(*run, BuildTightSettings());
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error().error, ViscosityError::kBadInput);
-    EXPECT_EQ(run->solved->arrays.sealed_gas_pressure[0], kSentinel);
-    EXPECT_EQ(run->solved->arrays.step_try, 0U);
-  }
-}
-
 // NOLINTEND(readability-function-cognitive-complexity)
 
 }  // namespace

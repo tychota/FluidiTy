@@ -29,7 +29,6 @@
 #include "fluidity/viscosity/velocity_solve.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
-#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -228,12 +227,13 @@ TEST(SolveViscosityAndPressure, BlockingFacesSpanWrongSize_IsBadInput) {
   EXPECT_TRUE(IsEveryOutputTheSentinel(*run));
 }
 
-TEST(SolveViscosityAndPressure, EquationsWithACoupledTerm_AreBadInput) {
+TEST(SolveViscosityAndPressure, EquationsThatDisagreeWithTheRecords_AreBadInput) {
   const std::unique_ptr<JointRun> run = BuildChannelRun();
   ASSERT_NE(run, nullptr);
-  // Copies of the channel's equations that hold one coupled term the rate points do not hold yet: a blocking-material
-  // face, a free solid push, the motion of a free solid before pressure. (A sealed gas blob is accepted: see
-  // solve_viscosity_and_pressure.coupled.test.cc.)
+  // Copies of the channel's equations that hold one coupled term the channel's inputs do not hold: a blocking-material
+  // face with no entry in the blocking faces' span, a free solid push for a solid the rate points do not have, the
+  // motion of a free solid before pressure that is not six numbers for each of their free solids. (The scenes with
+  // such terms in the inputs are in solve_viscosity_and_pressure.solids.test.cc.)
   const std::array<pressure::FreeSolidPush, 1> one_push{};
   const std::array<double, 1> one_motion{};
   pressure::PressureEquations with_blocking_face = run->fixture->scene->equations;
@@ -250,54 +250,6 @@ TEST(SolveViscosityAndPressure, EquationsWithACoupledTerm_AreBadInput) {
         SolveViscosityAndPressure(inputs, kDefaultSettings, nullptr, run->fixture->buffers(), run->solved->arrays);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error().error, ViscosityError::kBadInput);
-    EXPECT_EQ(run->solved->arrays.step_try, 0U);
-    EXPECT_TRUE(IsEveryOutputTheSentinel(*run));
-  }
-}
-
-TEST(SolveViscosityAndPressure, SolidRecordsInTheRatePointInputs_AreBadInput) {
-  const std::unique_ptr<JointRun> run = BuildChannelRun();
-  ASSERT_NE(run, nullptr);
-  const ViscousMaterialFace material_face = {
-      .face_piece_index = {.value = 0},
-      .material_set = 0,
-      .face_mass = 1.0,
-      .velocity_before_pressure = 0.0,
-      .blocking_face_index = kNoBlockingFace,
-  };
-  // The channel's solid at entry 1 sticks (slip length 0), as a free solid must; entry 0 slips freely.
-  const FreeSolidForViscousSolve free_solid = {
-      .mass = 1.0,
-      .inertia_at_start = {.xx = 1, .xy = 0, .xz = 0, .yx = 0, .yy = 1, .yz = 0, .zx = 0, .zy = 0, .zz = 1},
-      .origin_at_start = {.x = 0, .y = 0, .z = 0},
-      .solid_entry = 1,
-  };
-  const std::array<ViscousMaterialFace, 1> one_material_face = {material_face};
-  const std::array<FreeSolidForViscousSolve, 1> one_free_solid = {free_solid};
-  const std::array<double, 6> one_motion{};
-  // Case 0: material faces, which BuildRatePoints accepts alone. Case 1: one free solid with its 6 motion values and
-  // no material face, which BuildRatePoints accepts, so only the joint solve's own check rejects it. The motion's size
-  // is tied to the free solid count (BuildRatePoints rejects a free solid without its motion and motion without a free
-  // solid), so no input BuildRatePoints accepts holds one of those two terms without the other: dropping either term
-  // alone cannot be told from the full check, and case 1 fails only when both are dropped. Cases 2 and 3 are the
-  // halves of the pair, which stay kBadInput whichever check fires.
-  for (int held = 0; held < 4; ++held) {
-    ViscosityInputs inputs = run->fixture->ToViscosityInputs();
-    if (held == 0) {
-      inputs.rate_point_inputs.material_faces = one_material_face;
-    } else if (held == 1) {
-      inputs.rate_point_inputs.free_solids = one_free_solid;
-      inputs.rate_point_inputs.free_solid_motion_before_pressure = one_motion;
-    } else if (held == 2) {
-      inputs.rate_point_inputs.free_solids = one_free_solid;
-    } else {
-      inputs.rate_point_inputs.free_solid_motion_before_pressure = one_motion;
-    }
-    ApplySentinels(*run);
-    const std::expected<ViscosityResult, ViscosityFailure> result =
-        SolveViscosityAndPressure(inputs, kDefaultSettings, nullptr, run->fixture->buffers(), run->solved->arrays);
-    ASSERT_FALSE(result.has_value()) << "span " << held;
-    EXPECT_EQ(result.error().error, ViscosityError::kBadInput) << "span " << held;
     EXPECT_EQ(run->solved->arrays.step_try, 0U);
     EXPECT_TRUE(IsEveryOutputTheSentinel(*run));
   }

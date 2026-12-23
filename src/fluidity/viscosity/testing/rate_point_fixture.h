@@ -137,15 +137,13 @@ struct RatePointFixture {
     return *scene->pressure_scene->held.buffers;
   }
 
-  // The inputs of the joint solve over the whole grid: the rate point inputs with no face inertia (the solve computes
-  // it), the scene's equations and the buffers that built them, and the scene's blocking-material faces.
+  // The inputs of the joint solve over the whole grid: the rate point inputs with no face inertia and no motion of the
+  // free solids before pressure (the solve takes both from the equations), with the scene's near faces and free
+  // solids, the scene's equations and the buffers that built them, and the scene's blocking-material faces.
   [[nodiscard]] ViscosityInputs ToViscosityInputs() const {
     ViscosityInputs viscosity_inputs;
     viscosity_inputs.rate_point_inputs = inputs();
     viscosity_inputs.rate_point_inputs.face_inertia = nullptr;
-    // The joint solve does not take the near faces and free solids yet: it keeps its kBadInput on them.
-    viscosity_inputs.rate_point_inputs.material_faces = {};
-    viscosity_inputs.rate_point_inputs.free_solids = {};
     viscosity_inputs.rate_point_inputs.free_solid_motion_before_pressure = {};
     viscosity_inputs.pressure_equations = &scene->equations;
     viscosity_inputs.pressure_buffers = &pressure_buffers();
@@ -196,7 +194,11 @@ struct HeldSolvedArrays {
   std::optional<pressure::HeldCellValues<double>> pressure;
   std::optional<pressure::HeldFaceValues<double>> velocity_after_pressure;
   std::vector<double> sealed_gas_pressure;  // Pa above the atmosphere, one for each sealed gas blob of the scene.
+  std::vector<double> blocking_material_velocity;  // m/s, one for each blocking-material face of the scene.
+  std::vector<double> material_face_velocity;  // m/s, one for each near material face of the scene.
+  std::vector<double> free_solid_motion;  // V then Omega, 6 for each free solid of the scene.
   pressure::SolvedArrays arrays;
+  ViscousCouplingArrays extra;  // The two coupling spans over the vectors above.
 };
 
 // Builds the arrays of one joint solve for `staggered_grid`, every value 0 and the mark 0, with room for the
@@ -204,6 +206,11 @@ struct HeldSolvedArrays {
 // when a piece does not build.
 std::unique_ptr<HeldSolvedArrays>
 BuildHeldSolvedArrays(const grid::StaggeredGrid& staggered_grid, std::size_t sealed_gas_blob_count = 0);
+
+// As above, with room for what the scene of `fixture` gives: its sealed gas blobs, blocking-material faces, near
+// material faces and free solids (arrays.blocking_material_velocity_after_pressure and extra are spans over the held
+// vectors). Null when a piece does not build.
+std::unique_ptr<HeldSolvedArrays> BuildHeldSolvedArrays(const RatePointFixture& fixture);
 
 // Gives the liquid of `fixture` the viscosity `viscosity` (Pa s): its one ingredient, and the scene's viscosity of
 // every cell that holds liquid. For the scenes of one liquid; BuildRatePointFixture gives 1 Pa s.
@@ -216,21 +223,26 @@ void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity);
 // faces, the sealed gas blobs and the motion of the free solids before pressure. The blobs are carried: the carried
 // pressure of blob j becomes `last_sealed_gas_pressure[j]` (the q the step before solved; empty: the blob's own value),
 // and the gas volume and the heat and boundary rates stay as the scene built them (it holds the geometry of its first
-// step).
+// step). The free solids are carried: the motion of free solid s before pressure becomes `last_free_solid_motion[6 s
+// .. 6 s + 5]` (the motion the step before solved) plus gravity x step duration along -z on its velocity (empty: the
+// scene's own motion, unchanged). The near material faces keep the velocity the scene gave them.
 //
 // Requires: `last_velocity`, when given, is bound to the fixture's grid.
 // Fails: kBadInput when `last_sealed_gas_pressure` is not empty and does not hold one value for each sealed gas blob of
-//   the scene (nothing is changed); else the failure of BuildPressureEquations, as a ViscosityFailure.
+//   the scene, or `last_free_solid_motion` is not empty and does not hold six values for each free solid (nothing is
+//   changed); else the failure of BuildPressureEquations, as a ViscosityFailure.
 std::expected<void, ViscosityFailure> ApplyStepStart(
     RatePointFixture& fixture,
     const grid::FaceValues<double>* last_velocity,
-    std::span<const double> last_sealed_gas_pressure = {}
+    std::span<const double> last_sealed_gas_pressure = {},
+    std::span<const double> last_free_solid_motion = {}
 );
 
 // Runs `step_count` steps of the held scene: ApplyStepStart (with the velocity after pressure and the sealed gas
 // pressure of the step before, none at the first), then SolveViscosityAndPressure into `solved`. The velocity after
-// pressure and the sealed gas pressure of the last step stay in `solved`, which holds one value for each sealed gas
-// blob of the scene. Gives the result of each step, or the failure of the first step that fails.
+// pressure, the sealed gas pressure and the free solids' motion of the last step stay in `solved`, which holds room
+// for what the scene gives (BuildHeldSolvedArrays of the fixture). Gives the result of each step, or the failure of the
+// first step that fails.
 std::expected<std::vector<ViscosityResult>, ViscosityFailure> RunViscousSceneSteps(
     RatePointFixture& fixture,
     HeldSolvedArrays& solved,

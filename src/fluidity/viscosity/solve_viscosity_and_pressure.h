@@ -23,8 +23,16 @@
 //     ones, and both are divided by the same norm, as main does (its viscous pressure solve, a GCR loop), so the pair
 //     stays one pair and the pressure goes down by (volume error . response) times the direction. The design text of
 //     step 11 does not say it; the paper does.
-//   - The equations may hold sealed gas blobs but no blocking-material face and no free solid yet: the rate points hold
-//     none of those two, so such equations are kBadInput until the coupled terms are built.
+//   - The velocity unknowns are the face velocities u, the velocities w of the near material faces and the motions xi
+//     (V, Omega) of the free solids, all of them unknowns of the inner solve (viscosity/velocity_solve.h). A blocking
+//     material face of the equations is never eliminated: the w of the near face that points at it (its
+//     blocking_face_index) is the velocity that pressure's pieces take as given for it, and the pressure pushes that
+//     near face with dt A_k (p_low - p_high) (pressure::ComputeCoupledPush) and no other. A free solid's push of the
+//     pressure goes to its six momentum entries the same way, and its xi to the cells that its pushes touch. The face
+//     inertia and the motion of the free solids before pressure are read from the equations only (the solve gives
+//     them to the rate points itself), and the blocking faces from ViscosityInputs::blocking_material_faces.
+//   - The outer diagonal gives each blocking face's own weight g_k x (face mass over the diagonal of its near face)
+//     and leaves the free solids out, as design 06 states it.
 //   - A sealed gas blob is an unknown q_j of the outer loop, as design 06 decision 13 has it, and not eliminated as in
 //     pressure::SolvePressure. It stands where a cell's pressure stands, through the forms of pressure's pieces that
 //     take a buffer of blob values: the diagonal of step 3, the start of step 5, the push of steps 4 and 6, the volume
@@ -35,6 +43,9 @@
 //     array builds the rate points, gives the pressure diagonal its connection scale and is read by the passes and by
 //     every velocity solve; the caller cannot give another (ViscosityInputs::rate_point_inputs.face_inertia is
 //     kBadInput).
+//   - The working vectors of the near faces and the free solids are arrays of the buffers that hold room for the
+//     limits of the run (one value for each possible near face, six for each possible free solid), so the inner solve
+//     reads the first values of each (SolveVelocity takes an array at least as long as its records need).
 //   - A velocity that no solve writes is the velocity before pressure: the buffers' candidate_velocity starts as a copy
 //     of it, and the inner solve keeps the bytes of a given face.
 //
@@ -42,6 +53,10 @@
 //   outer iteration   one correction of the pressure: the candidate's volume error is above the limit, so one direction
 //                     is solved for and the pressure moves. The count of an accepted call is the number of corrections.
 //   candidate         the velocity and the pressure that the outer loop is trying
+//   near face         a near material face of the rate points (ViscousMaterialFace): its velocity w is an unknown
+//   free solid        a free solid of the rate points: its motion xi, V in m/s then Omega in rad/s about its origin
+//   (its
+//                     centre of mass at the start of the step), world axes, is six unknowns
 //   direction         a pressure change of the outer loop, the volume error over the pressure diagonal
 //   response          the flow imbalance that a direction gives, with the given terms left out
 // Owns:    ViscositySettings, ViscosityInputs, ViscousCouplingArrays, ViscosityResult, SolveViscosityAndPressure,
@@ -52,8 +67,9 @@
 //          (pressure/pressure_buffers.h), SolveSettings, SolvedArrays, FlowImbalanceReport (pressure/pressure_solve.h),
 //          BlockingMaterialFace (pressure/pressure_equation_types.h)
 // Implementation uses: ComputeFaceInertia, CheckFlowImbalance (pressure/flow_imbalance.h), ComputePressurePush,
-//          ComputeVolumeError, ComputeOwnWeight, ComputeStartPressure, ApplyZeroMeanToSealedBlobs,
-//          ApplyPressureOffset (pressure/coupled_solve_pieces.h; the forms with a blob buffer), BuildRatePoints
+//          ComputeCoupledPush, ComputeVolumeError, ComputeOwnWeight, ComputeStartPressure, ApplyZeroMeanToSealedBlobs,
+//          ApplyPressureOffset, CoupledVelocities (pressure/coupled_solve_pieces.h; the forms with a blob buffer and
+//          with given velocities), ViscousMaterialFace (viscosity/viscous_solid_types.h), BuildRatePoints
 //          (viscosity/rate_points.h), ComputeVelocityDiagonal, SolveVelocity (viscosity/velocity_solve.h),
 //          ComputePowerLostToViscosity (viscosity/viscosity_passes.h), ToViscosityFailure
 //          (viscosity/pressure_failure_mapping.h)
@@ -93,24 +109,32 @@ struct ViscositySettings {
 
 // What the joint solve reads.
 struct ViscosityInputs {
-  // The liquid inputs. Its face_inertia stays null (kBadInput otherwise): the solve fills the buffers' face_inertia
-  // from the equations. Its velocity_before_pressure is the array that the equations view (kBadInput otherwise), and
-  // its block_range is every block of its grid.
+  // The liquid inputs. Its face_inertia and its free_solid_motion_before_pressure stay null and empty (kBadInput
+  // otherwise): the solve fills the buffers' face_inertia and the rate points' motion from the equations. Its
+  // velocity_before_pressure is the array that the equations view (kBadInput otherwise), and its block_range is every
+  // block of its grid. Its material_faces and free_solids are the near faces and free solids of the call: one near
+  // face for each blocking-material face of the equations at least (see blocking_material_faces), and as many free
+  // solids as the equations' motion before pressure has sixes (and as the equations' pushes name).
   RatePointInputs rate_point_inputs{};
-  // Same step try as the geometry. May hold sealed gas blobs; holds no blocking-material face and no free solid yet.
+  // Same step try as the geometry. May hold blocking-material faces, sealed gas blobs and free solid pushes.
   const pressure::PressureEquations* pressure_equations = nullptr;
   // The buffers that built pressure_equations (the check, the zero mean and the offset take PressureBuffers&).
   pressure::PressureBuffers* pressure_buffers = nullptr;
   // CPU memory: the span given to pressure::EquationInputs::blocking_material_faces for these equations. A size other
-  // than the equations' blocking_material_face_count is kBadInput.
+  // than the equations' blocking_material_face_count is kBadInput. The one source of each blocking face's values: a
+  // near face points at one entry (blocking_face_index) and repeats its face_mass and velocity_before_pressure bit for
+  // bit; no two near faces point at one entry, and every entry has a near face (kBadInput otherwise).
   std::span<const pressure::BlockingMaterialFace> blocking_material_faces;
 };
 
-// What pressure::SolvedArrays lacks. Written with it, before its mark is set; the mark covers both. Both spans stay
-// empty while the equations hold no blocking-material face and no free solid (kBadInput otherwise).
+// What pressure::SolvedArrays lacks. Written with it, before its mark is set; the mark covers both. The sizes are one
+// value for each near face (RatePointInputs::material_faces) and six for each free solid (RatePointInputs::
+// free_solids): another size is kBadInput.
 struct ViscousCouplingArrays {
-  std::span<double> material_face_velocity_after_solve;  // m/s along +axis, one for each material face.
-  std::span<double> free_solid_motion;  // V (m/s) then Omega (rad/s), 6 for each free solid.
+  std::span<double> material_face_velocity_after_solve;  // m/s along +axis, the solved w of each near face.
+  // V (m/s) then Omega (rad/s), 6 for each free solid, about its origin (the centre of mass), world axes: a caller that
+  // hands the motion to contact converts it to the pose centre of the solid.
+  std::span<double> free_solid_motion;
 };
 
 // What an accepted solve measured.
@@ -130,12 +154,21 @@ struct ViscosityResult {
 //   Step 2 binds the buffers' face and cell arrays to the grid, computes the face inertia into the buffers'
 //   face_inertia (pressure::ComputeFaceInertia: the first pressure piece, which finds equations of another build) and
 //   builds the rate points with it (BuildRatePoints).
-//   Step 3 writes the velocity diagonal (ComputeVelocityDiagonal) and the pressure diagonal: pressure::ComputeOwnWeight
-//   with connection_scale = face inertia / velocity diagonal at each solved face, the one use of a connection scale.
+//   Right after BuildRatePoints, the near faces are checked against ViscosityInputs::blocking_material_faces (the
+//   one-source rule of viscosity/viscous_solid_types.h): an index below the number of blocking faces, no two near
+//   faces at one blocking face, equal face_mass and velocity_before_pressure bits, and a near face for every blocking
+//   face. Step 3 writes the velocity diagonal (ComputeVelocityDiagonal, the near faces' and the free solids' factors
+//   included) and the pressure diagonal: pressure::ComputeOwnWeight with connection_scale = face inertia / velocity
+//   diagonal at each solved face, the one use of a connection scale, and with material_face_scale = face mass over the
+//   diagonal of the near face at each blocking face.
 //   The same call gives each sealed gas blob its diagonal, S_j + the sum over its connections of g_c x connection
 //   scale. Step 4 writes the base momentum of each solved face: face inertia x velocity before pressure, plus the push
 //   of zero pressure with the given terms included (reference pressures, jumps), less, for each rate point of the face
-//   in rate point order, stored coefficient x sqrt(step duration x weight) x rate_from_solids. Step 5 starts the
+//   in rate point order, stored coefficient x sqrt(step duration x weight) x rate_from_solids. The base momentum of a
+//   near face is its face mass x velocity before pressure less the same terms of its uses; that of each matrix row of a
+//   free solid is the row of its mass block times its motion before pressure (the equations') less, over the rate
+//   points that store it, one partial for each cell block and then math::TreeSum of R x sqrt(step duration x weight) x
+//   rate_from_solids. Step 5 starts the
 //   pressure from pressure::ComputeStartPressure and the candidate velocity from the velocity before pressure. Each
 //   blob's q_j starts at its carried pressure (the same call). Blobs, in steps 4, 6 and 7: the far end of a blob
 //   connection is at q_j plus the reference pressure (given terms included) or at q_j (left out), in every push; each
@@ -145,8 +178,12 @@ struct ViscosityResult {
 //   dot product is the cell part plus the blob part (one TreeSum over the blobs in index order), added once in that
 //   order. A call with no blob has no blob part, and gives the bytes that it gave before blobs were accepted. Step 6,
 //   for each outer iteration from 0: reads the cancel flag; the momentum is the base momentum plus the push of the
-//   pressure with the given terms left out; SolveVelocity gives the candidate velocity (a given face keeps the velocity
-//   before pressure); the volume error is pressure::ComputeVolumeError with the given terms included; and
+//   pressure with the given terms left out, plus for each near face that points at a blocking face its push
+//   dt A_k (p_low - p_high) and for each free solid its push (pressure::ComputeCoupledPush); SolveVelocity gives the
+//   candidate velocity, the w of every near face and the xi of every free solid (a given face keeps the velocity before
+//   pressure), and the w of each near face goes to the entry of the blocking face it points at; the volume error is
+//   pressure::ComputeVolumeError with the given terms included and those given w and xi (the form with
+//   CoupledVelocities); and
 //   pressure::CheckFlowImbalance accepts or not. On acceptance go to step 8; when the iteration is the
 //   max_pressure_iterations-th without acceptance, fail.
 //   Step 7 corrects the pressure: direction = volume error / pressure diagonal; pressure::ApplyZeroMeanToSealedBlobs on
@@ -158,17 +195,21 @@ struct ViscosityResult {
 //     error . response) x direction; the pair is kept, and all pairs are dropped when kept_response_count are held.
 //     Every dot product is one partial for each cell block, then math::TreeSum over the blocks in block order. Go back
 //     to step 6.
-//   Step 8 finds the power lost at the accepted velocity (ComputePowerLostToViscosity) and applies
+//   Step 8 finds the power lost at the accepted velocity, w and xi (ComputePowerLostToViscosity) and applies
 //     pressure::ApplyPressureOffset to the accepted pressure.
 //   Step 9 writes the outputs: the pressure, then the velocity after pressure (the accepted velocity at a solved face,
 //     the velocity before pressure at every other place), then the accepted q_j of each blob into
-//     outputs.sealed_gas_pressure (this step's, never the carried one), then the mark outputs.step_try = the equations'
-//     step_try. Nothing is written before this step, and nothing after the mark.
+//     outputs.sealed_gas_pressure (this step's, never the carried one), then the blocking faces' velocities, the near
+//     faces' w and the free solids' xi, then the mark outputs.step_try = the equations' step_try. Nothing is written
+//     before this step, and nothing after the mark.
 // Outputs: outputs.pressure (Pa, 0 in a cell without an equation), outputs.velocity_after_pressure (m/s along +axis,
-//   every face place) and outputs.sealed_gas_pressure (Pa above the atmosphere, one value for each sealed gas blob of
-//   the equations, in blob order), the two arrays bound to the equations' grid version, distinct from every input and
-//   from every array of the buffers. The result holds the report of the accepted check and the counts. On any failure,
-//   kCancelled included, every array of `outputs` keeps its bytes and outputs.step_try is 0.
+//   every face place), outputs.blocking_material_velocity_after_pressure (m/s, entry k the solved w of the near face
+//   that points at blocking face k: not the elimination of pressure::ComputeBlockingMaterialVelocities),
+//   outputs.sealed_gas_pressure (Pa above the atmosphere, one value for each sealed gas blob of the equations, in blob
+//   order) and `extra` (the w of each near face, the motion of each free solid), the two arrays bound to the equations'
+//   grid version, distinct from every input and from every array of the buffers. The result holds the report of the
+//   accepted check and the counts. On any failure, kCancelled included, every array of `outputs` keeps its bytes and
+//   outputs.step_try is 0.
 // Units: pressure in Pa, velocity in m/s, momentum in kg m/s, power in W.
 // Order: as the steps above; every dot product by blocks, then the fixed tree. Two calls on equal inputs give equal
 //   bits.
@@ -181,14 +222,15 @@ struct ViscosityResult {
 //                           geometry, the arrays of `outputs`); rate_point_inputs.face_inertia is not null; its
 //                           velocity_before_pressure is not the equations' array; its block_range is not every block;
 //                           a setting is out of range (max_pressure_iterations below 1, kept_response_count below 1 or
-//                           above 32); the equations hold a blocking-material face or a free solid;
-//                           rate_point_inputs.material_faces, free_solids or free_solid_motion_before_pressure is
-//                           not empty;
-//                           blocking_material_faces or outputs.blocking_material_velocity_after_pressure or a span of
-//                           `extra` is not empty, or outputs.sealed_gas_pressure does not hold one value for each
-//                           sealed gas blob of the equations; the pressure or
-//                           the velocity after pressure is the other, the equations' velocity before pressure or an
-//                           array of the viscosity buffers
+//                           above 32); rate_point_inputs.free_solid_motion_before_pressure is not empty, or the
+//                           equations' motion is not six numbers for each of rate_point_inputs.free_solids, or a push
+//                           of the equations names a free solid that it does not hold; blocking_material_faces or
+//                           outputs.blocking_material_velocity_after_pressure does not hold one value for each
+//                           blocking-material face of the equations, outputs.sealed_gas_pressure one for each sealed
+//                           gas blob, extra.material_face_velocity_after_solve one for each near face or
+//                           extra.free_solid_motion six for each free solid; the pressure or the velocity after
+//                           pressure is the other, the equations' velocity before pressure or an array of the
+//                           viscosity buffers
 //        kRunOnCallFailed   the buffers, the grid or an array is not on the CPU
 //        kWrongGridVersion  the equations or an array of `outputs` is bound to another grid version or block count than
 //                           the grid
@@ -199,6 +241,13 @@ struct ViscosityResult {
 //                           buffers'); found before the blobs' vectors or any output is written
 //        kWrongStageOrder   the equations are not the build `pressure_buffers` hold (found by ComputeFaceInertia, which
 //                           runs after the buffers' arrays are bound)
+//        kBadInput          (after BuildRatePoints) a near face breaks the one-source rule against
+//                           blocking_material_faces: its blocking_face_index is at or above the number of blocking
+//                           faces (face_piece_index the near face's, magnitude the index, limit the number of blocking
+//                           faces); two near faces point at one blocking face (the second one's piece, magnitude the
+//                           index); its face_mass or velocity_before_pressure differs from the blocking face's in a
+//                           bit (the near face's piece, magnitude the near face's value, limit the blocking face's);
+//                           a blocking face has no near face (its piece, magnitude its index)
 //        (the failures of BuildRatePoints, ComputeVelocityDiagonal and of the pressure pieces, as
 //        ToViscosityFailure maps them), kVelocitySolveDidNotConverge (an inner solve used its iterations),
 //        kPressureSolveDidNotConverge (max_pressure_iterations outer iterations without acceptance, or a response of
