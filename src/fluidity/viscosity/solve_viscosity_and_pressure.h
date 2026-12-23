@@ -59,7 +59,8 @@
 //   direction         a pressure change of the outer loop, the volume error over the pressure diagonal
 //   response          the flow imbalance that a direction gives, with the given terms left out
 // Owns:    ViscositySettings, ViscosityInputs, ViscousCouplingArrays, ViscosityResult, SolveViscosityAndPressure,
-//          SolveViscosityAndPressureReportingWrites, OnOutputArrayWritten
+//          SolveViscosityAndPressureReportingWrites, OnOutputArrayWritten, SolveViscosityAndPressureReportingSolves,
+//          OnInnerSolveFinished
 // Uses:    CPU-only guard (base/cpu_only.h), RatePointInputs (viscosity/rate_points.h), VelocitySolveSettings
 //          (viscosity/velocity_solve.h), ViscosityBuffers (viscosity/viscosity_buffers.h), ViscosityFailure
 //          (viscosity/viscosity_error.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
@@ -288,6 +289,27 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
     pressure::SolvedArrays& outputs,
     ViscousCouplingArrays extra,
     const OnOutputArrayWritten& on_output_array_written
+);
+
+// Called by the private form after each inner solve that finished, with the number of inner solves finished in the call
+// so far: 1 the candidate velocity of outer iteration 0, 2 the solve for that iteration's direction, 3 the candidate
+// of outer iteration 1, and so on. The callback may set the cancel flag of the call.
+using OnInnerSolveFinished = std::function<void(int inner_solve_count)>;
+
+// The private form of SolveViscosityAndPressure that tells `on_inner_solve_finished` after each inner solve, so a test
+// can set the cancel flag between two inner solves of one outer iteration, or inside the first outer iteration, and
+// see that the next inner solve does not start: the flag is read before every inner solve, not once for each outer
+// iteration.
+//
+// Method, Requires, Fails and Order: as SolveViscosityAndPressure.
+std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReportingSolves(
+    const ViscosityInputs& inputs,
+    const ViscositySettings& settings,
+    const std::atomic<bool>* cancel_requested,
+    ViscosityBuffers& buffers,
+    pressure::SolvedArrays& outputs,
+    ViscousCouplingArrays extra,
+    const OnInnerSolveFinished& on_inner_solve_finished
 );
 
 }  // namespace fluidity::viscosity
