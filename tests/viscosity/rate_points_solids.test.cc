@@ -19,6 +19,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "fluidity/base/axis.h"
@@ -368,6 +369,94 @@ TEST(RatePointsSolids, TorqueArmOfTheWideBox_RunsFromTheOriginToTheStickPoint) {
   }
   EXPECT_GT(checked_point_count, 0);
   EXPECT_GT(turning_point_count, 0);
+}
+
+// A stretch point stores at most two solids, so a point that reads three distinct free solids is a fault of the builder
+// (kInternalFault): no grid of one size reads that, since a cell has two pieces on an axis, but a big cell beside a
+// size change has four small-cell pieces on its low z side. The scene is the size-change liquid block (n 8, cells of
+// 1/8 m below z 0.5 and of 1/4 m above) with the first big liquid cell that has four z pieces on one side; its first
+// three z pieces are closed by hand (open area 0) and each has a tiny free box about its centre, solids 1 to 3. With
+// two of them the point builds and stores the lower solid, the second folded; the third makes it fail.
+TEST(RatePointsSolids, StretchPointReadingThreeFreeSolids_IsInternalFault) {
+  std::unique_ptr<testing::RatePointFixture> fixture = testing::BuildRatePointFixture(
+      testing::LiquidBlockInAirSettings{.layout = testing::SceneLayout::kSizeChange, .n = 8, .solids = {}}
+  );
+  ASSERT_NE(fixture, nullptr);
+  const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
+  const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  grid::CellPlaceIndex cell{.value = grid::kNoIndex};
+  std::vector<grid::FacePlaceIndex> z_pieces;
+  for (std::uint32_t place = 0; place < cell_places && cell.value == grid::kNoIndex; ++place) {
+    const grid::CellPlaceIndex candidate{.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, candidate)
+        || !(fixture->geometry.cells->data()[place].filled_volume > 0.0)) {
+      continue;
+    }
+    const grid::CellFacePieces pieces = grid::FindFacePieces(tables, candidate);
+    std::vector<grid::FacePlaceIndex> found;
+    for (int piece = 0; piece < pieces.count; ++piece) {
+      if (grid::ToAxis(pieces.faces[piece]) == Axis::kZ) {
+        found.push_back(pieces.faces[piece]);
+      }
+    }
+    if (found.size() >= 5) {
+      cell = candidate;
+      z_pieces = found;
+    }
+  }
+  ASSERT_NE(cell.value, grid::kNoIndex);
+  ASSERT_GE(z_pieces.size(), 5U);  // The big cell's side: one piece; the other side: four.
+  constexpr std::size_t kClosedPieceCount = 3;
+  constexpr contact::SolidMotion kNoMotion{};
+  for (std::size_t closed = 0; closed < kClosedPieceCount; ++closed) {
+    const grid::FacePlaceIndex face = z_pieces[closed];
+    pressure::ToPressureArrays(fixture->pressure_buffers()).face_piece_geometry.data()[face.value].open_area = 0.0;
+    const Vec3 centre = grid::ComputeFacePosition(tables, face);
+    const contact::Box box = {
+        .center = centre,
+        .axes = {.xx = 1.0, .xy = 0.0, .xz = 0.0, .yx = 0.0, .yy = 1.0, .yz = 0.0, .zx = 0.0, .zy = 0.0, .zz = 1.0},
+        .half_size = {.x = 1e-3, .y = 1e-3, .z = 1e-3},
+    };
+    const auto solid_entry = static_cast<std::uint32_t>(fixture->scene->solids.size());
+    fixture->scene->solids.push_back(contact::ToSolid(box, kNoMotion, solid_entry + 1));
+    fixture->scene->solid_slip_length.push_back(0.0);
+    fixture->scene->free_solids.push_back({
+        .mass = 1.0,
+        .inertia_at_start =
+            {.xx = 1.0, .xy = 0.0, .xz = 0.0, .yx = 0.0, .yy = 1.0, .yz = 0.0, .zx = 0.0, .zy = 0.0, .zz = 1.0},
+        .origin_at_start = centre,
+        .solid_entry = solid_entry,
+    });
+  }
+  fixture->scene->free_solid_motion_before_pressure.assign(6 * kClosedPieceCount, 0.0);
+  const auto build_cell = [&](std::size_t free_solid_count) {
+    fixture->scene->free_solids.resize(free_solid_count);
+    std::vector<double> cell_viscosity;
+    const EdgeShearInputs inputs = fixture->ToStepInputs(cell_viscosity);
+    std::array<DeformationRatePoint, 3> points{};
+    std::array<PointSolid, 3> solids{};
+    std::vector<FaceCoefficient> coefficients(static_cast<std::size_t>(ComputeStretchCoefficientCount(inputs, cell)));
+    const RatePointItemResult item = BuildStretchPointsOfCell(
+        inputs,
+        cell,
+        cell_viscosity[cell.value],
+        {
+            .points = points.data(),
+            .coefficients = coefficients.data(),
+            .first_coefficient = 0,
+            .solids = solids.data(),
+        }
+    );
+    return std::pair{item, solids[2]};
+  };
+  const std::vector<FreeSolidForViscousSolve> all_free_solids = fixture->scene->free_solids;
+  const auto [two_item, two_solid] = build_cell(2);
+  EXPECT_EQ(two_item.error, ViscosityError::kNone);
+  EXPECT_EQ(two_solid.solid_index, 1);
+  fixture->scene->free_solids = all_free_solids;
+  const auto [three_item, three_solid] = build_cell(3);
+  EXPECT_EQ(three_item.error, ViscosityError::kInternalFault);
+  EXPECT_EQ(three_solid.solid_index, -1);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

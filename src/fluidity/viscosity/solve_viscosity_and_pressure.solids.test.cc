@@ -496,17 +496,17 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingVelocityIsSolvedMaterialFaceAn
 // Two near faces on the piece between cells 1 and 3 (material sets 0 and 1), and two blocking faces on it that differ
 // in blocked area (0.004 and 0.002 m2) and agree in mass and velocity, so either near face can point at either. The
 // equations are built again with both blocking faces, with the two areas listed in the other order when
-// `is_listed_reversed`.
+// `is_listed_reversed`. The run is built in place (ApplySwappableFaces): `blocking_velocity` is an array of the object
+// and the run's span points at it, so the object is never returned or moved.
 struct SwappableFacesRun {
   TwoNearFacesRun two;
   std::array<double, 2> blocking_velocity{};
 };
 
-SwappableFacesRun BuildSwappableFacesRun(bool is_listed_reversed) {
-  SwappableFacesRun swappable;
+void ApplySwappableFaces(SwappableFacesRun& swappable, bool is_listed_reversed) {
   swappable.two = BuildTwoNearFacesRun();
   if (swappable.two.run == nullptr) {
-    return swappable;
+    return;
   }
   RatePointFixture& fixture = *swappable.two.run->fixture;
   std::vector<pressure::BlockingMaterialFace>& blocking_faces = fixture.scene->blocking_faces;
@@ -522,11 +522,10 @@ SwappableFacesRun BuildSwappableFacesRun(bool is_listed_reversed) {
   if (!testing::ApplyStepStart(fixture, nullptr).has_value()) {
     ADD_FAILURE() << "the equations did not build with two blocking faces";
     swappable.two.run = nullptr;
-    return swappable;
+    return;
   }
   swappable.two.run->solved->arrays.blocking_material_velocity_after_pressure =
       std::span<double>(swappable.blocking_velocity);
-  return swappable;
 }
 
 // Gives each near face of `run` that points at a blocking face that face's blocked_area and coverage_volume_rate, the
@@ -550,7 +549,8 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
   std::array<std::array<double, 2>, 2> blocking_by_case{};
   std::array<std::array<double, 2>, 2> near_by_case{};
   for (const std::uint32_t first_points_at : {0U, 1U}) {
-    SwappableFacesRun swappable = BuildSwappableFacesRun(false);
+    SwappableFacesRun swappable;
+    ApplySwappableFaces(swappable, false);
     ASSERT_NE(swappable.two.run, nullptr);
     swappable.two.near_faces[0].blocking_face_index = first_points_at;
     swappable.two.near_faces[1].blocking_face_index = 1U - first_points_at;
@@ -583,7 +583,8 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
   // another order, (s + a) + b against (s + b) + a, so the match is to rounding: the bit patterns of the two w differ
   // by at most 4, 4 units in the last place (both w are positive, so the patterns order as the values do; measured
   // 0 for near face 0 and 1 for near face 1, in the debug build).
-  SwappableFacesRun reversed = BuildSwappableFacesRun(true);
+  SwappableFacesRun reversed;
+  ApplySwappableFaces(reversed, true);
   ASSERT_NE(reversed.two.run, nullptr);
   reversed.two.near_faces[0].blocking_face_index = 1;
   reversed.two.near_faces[1].blocking_face_index = 0;
@@ -620,13 +621,10 @@ struct TwoSetsSolved {
 };
 
 void ApplyTwoSetsSolve(TwoSetsSolved& two_sets) {
-  two_sets.swappable = BuildSwappableFacesRun(false);
+  ApplySwappableFaces(two_sets.swappable, false);
   if (two_sets.swappable.two.run == nullptr) {
     return;
   }
-  // The run was moved here: the blocking velocities' span points at this copy's array.
-  two_sets.swappable.two.run->solved->arrays.blocking_material_velocity_after_pressure =
-      std::span<double>(two_sets.swappable.blocking_velocity);
   two_sets.swappable.two.near_faces[0].blocking_face_index = 0;
   two_sets.swappable.two.near_faces[1].blocking_face_index = 1;
   ApplyBlockedParts(two_sets.swappable);
@@ -801,6 +799,7 @@ TEST(
   const pressure::EquationArrays& equation_arrays = *equations.arrays;
   const double* pressure_values = outputs.pressure->data();
   int compared_cell_count = 0;
+  int strong_cell_count = 0;
   for (std::size_t place = 0; place < cell_places; ++place) {
     const std::uint32_t equation_index = equation_arrays.equation_of_cell[place];
     if (equation_index == pressure::kNoEquation) {
@@ -812,10 +811,18 @@ TEST(
     const double open_volume = fixture.geometry.cells->data()[place].open_volume;
     const double expected = -open_volume * rate_sum[place];
     const double scale = open_volume * term_size_sum[place];
-    EXPECT_NEAR(solved_flow, expected, 1e-12 * scale) << "cell place " << place;
+    const double tolerance = 1e-12 * scale;
+    EXPECT_NEAR(solved_flow, expected, tolerance) << "cell place " << place;
     ++compared_cell_count;
+    // A cell whose flow is far above the tolerance tests the sign of the relation: a relation of the other sign would
+    // miss there by twice the flow.
+    strong_cell_count += std::abs(solved_flow) > 1e6 * tolerance ? 1 : 0;
   }
   EXPECT_EQ(compared_cell_count, 7);
+  // Most cells hold both sides near 0 (the solve accepts at 1e-11 1/s); the cell with the added volume rate (-1e-6 m3/s
+  // against a tolerance of about 1e-15) does not. At least one such cell must stay, or the test would reduce to "both
+  // sides near 0" and not see the sign.
+  EXPECT_GE(strong_cell_count, 1);
 }
 
 // A span that does not have the size the scene gives it is kBadInput and writes nothing: the blocking velocities
