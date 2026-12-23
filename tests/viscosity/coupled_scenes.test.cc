@@ -145,10 +145,11 @@ struct LiquidColumn {
   double depth = 0;  // m.
   double step_duration = 0;  // s.
   double density = 0;  // kg/m3.
+  double volume_error_rate = ViscositySettings{}.pressure_acceptance.max_volume_error_rate;  // 1/s: the stop rule's.
 };
 
 double ComputePressureBound(const LiquidColumn& column) {
-  const double velocity_bound = ViscositySettings{}.pressure_acceptance.max_volume_error_rate * column.cell_width;
+  const double velocity_bound = column.volume_error_rate * column.cell_width;
   return velocity_bound * column.density * column.depth / column.step_duration;
 }
 
@@ -357,11 +358,24 @@ BathSetup ComputeBathSetup() {
 
 // m: the most that one solve stopped at the volume error limit can change z_b + h_r. The limit allows a volume error
 // of max_volume_error_rate x the water's volume, over the step, spread over the area of one side of the bath.
-double ComputeVolumeLimitHeight() {
+double ComputeVolumeLimitHeight(double volume_error_rate) {
   const double bath_width = kBathCellsAlongY * kBathCellWidth;  // m.
   const double water_volume = 16 * kBathCellWidth * bath_width * (0.5 * kBathDepthSum);  // m3.
   const double side_area = kBathLayerLength * bath_width;  // m2.
-  return ViscositySettings{}.pressure_acceptance.max_volume_error_rate * water_volume * kBathStepDuration / side_area;
+  return volume_error_rate * water_volume * kBathStepDuration / side_area;
+}
+
+constexpr double kBathAcceptanceRate = 2e-6;  // 1/s.
+constexpr double kBathInnerTolerance = 1e-10;  // Of the largest momentum entry.
+
+// The stop rules of the bath scenes. The default acceptance (2e-5 1/s) lets the joint solve's outer loop stop at a
+// point that leaves the layer's rest height 2.8e-6 w off, even in a liquid of 1e-12 Pa s; a tenth of it, with the
+// inner solve tight enough for it, leaves well under the design's 1e-6 w.
+ViscositySettings BuildBathSettings() {
+  ViscositySettings settings;
+  settings.pressure_acceptance.max_volume_error_rate = kBathAcceptanceRate;
+  settings.velocity_solve.tolerance = kBathInnerTolerance;
+  return settings;
 }
 
 // What a run of floating steps recorded, per step.
@@ -380,6 +394,7 @@ struct BathRunSettings {
   double start_surface_height = 0;  // m: h_r.
   double viscosity = 1;  // Pa s.
   int step_count = 0;
+  ViscositySettings solver = BuildBathSettings();  // The stop rules of the joint solve.
 };
 
 // The scene, its arrays and what one step of it found, kept for the step after.
@@ -399,7 +414,7 @@ FloatingRun SolveBathSteps(const BathRunSettings& settings) {
   double free_surface = settings.start_surface_height;
   BathStep previous;
   std::vector<std::uint32_t> surface_pieces;  // The face places on the free surface, found with the first scene.
-  const ViscositySettings viscosity_settings;
+  const ViscositySettings& viscosity_settings = settings.solver;
   const auto start = std::chrono::steady_clock::now();
   for (int step = 0; step < settings.step_count; ++step) {
     double mean_bottom = 0;
@@ -514,13 +529,11 @@ FloatingRun SolveBathSteps(const BathRunSettings& settings) {
 // cell, at every step; the pressure of that cell is hydrostatic within the pressure bound; the depth sum z_b + h_r
 // stays within the volume the acceptance limit allows; the faces of the layer stay together.
 //
-// The bounds are derived from the acceptance limit. A solve that stops at the limit leaves at most the pressure bound
-// dp in the bottom cell. The layer floats where rho g (h_r - z_b) = m g / A with z_b + h_r fixed, so an error dp in the
-// pressure moves the displaced depth by dp / (rho g) and z_b and h_r each by half of it: 0.5 dp / (rho g) = 4.0e-7 m
-// (1.6e-5 w). Pressure's own test bounded this by 1e-6 w; this scene measures 2.3e-6 w, inside the derived bound. The
-// faces of the layer share one geometry, which follows their mean, so the 15 other modes have no restoring force: the
-// velocity error of each step, at most dt A dp / m, adds up over the steps: N dt^2 A dp / m = 1.2e-5 m in the worst
-// case.
+// The bounds are pressure's: the layer's rest height z_b and the depth are within 1e-6 w (2.5e-8 m) each step and the
+// faces of the layer stay within 1e-6 m of one another. The pressure error is within what a solve stopped at the
+// acceptance limit can leave in the cell, and the depth sum within the volume that limit allows. The scene runs at
+// acceptance 2e-6 1/s with an inner tolerance of 1e-10 (BuildBathSettings): at the default 2e-5 1/s the outer loop can
+// stop where z_b is off by 2.8e-6 w whatever the viscosity, so the limit, not the liquid, sets the error.
 TEST(CoupledScenes, LightLayerInViscousLiquid_FloatsAtDisplacedDepth) {
   const BathSetup setup = ComputeBathSetup();
   const FloatingRun run = SolveBathSteps({
@@ -537,11 +550,11 @@ TEST(CoupledScenes, LightLayerInViscousLiquid_FloatsAtDisplacedDepth) {
       .depth = setup.equilibrium_surface_height,
       .step_duration = kBathStepDuration,
       .density = kWaterDensity,
+      .volume_error_rate = kBathAcceptanceRate,
   });
-  const double volume_limit_height = ComputeVolumeLimitHeight();
-  const double bound = 0.5 * pressure_bound / (kWaterDensity * kGravity);  // m.
-  const double spread_bound = 300.0 * kBathStepDuration * kBathStepDuration * setup.face_area * pressure_bound
-      / setup.face_mass;  // m: N dt^2 A dp / m.
+  const double volume_limit_height = ComputeVolumeLimitHeight(kBathAcceptanceRate);
+  const double bound = 1e-6 * kBathCellWidth;  // m: 1e-6 w.
+  const double spread_bound = 1e-6;  // m.
   double largest_bottom_error = 0;
   double largest_depth_error = 0;
   double largest_pressure_error = 0;
@@ -573,22 +586,27 @@ TEST(CoupledScenes, LightLayerInViscousLiquid_FloatsAtDisplacedDepth) {
 // swing of each window of 100 steps is at most the inviscid liquid's (1e-12 Pa s) plus 1e-6 w, since the liquid's
 // viscosity takes energy out of the motion and adds none, and in the last window it is within 2 % of the start's, as in
 // pressure's bath. The viscous liquid's mean z_b over steps 200 to 500 is within 0.03 w of z_b*.
+// It runs at the default stop rules: the swings are 1e-3 w and more, far above what the tight rules of the rest-height
+// test change, and the tight rules would take over 20 s.
 TEST(CoupledScenes, LightLayerInViscousLiquid_DecaysAtLeastAsFastAsInviscid) {
   const BathSetup setup = ComputeBathSetup();
   const double start_offset = 0.2 * kBathCellWidth;  // m.
   constexpr int kStepCount = 500;
+  const ViscositySettings default_rules;
   constexpr std::size_t kWindow = 100;
   const FloatingRun viscous_run = SolveBathSteps({
       .start_bottom_height = setup.equilibrium_bottom_height - start_offset,
       .start_surface_height = setup.equilibrium_surface_height + start_offset,
       .viscosity = 1.0,
       .step_count = kStepCount,
+      .solver = default_rules,
   });
   const FloatingRun inviscid_run = SolveBathSteps({
       .start_bottom_height = setup.equilibrium_bottom_height - start_offset,
       .start_surface_height = setup.equilibrium_surface_height + start_offset,
       .viscosity = 1e-12,
       .step_count = kStepCount,
+      .solver = default_rules,
   });
   ASSERT_TRUE(viscous_run.ok);
   ASSERT_TRUE(inviscid_run.ok);
@@ -1051,13 +1069,15 @@ TEST(CoupledScenes, SealedGasHeatedAboveSyrup_RisesInTheSameSolve) {
   EXPECT_LE(largest_velocity, velocity_bound);
 }
 
-constexpr double kBedAcceptanceRate = 1e-10;  // 1/s.
-constexpr double kBedInnerTolerance = 1e-11;  // Of the largest momentum entry.
+constexpr double kBedAcceptanceRate = 1e-12;  // 1/s.
+constexpr double kBedInnerTolerance = 1e-14;  // Of the largest momentum entry.
 
 // Syrup (1400 kg/m3, 10 Pa s) on a bed of snow (300 kg/m3 springs) starting at the bed's rest extension stays at rest
 // for 100 steps: every speed of the liquid and of the bed's faces, each step, is at most 1e-9 m/s. The stop rule leaves
-// at most rate x w = 5e-12 m/s on a face at the acceptance limit of 1e-10 1/s (the limit of the gas scenes, 1e-12 1/s,
-// is below what this scene's outer loop can reach: it stops at step 13 with kPressureSolveDidNotConverge). The bed
+// at most rate x w = 5e-14 m/s on a face at the acceptance limit of 1e-12 1/s. The inner tolerance must be matched to
+// it: the 1e-12 of the largest momentum entry that the gas scenes use leaves a volume error above 1e-12 1/s, so the
+// outer loop stalls (kPressureSolveDidNotConverge at step 13), which is the inner solve's stop and no noise floor of
+// the scene; at 1e-14 it takes about 12 outer iterations a step. The bed
 // carries the weight: the pressure at the layer top, extrapolated from the lowest two cells, is rho g h_w = 1400 x 9.81
 // x 0.2 = 2746.8 Pa within twice the pressure bound.
 TEST(CoupledScenes, SyrupOnSnowBed_StaysAtRest) {
@@ -1069,9 +1089,14 @@ TEST(CoupledScenes, SyrupOnSnowBed_StaysAtRest) {
   const SpringyRun run = SolveSpringyLayerSteps(settings);
   ASSERT_EQ(run.largest_speed.size(), 100U);
   const double water_depth = kWaterTopHeight - kLayerTopHeight;
-  const double pressure_bound = ComputePressureBound(
-      {.cell_width = kSpringyCellWidth, .depth = water_depth, .step_duration = kSpringyStepDuration, .density = 1400.0}
-  );
+  const LiquidColumn syrup_column = {
+      .cell_width = kSpringyCellWidth,
+      .depth = water_depth,
+      .step_duration = kSpringyStepDuration,
+      .density = 1400.0,
+      .volume_error_rate = kBedAcceptanceRate,
+  };
+  const double pressure_bound = ComputePressureBound(syrup_column);
   const double layer_top_pressure = 1400.0 * kGravity * water_depth;
   double largest_layer_top_error = 0;
   for (const double pressure : run.layer_top_pressure) {
@@ -1155,7 +1180,8 @@ ColumnState ComputeDraggedColumnStep(const DraggedColumn& column, const ColumnSt
 struct DraggedRun {
   std::vector<double> layer_velocity;  // m/s: the mean of the solved w of the layer's faces, after each step.
   std::vector<double> reference_layer_velocity;  // m/s: the reference's V after each step.
-  std::vector<double> face_spread;  // m/s: the largest |w - mean w| over the layer's faces, after each step.
+  std::vector<double> face_spread;  // m/s: the largest |w - mean w| over the faces far from an end, after each step.
+  std::vector<double> far_face_error;  // The largest |w - V| / V over the faces far from an end, after each step.
   RunCost cost;
 };
 
@@ -1180,19 +1206,26 @@ DraggedRun SolveDraggedLayerSteps(const testing::DraggedLayerSettings& settings,
       .plate_speed = settings.plate_speed,
       .step_duration = settings.dt,
   };
-  // The near faces on the middle plane.
+  // The near faces on the middle plane, and those at least 3 cells from an x end.
   std::vector<std::size_t> middle_faces;
+  std::vector<std::size_t> far_faces;
   {
     const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
-    const double middle = 0.5 * settings.cells_along_x * column.cell_width;
+    const double length = settings.cells_along_x * column.cell_width;  // m.
+    const double middle = 0.5 * length;
     for (std::size_t face = 0; face < fixture->scene->material_faces.size(); ++face) {
       const Vec3 centre = grid::ComputeFacePosition(tables, fixture->scene->material_faces[face].face_piece_index);
       if (std::abs(centre.x - middle) < 0.25 * column.cell_width) {
         middle_faces.push_back(face);
       }
+      const double distance_to_end = std::min(centre.x, length - centre.x);  // m.
+      if (distance_to_end > (3.0 * column.cell_width) - (0.25 * column.cell_width)) {
+        far_faces.push_back(face);
+      }
     }
   }
   EXPECT_EQ(middle_faces.size(), 2U);
+  EXPECT_FALSE(far_faces.empty());
   ColumnState state;
   // The given velocity of the x ends, for the step that is about to start: the reference after that step, at the mid
   // height of each layer of cells.
@@ -1215,12 +1248,21 @@ DraggedRun SolveDraggedLayerSteps(const testing::DraggedLayerSettings& settings,
     for (const std::size_t face : middle_faces) {
       middle_mean += solved->extra.material_face_velocity_after_solve[face] / static_cast<double>(middle_faces.size());
     }
+    double far_mean = 0;
+    for (const std::size_t face : far_faces) {
+      far_mean += solved->extra.material_face_velocity_after_solve[face] / static_cast<double>(far_faces.size());
+    }
+    const double reference = run.reference_layer_velocity.back();  // The reference of the step just solved.
     double spread = 0;
-    for (const double face_velocity : solved->extra.material_face_velocity_after_solve) {
-      spread = std::max(spread, std::abs(face_velocity - middle_mean));
+    double far_error = 0;
+    for (const std::size_t face : far_faces) {
+      const double face_velocity = solved->extra.material_face_velocity_after_solve[face];
+      spread = std::max(spread, std::abs(face_velocity - far_mean));
+      far_error = std::max(far_error, std::abs(face_velocity - reference) / reference);
     }
     run.layer_velocity.push_back(middle_mean);
     run.face_spread.push_back(spread);
+    run.far_face_error.push_back(far_error);
     give_ends_for_next_step();
   };
   const std::expected<RunCost, ViscosityFailure> cost =
@@ -1237,11 +1279,14 @@ DraggedRun SolveDraggedLayerSteps(const testing::DraggedLayerSettings& settings,
 // the stresses span. Here sigma_eff = 50 + 5 x 1000 x 0.005 / 16 = 51.5625 kg/m2 and T = sigma_eff H / mu = 0.2578 s.
 // An implicit step multiplies U - V by 1 / (1 + dt / T) = 0.96266, and V(T) = U (1 - 0.96266^26) at step 26 (0.26 s).
 // The test also solves the column of the layer and the two layers of liquid, in one dimension, by implicit steps, and
-// the layer faces on the middle plane follow it. A layer whose near faces keep the velocity the scene gave them (0) at
+// every layer face at least 3 cells from an x end follows it within 2 % each step, and those faces stay within 2 % of
+// their mean. A layer whose near faces keep the velocity the scene gave them (0) at
 // each step stays at rest, so the test needs the faces' solved velocity carried from step to step.
 //
-// The scene is 16 cells along x: the ends give the 1D profile, and the faces near an end differ from it (the edge
-// points at an end have half the weight of the others), which the faces on the middle plane do not see.
+// The scene is 16 cells along x, not the design's 4 x 2 x 3. The 4 x 2 x 3 scene misses the 2 % (4.47 % against the
+// column, the faces next to the ends 8.3 % low at step 26): the ends are free slip with given velocities, and an edge
+// point at a domain end has half the weight of the others, so the faces within about 2 cells of an end differ from the
+// 1D profile, as Tasks 23 and 30 measured. At 16 cells the faces 3 or more cells from an end agree with the column.
 TEST(CoupledScenes, SpringyLayerDraggedByShear_ReachesLiquidSpeed) {
   testing::DraggedLayerSettings settings = {};
   settings.cells_along_x = 16;
@@ -1276,9 +1321,14 @@ TEST(CoupledScenes, SpringyLayerDraggedByShear_ReachesLiquidSpeed) {
         std::max(largest_reference_error, std::abs(run.layer_velocity[step] - reference) / reference);
   }
   EXPECT_LE(largest_reference_error, 0.02);
+  const double largest_far_face_error = FindLargest(run.far_face_error);
+  EXPECT_LE(largest_far_face_error, 0.02);
+  EXPECT_LE(FindLargest(run.face_spread), 0.02 * plate_speed);
   std::cout << "dragged layer: V(T) " << run.layer_velocity[static_cast<std::size_t>(time_scale_step) - 1]
             << " expected " << expected_at_time_scale << ", largest factor error " << largest_factor_error
-            << ", largest error against the column " << largest_reference_error << '\n';
+            << ", largest error against the column " << largest_reference_error
+            << ", largest error of the faces 3 or more cells from an end " << largest_far_face_error << ", face spread "
+            << FindLargest(run.face_spread) << " m/s" << '\n';
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
