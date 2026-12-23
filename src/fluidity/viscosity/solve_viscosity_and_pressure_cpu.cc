@@ -176,14 +176,19 @@ ViscosityFailure FindBadInput(
       || !outputs.blocking_material_velocity_after_pressure.empty()
       || outputs.sealed_gas_pressure.size() != equations.sealed_gas_blob_count
       || !extra.material_face_velocity_after_solve.empty() || !extra.free_solid_motion.empty();
+  // The solve does not hold near material faces or free solids as unknowns yet, so records of them in the rate point
+  // inputs would be built into the rate points and then left out of the solve. This lifts when the solve accepts near
+  // faces and free solids.
+  const bool is_solid_record_given = !liquid.material_faces.empty() || !liquid.free_solids.empty()
+      || !liquid.free_solid_motion_before_pressure.empty();
   const bool is_velocity_before_pressure_other = liquid.velocity_before_pressure != equations.velocity_before_pressure;
   const bool is_output_an_input = outputs.velocity_after_pressure == liquid.velocity_before_pressure
       || IsSameArray(outputs.velocity_after_pressure, liquid.velocity_before_pressure)
       || IsOutputAmongTheBufferArrays(outputs, buffers.arrays());
   const bool is_pressure_the_velocity = IsSameArray(outputs.pressure, outputs.velocity_after_pressure);
   const bool is_bad = liquid.face_inertia != nullptr || is_setting_out_of_range || is_block_range_partial
-      || is_span_wrong || is_velocity_before_pressure_other || IsAnyUnbuiltCoupledTermHeld(equations)
-      || is_output_an_input || is_pressure_the_velocity;
+      || is_span_wrong || is_solid_record_given || is_velocity_before_pressure_other
+      || IsAnyUnbuiltCoupledTermHeld(equations) || is_output_an_input || is_pressure_the_velocity;
   return is_bad ? BuildFailure(ViscosityError::kBadInput) : ViscosityFailure{};
 }
 

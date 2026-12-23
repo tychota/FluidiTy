@@ -166,26 +166,29 @@ struct RatePointInputs {
 //   that is the velocity before pressure at the pieces that are no connection. Inflow minus outflow on one side,
 //   outflow minus inflow on the other.
 // Requires: the processor is the buffers' (CPU or GPU): the grid, the geometry's arrays, the cell amounts, the face
-//   inertia and the velocity before pressure are on it too. The three spans (ingredient viscosities, solids and slip
-//   lengths) are always CPU memory. The buffers are built for at least the grid's cells, and on the GPU for at least
-//   as many solids as `solids` holds and as many ingredients as `ingredient_viscosity` holds (settings.max_solids and
-//   max_ingredients).
+//   inertia and the velocity before pressure are on it too. The six spans (ingredient viscosities, solids, slip
+//   lengths, material faces, free solids and their motion) are always CPU memory. The buffers are built for at least
+//   the grid's cells, and on the GPU for at least as many solids as `solids` holds and as many ingredients as
+//   `ingredient_viscosity` holds (settings.max_solids and max_ingredients).
 // Fails, in the order of the checks of step 2:
 //        kBadInput           a pointer that must not be null is (the grid, the geometry, its cells, face pieces, cell
 //                            eighths, face piece centres or arrays_step_try, the one entry of cells_from_particles);
 //                            the ingredient viscosities are not one finite non-negative value per ingredient; the slip
 //                            lengths are neither empty nor one value for each solid, or one is negative or NaN;
+//                            a free solid has a mass that is not finite and above 0, an inertia or an origin that
+//                            is not finite, a solid_entry that is not an index of `solids` or that an earlier free
+//                            solid has too, or a nonzero slip length; free_solid_motion_before_pressure is not 6
+//                            finite values for each free solid (the magnitude is the offending number when there is
+//                            one: the mass, the solid_entry, the slip length, the motion value, or the motion's
+//                            size);
+//                            step_duration is not positive and finite; the range reaches past the grid's blocks;
+//                            ingredient_volume is shorter than the grid's cells need;
 //                            a material face has a face place outside the grid, a face mass that is not finite and
 //                            above 0, a velocity before pressure that is not finite, or a blocking_face_index that is
 //                            neither kNoBlockingFace nor below material_faces.size() (a BlockingMaterialFace has
 //                            an entry pointing at it, so the list is no longer than that; the joint solve checks the
 //                            index against the equations' list), or the list is not strictly ascending by (face place,
-//                            material_set); a free solid has a mass that is not finite and above 0, an inertia or
-//                            an origin that is not finite, a solid_entry that is not an index of `solids`, or a
-//                            nonzero slip length; free_solid_motion_before_pressure is not 6 finite values for each
-//                            free solid (the failure names the face place and the value of a material face);
-//                            step_duration is not positive and finite; the range reaches past the grid's blocks;
-//                            ingredient_volume is shorter than the grid's cells need;
+//                            material_set) (the failure names the face place and the value of a material face);
 //                            velocity_before_pressure is null
 //        kRunOnCallFailed    an input array (the face inertia and the velocity before pressure included) is not on the
 //                            buffers' processor, or the buffers' processor is the GPU and none is available (the

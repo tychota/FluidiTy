@@ -182,6 +182,8 @@ struct ViscosityResult {
 //                           velocity_before_pressure is not the equations' array; its block_range is not every block;
 //                           a setting is out of range (max_pressure_iterations below 1, kept_response_count below 1 or
 //                           above 32); the equations hold a blocking-material face or a free solid;
+//                           rate_point_inputs.material_faces, free_solids or free_solid_motion_before_pressure is
+//                           not empty;
 //                           blocking_material_faces or outputs.blocking_material_velocity_after_pressure or a span of
 //                           `extra` is not empty, or outputs.sealed_gas_pressure does not hold one value for each
 //                           sealed gas blob of the equations; the pressure or

@@ -14,8 +14,8 @@
 //   than the CPU's.
 //   A free solid has slip length 0 (it sticks, design 06 decision 45) and no solid-flow face: the liquid at a point Q
 //   of its surface has the rigid velocity V + Omega x (Q - origin) of its motion. A rate point reads that velocity, not
-//   a slip length. Example: a free cube of 0.2 kg at the origin, at rest: mass 0.2, origin (0, 0, 0), solid_entry its
-//   index in the rate point inputs' solids.
+//   a slip length. Example: a free cube of 0.2 kg and 0.1 m side at the origin: mass 0.2, inertia 3.33e-4 kg m^2 on the
+//   diagonal (0.2 x 0.1^2 / 6), origin (0, 0, 0), solid_entry its index in the rate point inputs' solids.
 //
 // Sizes and offsets (static_assert below): ViscousMaterialFace 32 bytes (face_piece_index 0, material_set 4,
 //   face_mass 8, velocity_before_pressure 16, blocking_face_index 24, 4 bytes of tail padding),

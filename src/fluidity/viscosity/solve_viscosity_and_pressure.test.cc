@@ -29,6 +29,7 @@
 #include "fluidity/viscosity/velocity_solve.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -249,6 +250,45 @@ TEST(SolveViscosityAndPressure, EquationsWithACoupledTerm_AreBadInput) {
         SolveViscosityAndPressure(inputs, kDefaultSettings, nullptr, run->fixture->buffers(), run->solved->arrays);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error().error, ViscosityError::kBadInput);
+    EXPECT_EQ(run->solved->arrays.step_try, 0U);
+    EXPECT_TRUE(IsEveryOutputTheSentinel(*run));
+  }
+}
+
+TEST(SolveViscosityAndPressure, SolidRecordsInTheRatePointInputs_AreBadInput) {
+  const std::unique_ptr<JointRun> run = BuildChannelRun();
+  ASSERT_NE(run, nullptr);
+  const ViscousMaterialFace material_face = {
+      .face_piece_index = {.value = 0},
+      .material_set = 0,
+      .face_mass = 1.0,
+      .velocity_before_pressure = 0.0,
+      .blocking_face_index = kNoBlockingFace,
+  };
+  const FreeSolidForViscousSolve free_solid = {
+      .mass = 1.0,
+      .inertia_at_start = {.xx = 1, .xy = 0, .xz = 0, .yx = 0, .yy = 1, .yz = 0, .zx = 0, .zy = 0, .zz = 1},
+      .origin_at_start = {.x = 0, .y = 0, .z = 0},
+      .solid_entry = 0,
+  };
+  const std::array<ViscousMaterialFace, 1> one_material_face = {material_face};
+  const std::array<FreeSolidForViscousSolve, 1> one_free_solid = {free_solid};
+  const std::array<double, 6> one_motion{};
+  // Each of the three spans alone is enough.
+  for (int held = 0; held < 3; ++held) {
+    ViscosityInputs inputs = run->fixture->ToViscosityInputs();
+    if (held == 0) {
+      inputs.rate_point_inputs.material_faces = one_material_face;
+    } else if (held == 1) {
+      inputs.rate_point_inputs.free_solids = one_free_solid;
+    } else {
+      inputs.rate_point_inputs.free_solid_motion_before_pressure = one_motion;
+    }
+    ApplySentinels(*run);
+    const std::expected<ViscosityResult, ViscosityFailure> result =
+        SolveViscosityAndPressure(inputs, kDefaultSettings, nullptr, run->fixture->buffers(), run->solved->arrays);
+    ASSERT_FALSE(result.has_value()) << "span " << held;
+    EXPECT_EQ(result.error().error, ViscosityError::kBadInput) << "span " << held;
     EXPECT_EQ(run->solved->arrays.step_try, 0U);
     EXPECT_TRUE(IsEveryOutputTheSentinel(*run));
   }

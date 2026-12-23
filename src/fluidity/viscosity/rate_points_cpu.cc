@@ -139,37 +139,71 @@ ViscosityFailure CheckMaterialFaces(const RatePointInputs& inputs) {
   return {};
 }
 
-// Whether a free solid's mass is finite and above 0, its inertia and origin are finite, and its solid_entry is an index
-// of the solids.
-bool IsFreeSolidUsable(const FreeSolidForViscousSolve& solid, std::size_t solid_count) {
+// The first problem with a free solid's own values, else kNone: a mass that is not finite and above 0, an inertia or
+// an origin that is not finite, or a solid_entry that is not an index of the solids. The failure's magnitude is the
+// mass or the solid_entry; for an inertia or an origin that is not finite it is 0.
+ViscosityFailure CheckFreeSolidValues(const FreeSolidForViscousSolve& solid, std::size_t solid_count) {
   const Mat3& inertia = solid.inertia_at_start;
   const Vec3& origin = solid.origin_at_start;
-  const bool is_mass_usable = std::isfinite(solid.mass) && solid.mass > 0.0;
+  ViscosityFailure failure = BuildFailure(ViscosityError::kBadInput);
+  if (!std::isfinite(solid.mass) || solid.mass <= 0.0) {
+    failure.magnitude = solid.mass;
+    return failure;
+  }
   const bool is_inertia_finite = std::isfinite(inertia.xx) && std::isfinite(inertia.xy) && std::isfinite(inertia.xz)
       && std::isfinite(inertia.yx) && std::isfinite(inertia.yy) && std::isfinite(inertia.yz)
       && std::isfinite(inertia.zx) && std::isfinite(inertia.zy) && std::isfinite(inertia.zz);
   const bool is_origin_finite = std::isfinite(origin.x) && std::isfinite(origin.y) && std::isfinite(origin.z);
-  return is_mass_usable && is_inertia_finite && is_origin_finite && solid.solid_entry < solid_count;
+  if (!is_inertia_finite || !is_origin_finite) {
+    return failure;
+  }
+  if (solid.solid_entry >= solid_count) {
+    failure.magnitude = static_cast<double>(solid.solid_entry);
+    return failure;
+  }
+  return {};
 }
 
-// Whether the free solids and their motion before pressure are usable: each solid passes IsFreeSolidUsable, its slip
-// length is 0 when slip lengths are given (it sticks), and the motion is 6 finite values for each solid.
-bool AreFreeSolidsUsable(const RatePointInputs& inputs) {
+// The first problem with the free solids and their motion before pressure, else kNone. Each solid passes
+// CheckFreeSolidValues, names a contact solid that no earlier free solid names, and has slip length 0 when slip lengths
+// are given (it sticks); the motion is 6 finite values for each solid. The failure's magnitude is the offending value
+// when it is a number (the mass, the solid_entry, the slip length, the motion value), else the motion's size.
+ViscosityFailure CheckFreeSolids(const RatePointInputs& inputs) {
   const std::size_t solid_count = inputs.solids.size();
-  if (inputs.free_solid_motion_before_pressure.size() != 6 * inputs.free_solids.size()) {
-    return false;
+  const std::span<const FreeSolidForViscousSolve> free_solids = inputs.free_solids;
+  if (inputs.free_solid_motion_before_pressure.size() != 6 * free_solids.size()) {
+    ViscosityFailure failure = BuildFailure(ViscosityError::kBadInput);
+    failure.magnitude = static_cast<double>(inputs.free_solid_motion_before_pressure.size());
+    return failure;
   }
-  for (const FreeSolidForViscousSolve& solid : inputs.free_solids) {
-    if (!IsFreeSolidUsable(solid, solid_count)) {
-      return false;
+  for (std::size_t index = 0; index < free_solids.size(); ++index) {
+    const FreeSolidForViscousSolve& solid = free_solids[index];
+    const ViscosityFailure value_failure = CheckFreeSolidValues(solid, solid_count);
+    if (value_failure.error != ViscosityError::kNone) {
+      return value_failure;
+    }
+    // Free solids are few, so comparing each with the ones before it costs nothing.
+    for (std::size_t earlier = 0; earlier < index; ++earlier) {
+      if (free_solids[earlier].solid_entry == solid.solid_entry) {
+        ViscosityFailure failure = BuildFailure(ViscosityError::kBadInput);
+        failure.magnitude = static_cast<double>(solid.solid_entry);
+        return failure;
+      }
     }
     if (!inputs.solid_slip_length.empty() && inputs.solid_slip_length[solid.solid_entry] != 0.0) {
-      return false;
+      ViscosityFailure failure = BuildFailure(ViscosityError::kBadInput);
+      failure.magnitude = inputs.solid_slip_length[solid.solid_entry];
+      return failure;
     }
   }
-  return std::ranges::all_of(inputs.free_solid_motion_before_pressure, [](double motion) {
-    return std::isfinite(motion);
-  });
+  for (const double motion : inputs.free_solid_motion_before_pressure) {
+    if (!std::isfinite(motion)) {
+      ViscosityFailure failure = BuildFailure(ViscosityError::kBadInput);
+      failure.magnitude = motion;
+      return failure;
+    }
+  }
+  return {};
 }
 
 // Whether the range lies inside the grid's blocks.
@@ -194,8 +228,9 @@ ViscosityFailure CheckValues(const RatePointInputs& inputs) {
   if (!AreIngredientViscositiesUsable(inputs, *inputs.cells_from_particles[0]) || !AreSlipLengthsUsable(inputs)) {
     return BuildFailure(ViscosityError::kBadInput);
   }
-  if (!AreFreeSolidsUsable(inputs)) {
-    return BuildFailure(ViscosityError::kBadInput);
+  const ViscosityFailure free_solid_failure = CheckFreeSolids(inputs);
+  if (free_solid_failure.error != ViscosityError::kNone) {
+    return free_solid_failure;
   }
   if (!(inputs.step_duration > 0.0) || !std::isfinite(inputs.step_duration) || !IsRangeInsideGrid(inputs)) {
     return BuildFailure(ViscosityError::kBadInput);

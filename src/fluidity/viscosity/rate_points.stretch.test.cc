@@ -23,6 +23,7 @@
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
@@ -687,36 +688,97 @@ TEST(BuildRatePoints, FreeSolidMotionWrongSize_IsBadInput) {
   EXPECT_EQ(fixture->buffers().rate_point_step_try(), 0U);
 }
 
+// A second solid for the scene: a small box after the scene's domain box (entry 0), so a free solid at entry 1 has a
+// position in `free_solids` (0) and a solid_entry (1) that differ.
+contact::Solid BuildSmallBoxAfter(const contact::Solid& domain_box) {
+  contact::Solid small_box = domain_box;
+  small_box.shape = contact::SolidShape::kBox;
+  small_box.solid_id = domain_box.solid_id + 1;
+  small_box.half_size = {.x = 0.05, .y = 0.05, .z = 0.05};
+  small_box.closed = {};
+  return small_box;
+}
+
+// The slip length of each solid is read at its own entry: with the free solid at entry 1, a slip length at entry 0 is
+// allowed and one at entry 1 is not.
 TEST(BuildRatePoints, FreeSolidSlipLengthNonzero_IsBadInput) {
   const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
   ASSERT_NE(fixture, nullptr);
-  const std::array<FreeSolidForViscousSolve, 1> free_solids = {BuildFreeSolid(0)};
+  ASSERT_EQ(fixture->scene->solids.size(), 1U);
+  const std::array<contact::Solid, 2> solids = {
+      fixture->scene->solids[0],
+      BuildSmallBoxAfter(fixture->scene->solids[0]),
+  };
+  const std::array<FreeSolidForViscousSolve, 1> free_solids = {BuildFreeSolid(1)};
   const std::array<double, 6> still = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   RatePointInputs inputs = fixture->inputs();
+  inputs.solids = solids;
   inputs.free_solids = free_solids;
   inputs.free_solid_motion_before_pressure = still;
-  // Slip length 0 (and none given at all): the free solid sticks.
-  const std::array<double, 1> sticks = {0.0};
-  inputs.solid_slip_length = sticks;
+  // The domain box may slip; the free solid at entry 1 sticks: accepted. None given at all is accepted too.
+  const std::array<double, 2> box_slips = {0.01, 0.0};
+  inputs.solid_slip_length = box_slips;
   EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
   inputs.solid_slip_length = {};
   EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
-  const std::array<double, 1> slips = {0.01};
-  inputs.solid_slip_length = slips;
-  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  // The free solid at entry 1 slips, the domain box sticks.
+  const std::array<double, 2> free_solid_slips = {0.0, 0.01};
+  inputs.solid_slip_length = free_solid_slips;
+  const std::expected<void, ViscosityFailure> built = BuildRatePoints(inputs, fixture->buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(built.error().magnitude, 0.01);
   EXPECT_EQ(fixture->buffers().rate_point_step_try(), 0U);
-  const std::array<double, 1> slips_freely = {std::numeric_limits<double>::infinity()};
-  inputs.solid_slip_length = slips_freely;
+  const std::array<double, 2> free_solid_slips_freely = {0.0, std::numeric_limits<double>::infinity()};
+  inputs.solid_slip_length = free_solid_slips_freely;
   EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
-  // A solid_entry that is no solid, and a mass that is not above 0.
-  inputs.solid_slip_length = {};
+}
+
+TEST(BuildRatePoints, FreeSolidOfBadValues_IsBadInput) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_EQ(fixture->scene->solids.size(), 1U);
+  const std::array<double, 6> still = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  RatePointInputs inputs = fixture->inputs();
+  inputs.free_solid_motion_before_pressure = still;
+  // A solid_entry that is no solid.
   const std::array<FreeSolidForViscousSolve, 1> beyond_solids = {BuildFreeSolid(1)};
   inputs.free_solids = beyond_solids;
   EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  // A mass that is not above 0.
   std::array<FreeSolidForViscousSolve, 1> massless = {BuildFreeSolid(0)};
   massless[0].mass = 0.0;
   inputs.free_solids = massless;
   EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  // The same solid with a valid mass is accepted.
+  const std::array<FreeSolidForViscousSolve, 1> valid = {BuildFreeSolid(0)};
+  inputs.free_solids = valid;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
+}
+
+TEST(BuildRatePoints, TwoFreeSolidsOfOneSolidEntry_IsBadInput) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
+  ASSERT_NE(fixture, nullptr);
+  const std::array<contact::Solid, 2> solids = {
+      fixture->scene->solids[0],
+      BuildSmallBoxAfter(fixture->scene->solids[0]),
+  };
+  const std::array<double, 12> still{};
+  RatePointInputs inputs = fixture->inputs();
+  inputs.solids = solids;
+  inputs.solid_slip_length = {};
+  inputs.free_solid_motion_before_pressure = still;
+  // Entries 0 and 1 are accepted; entries 1 and 1 are kBadInput.
+  const std::array<FreeSolidForViscousSolve, 2> distinct = {BuildFreeSolid(0), BuildFreeSolid(1)};
+  inputs.free_solids = distinct;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
+  const std::array<FreeSolidForViscousSolve, 2> repeated = {BuildFreeSolid(1), BuildFreeSolid(1)};
+  inputs.free_solids = repeated;
+  const std::expected<void, ViscosityFailure> built = BuildRatePoints(inputs, fixture->buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(built.error().magnitude, 1.0);
+  EXPECT_EQ(fixture->buffers().rate_point_step_try(), 0U);
 }
 
 // The rate points do not read the records yet: with valid material faces and free solids the call gives the points,
