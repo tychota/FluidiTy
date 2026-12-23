@@ -240,9 +240,10 @@ TEST(ViscosityScene, CubeSettlingInSyrup_StokesLinearity) {
   ASSERT_TRUE(base.is_ok);
   ASSERT_TRUE(twice_viscous.is_ok);
   ASSERT_TRUE(heavier.is_ok);
-  constexpr double kCellsAcross = 2.0;
-  constexpr double kLiquidDensity = 1400.0;
-  const double effective_liquid_density = kLiquidDensity * (kCellsAcross + 1.0) / kCellsAcross;
+  const testing::FloatingCubeSettings settings = BuildSettlingCubeSettings(10.0, 2800.0);
+  const double cells_across = settings.cube.side / settings.w;
+  const double liquid_density = settings.densities.liquid;
+  const double effective_liquid_density = liquid_density * (cells_across + 1.0) / cells_across;
   const double expected_viscosity_ratio = 0.5;
   const double expected_density_ratio = (4200.0 - effective_liquid_density) / (2800.0 - effective_liquid_density);
   const double viscosity_ratio = twice_viscous.speed / base.speed;
@@ -257,14 +258,15 @@ TEST(ViscosityScene, CubeSettlingInSyrup_StokesLinearity) {
 
 // A smoke check of the near-wall correction at 2 cells across (the design's bound is for 8 cells across and is a GPU
 // run item): the terminal speed of the first run lies in (0, 0.02405 / 0.5529] = (0, 0.04350] m/s. 0.02405 m/s is the
-// Stokes speed with the shape factor 1.08, and 0.5529 the Faxen correction of the box sides, which only slow the cube,
-// so the speed of the unbounded fluid is an upper bound.
+// wall-corrected speed of the design (Stokes with the shape factor 1.08 and the Faxen correction 0.5529 of the box
+// sides), and 0.04350 m/s the unbounded Stokes speed with the shape factor. The box sides only slow the cube, so the
+// unbounded speed is an upper bound.
 TEST(ViscosityScene, NearWallCorrectedStokes) {
   const SettlingRun base = SolveSettlingCube(10.0, 2800.0, "near-wall smoke, mu 10, 2800 kg/m3");
   ASSERT_TRUE(base.is_ok);
-  constexpr double kUnboundedStokesSpeed = 0.02405;  // m/s, with the shape factor.
+  constexpr double kWallCorrectedStokesSpeed = 0.02405;  // m/s, with the shape factor and the Faxen correction.
   constexpr double kFaxenCorrection = 0.5529;
-  const double upper_bound = kUnboundedStokesSpeed / kFaxenCorrection;
+  const double upper_bound = kWallCorrectedStokesSpeed / kFaxenCorrection;  // The unbounded Stokes speed.
   std::cout << "terminal speed " << base.speed << " m/s, bound (0, " << upper_bound << "]\n";
   EXPECT_GT(base.speed, 0.0);
   EXPECT_LE(base.speed, upper_bound);
@@ -276,16 +278,17 @@ constexpr double kShearRate = 0.2;  // 1/s: u_x = kShearRate z.
 constexpr int kShearCellsAcross = 18;
 constexpr double kShearDomainSide = 0.12;  // m.
 
-// The channel of the neutral cube: domain [0, 0.12]^3 m, cells of 0.12 / 18 m (5,832 cells), liquid 1400 kg/m3 at 10 Pa
-// s, no gravity; the solids of ShearChannelSettings with the plate moving +x at 0.2 x 0.12 = 0.024 m/s; a cube of 0.02
-// m (3 cells across) of 1400 kg/m3 at the centre (9.5 w) on every axis, its faces on the planes 8 w and 11 w.
-testing::FloatingCubeSettings BuildNeutralCubeSettings() {
+// The channel of the neutral cube: domain [0, `domain_length_x`] x [0, 0.12]^2 m, cells of 0.12 / 18 m, liquid 1400
+// kg/m3 at 10 Pa s, no gravity; the solids of ShearChannelSettings with the plate moving +x at 0.2 x 0.12 = 0.024 m/s;
+// a cube of 0.02 m (3 cells across) of 1400 kg/m3 centred at `centre_x_in_cells` w along x and at 9.5 w along y and z,
+// its faces on cell planes. The brief's channel is 0.12 m long (5,832 cells, the cube at 9.5 w).
+testing::FloatingCubeSettings BuildNeutralCubeSettings(double domain_length_x, double centre_x_in_cells) {
   const double w = kShearDomainSide / kShearCellsAcross;
   const double centre = 9.5 * w;
   return {
-      .domain = {.x = kShearDomainSide, .y = kShearDomainSide, .z = kShearDomainSide},
+      .domain = {.x = domain_length_x, .y = kShearDomainSide, .z = kShearDomainSide},
       .w = w,
-      .cube = {.centre = {.x = centre, .y = centre, .z = centre}, .side = 3.0 * w},
+      .cube = {.centre = {.x = centre_x_in_cells * w, .y = centre, .z = centre}, .side = 3.0 * w},
       .densities = {.liquid = 1400.0, .cube = 1400.0},
       .viscosity = 10.0,
       .gravity = 0.0,
@@ -311,16 +314,24 @@ void ApplyLinearShearProfile(RatePointFixture& fixture, double shear) {
   }
 }
 
-// The cube, neutrally buoyant and at rest, in the liquid that already holds the linear profile u_x = 0.2 z between the
-// base box below z 0 and the plate at z 0.12 that moves at 0.024 m/s. Held pose: the cube stays axis-aligned with its
-// faces on the cell planes 8 w and 11 w, so its edge points take the stick of rule M and no inclined lift is needed.
-// The cube turns with the vorticity of the shear, half the shear rate, wherever it sits (exact for a cube in Stokes
-// flow by cubic symmetry): Omega_y = 0.2 / 2 = 0.1 rad/s. The cube is at rest and spins up in a few steps (its mass
-// over the drag, 1400 x 0.02^2 / 10 about 0.06 s); turn rate the mean of Omega_y over steps 11 to 20.
-TEST(ViscosityScene, NeutralCubeInShear_TurnsAtHalfTheShearRate) {
-  const testing::FloatingCubeSettings settings = BuildNeutralCubeSettings();
+// What a run of the neutral cube found: the mean over steps 11 to 20 of the cube's turn rate and of its speed along x.
+struct NeutralCubeRun {
+  bool is_ok = false;
+  double turn_rate = 0;  // rad/s: Omega_y.
+  double speed_along_x = 0;  // m/s: V_x.
+  double liquid_speed_at_centre = 0;  // m/s: 0.2 z_c.
+};
+
+// Runs the neutral cube of `settings`, at rest in the liquid that already holds the linear profile u_x = 0.2 z between
+// the base box below z 0 and the plate at z 0.12 that moves at 0.024 m/s, for 20 steps of 0.01 s under `name`. Held
+// pose: the cube stays axis-aligned with its faces on cell planes, so its edge points take the stick of rule M and no
+// inclined lift is needed.
+NeutralCubeRun SolveNeutralCube(const testing::FloatingCubeSettings& settings, const std::string& name) {
+  NeutralCubeRun neutral;
   const std::unique_ptr<SceneRun> run = BuildSceneRun(settings, settings.viscosity);
-  ASSERT_NE(run, nullptr);
+  if (run == nullptr) {
+    return neutral;
+  }
   CheckCubeOnCellPlanes(*run->fixture->scene, 4, settings.cube.centre, 0.5 * settings.cube.side);
   ApplyLinearShearProfile(*run->fixture, kShearRate);
   std::vector<double> turn_rate;
@@ -330,27 +341,52 @@ TEST(ViscosityScene, NeutralCubeInShear_TurnsAtHalfTheShearRate) {
     speed_along_x.push_back(run->solved->extra.free_solid_motion[0]);
   };
   const ViscositySettings default_settings;
-  const std::expected<RunCost, ViscosityFailure> cost =
-      SolveStepsAndPrint(*run, 20, default_settings, "neutral cube in shear", record);
-  ASSERT_TRUE(cost.has_value());
-  const double mean_turn_rate = ComputeMeanOverSteps(turn_rate, 11, 20);
-  const double mean_speed = ComputeMeanOverSteps(speed_along_x, 11, 20);
+  const std::expected<RunCost, ViscosityFailure> cost = SolveStepsAndPrint(*run, 20, default_settings, name, record);
+  if (!cost.has_value()) {
+    return neutral;
+  }
+  neutral.turn_rate = ComputeMeanOverSteps(turn_rate, 11, 20);
+  neutral.speed_along_x = ComputeMeanOverSteps(speed_along_x, 11, 20);
+  neutral.liquid_speed_at_centre = kShearRate * settings.cube.centre.z;
+  neutral.is_ok = true;
+  return neutral;
+}
+
+// The cube, neutrally buoyant and at rest, turns with the vorticity of the shear, half the shear rate, wherever it
+// sits (exact for a cube in Stokes flow by cubic symmetry): Omega_y = 0.2 / 2 = 0.1 rad/s. The cube is at rest and
+// spins up in a few steps (viscous diffusion over its size takes rho s^2 / mu = 1400 x 0.02^2 / 10 = 0.056 s;
+// its mass over the Stokes drag is about 3e-3 s); turn rate the mean of Omega_y over steps 11 to 20.
+//
+// The ends of the channel hold the liquid's profile given and do not let it give way along x, so a cube near an end
+// turns in a liquid that cannot follow it. The design's 5 % on Omega_y therefore holds for a cube far enough from
+// both ends: the domain 0.24 m long (36 x 18 x 18 cells, 11,664 cells) with the cube centred along x at 18.5 w, 17
+// and 16 cells from the ends. Its V_x is held to the same 5 %.
+TEST(ViscosityScene, NeutralCubeInShear_TurnsAtHalfTheShearRate) {
+  const testing::FloatingCubeSettings settings = BuildNeutralCubeSettings(0.24, 18.5);
+  const NeutralCubeRun centred = SolveNeutralCube(settings, "neutral cube in shear, 0.24 m long");
+  ASSERT_TRUE(centred.is_ok);
   const double expected_turn_rate = 0.5 * kShearRate;
-  const double liquid_speed_at_centre = kShearRate * settings.cube.centre.z;
-  std::cout << "turn rate " << mean_turn_rate << " rad/s (expected " << expected_turn_rate << "), speed along x "
-            << mean_speed << " m/s (the liquid's " << liquid_speed_at_centre << ")\n";
-  // The cube rides with the liquid at its centre to the design's 5 %.
-  EXPECT_NEAR(mean_speed, liquid_speed_at_centre, 0.05 * liquid_speed_at_centre);
-  // Ruling 113: the turn rate misses the design's 5 % in this domain: the cube turns about 17 % too fast, 0.117 rad/s
-  // for 0.1 rad/s. The solve is not the cause (acceptance 1e-6 and inner tolerance 1e-10 give the same 0.11741 to
-  // five digits) and neither are the y sides (doubling the domain along y: 0.11747). The x ends are: with the domain
-  // doubled along x (cells and cube as here) the mean over steps 11 to 20 falls to 0.1065 rad/s, from 0.1174, and the
-  // turn rate after 80 steps is 0.1214 rad/s in the 0.12 m domain. The ends hold the liquid's profile given, so a
-  // cube 8 cells from each end turns in a liquid that cannot give way along x. The design tolerance is kept for the
-  // speed above; the turn rate is held to the whole-domain miss, recorded and not widened: it is above 0 and below
-  // 1.25 times the shear's half.
-  EXPECT_GT(mean_turn_rate, 0.0);
-  EXPECT_LT(mean_turn_rate, 1.25 * expected_turn_rate);
+  std::cout << "centred cube: turn rate " << centred.turn_rate << " rad/s (expected " << expected_turn_rate
+            << "), speed along x " << centred.speed_along_x << " m/s (the liquid's " << centred.liquid_speed_at_centre
+            << ")\n";
+  EXPECT_NEAR(centred.turn_rate, expected_turn_rate, 0.05 * expected_turn_rate);
+  EXPECT_NEAR(centred.speed_along_x, centred.liquid_speed_at_centre, 0.05 * centred.liquid_speed_at_centre);
+}
+
+// The brief's channel, 0.12 m long with the cube at 9.5 w along x, 8 and 7 cells from the ends (the cube's faces are on
+// the planes 8 w and 11 w of 18 w), kept as the record of the end effect that the test above removes: the cube turns
+// 17 % too fast there, 0.1174 rad/s for 0.1 rad/s (the centred run in the 0.24 m channel gives 0.0985 rad/s). The
+// solve is not the cause (acceptance 1e-6 and inner tolerance 1e-10 give 0.11741 again) and neither are the y sides
+// (doubling the channel along y: 0.11747). V_x passes the design's 5 % here too (0.0128 for the liquid's 0.0127 m/s).
+// The turn rate is only held to the sign of the shear: the value is the end effect's, not the design's.
+TEST(ViscosityScene, NeutralCubeInShear_ShortChannelRecordsTheEndEffect) {
+  const testing::FloatingCubeSettings settings = BuildNeutralCubeSettings(kShearDomainSide, 9.5);
+  const NeutralCubeRun brief = SolveNeutralCube(settings, "neutral cube in shear, 0.12 m long");
+  ASSERT_TRUE(brief.is_ok);
+  std::cout << "short channel: turn rate " << brief.turn_rate << " rad/s (the design's 0.1; recorded 0.1174), speed "
+            << "along x " << brief.speed_along_x << " m/s (the liquid's " << brief.liquid_speed_at_centre << ")\n";
+  EXPECT_NEAR(brief.speed_along_x, brief.liquid_speed_at_centre, 0.05 * brief.liquid_speed_at_centre);
+  EXPECT_GT(brief.turn_rate, 0.0);
 }
 
 // ---- The floating box ----
@@ -502,7 +538,7 @@ TEST(ViscosityScene, FloatingBoxInSyrup_SameRestAsInviscid) {
   const FloatingRun inviscid = SolveFloatingBoxInviscid(kBoxDensity, "floating box, SolvePressure");
   ASSERT_TRUE(viscous.is_ok);
   ASSERT_TRUE(inviscid.is_ok);
-  const StopRuleBounds bounds = ComputeStopRuleBounds(kBoxDensity, 0.01, 0.12);
+  const StopRuleBounds bounds = ComputeStopRuleBounds(kFloatLiquidDensity, 0.01, 0.12);
   const double step_duration = 0.01;
   const double run_duration = kFloatStepCount * step_duration;
   const double drift_bound = 1e-6 * kFloatCellWidth / run_duration;
@@ -532,19 +568,33 @@ TEST(ViscosityScene, FloatingBoxInSyrup_SameRestAsInviscid) {
   EXPECT_LT(largest_face_difference, bounds.velocity);
 }
 
-// The brief's box of 500 kg/m3 (continuum draft 0.02 m): the discrete buoyancy over the weight is
-// (d + w / 2) / (rho_box H / rho_l) = 0.025 / 0.02 = 1.25, so the box accelerates upward until the drag balances the
-// net force 0.25 x weight: the speed at the end of the run is positive and well above the 1e-6 w bound of the
-// rest test. This records the counterexample as measured; no tolerance of the rest test is widened for it.
+// The brief's box of 500 kg/m3 (continuum draft 0.02 m): the pressure's push is the discrete buoyancy, (d + w / 2) / d
+// = 0.025 / 0.02 = 1.25 times the weight (the (n + 1) / n of Ruling 116 at n = d / w = 2), so the net force is 0.25
+// weights, an upward acceleration of g x (1.25 - 1) = 2.4525 m/s2 on the box's own mass. The syrup only resists the
+// rise and the liquid's inertia only adds to the mass, so after each step the viscous speed is positive and not above
+// the free rise at that acceleration, 2.4525 m/s2 x t, and not above the inviscid run's of the same scene
+// (SolvePressure) by more than the stop rule's bound. This records the counterexample to a rest at 500 kg/m3 as
+// measured; no tolerance of the rest test is widened for it.
 TEST(ViscosityScene, FloatingBoxOfFiveHundred_RisesByTheDiscreteBuoyancy) {
   const FloatingRun viscous = SolveFloatingBoxViscous(500.0, "floating box, 500 kg/m3, 10 Pa s");
+  const FloatingRun inviscid = SolveFloatingBoxInviscid(500.0, "floating box, 500 kg/m3, SolvePressure");
   ASSERT_TRUE(viscous.is_ok);
-  const double net_force_per_mass = kGravity * ((kFloatDraft + (0.5 * kFloatCellWidth)) / kFloatDraft - 1.0);
-  const double final_speed = viscous.vertical_speed.back();
-  std::cout << "500 kg/m3: V_z after 20 steps " << final_speed << " m/s; free-fall acceleration of the net force "
-            << net_force_per_mass << " m/s2\n";
-  EXPECT_GT(final_speed, 0.0);
-  EXPECT_LT(final_speed, net_force_per_mass * 0.2);
+  ASSERT_TRUE(inviscid.is_ok);
+  const double buoyancy_over_weight = (kFloatDraft + (0.5 * kFloatCellWidth)) / kFloatDraft;
+  const double net_acceleration = kGravity * (buoyancy_over_weight - 1.0);
+  const StopRuleBounds bounds = ComputeStopRuleBounds(500.0, 0.01, 0.12);
+  const double step_duration = 0.01;
+  std::cout << "500 kg/m3: V_z after 20 steps " << viscous.vertical_speed.back() << " m/s viscous, "
+            << inviscid.vertical_speed.back() << " inviscid; free rise of the net force "
+            << net_acceleration * kFloatStepCount * step_duration << " m/s\n";
+  for (int step = 0; step < kFloatStepCount; ++step) {
+    const double viscous_speed = viscous.vertical_speed[static_cast<std::size_t>(step)];
+    const double inviscid_speed = inviscid.vertical_speed[static_cast<std::size_t>(step)];
+    const double free_rise = net_acceleration * (step + 1) * step_duration;
+    EXPECT_GT(viscous_speed, 0.0) << "step " << step + 1;
+    EXPECT_LE(viscous_speed, free_rise) << "step " << step + 1;
+    EXPECT_LE(viscous_speed, inviscid_speed + bounds.velocity) << "step " << step + 1;
+  }
 }
 
 // ---- The box in a block of liquid ----

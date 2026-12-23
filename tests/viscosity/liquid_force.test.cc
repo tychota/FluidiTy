@@ -181,15 +181,21 @@ double FindLargestError(const std::vector<double>& values, double expected) {
 // drags it back: -0.04 N along x), and the domain box, which holds the liquid at the bottom, takes the same force the
 // other way (+0.04 N). The force of a step is the viscous push (N s) over dt.
 //
-// Ruling 113 (the x ends). The domain box closes the x ends at slip length 0, beside the plate's end columns. Measured
-// at the design size of 16 cells along x the plate's force is 0.0375 N, 15/16 of the design's 0.04 N (6.25 %), while
-// the domain box's is 0.04 N to 5e-12 N. The loss is a fixed end effect, the same in the runs of 16 and of 32 cells
-// (it is 0.0025 N in both): the likely cause is the rule that a rate point stores the lowest-index solid with a nonzero
-// coefficient (the domain box, index 0, over the plate, index 1) at the points that the end wall and the plate share;
-// that is not separately checked. The design's tolerance (1e-6) is kept on what is far from the ends: doubling the
-// length to 32 cells adds 16 cells of plate far from both ends, so the plate's force changes by exactly
-// mu x (0.2 m x 0.2 m) x U / H, the same 0.04 N, to 1e-6 (and the domain box's by +0.04 N): the end effect is the same
-// in both runs and cancels.
+// The plate's force over the whole domain is (15/16) of that, -(15/16) mu A U / H = -0.0375 N, for a reason that
+// follows from the storing rule (a rate point stores the solid of the lowest index with a nonzero coefficient). The
+// domain box (index 0, slip length 0) closes the x ends beside the plate's end columns. At each of the two corner edge
+// lines where the plate meets an x-end wall, the rate point reads the plate through du/dz and the end wall through
+// dw/dx; the end wall has a nonzero coefficient, so the point stores the domain box and folds the plate's term in at
+// the plate's known velocity, and the plate receives no push from that point. A corner line has one wet quarter, where
+// a point of the plate's interior line has two, so each corner line carries 1/2 of one of the 16 columns of the plate's
+// 16 cells along x, and the two corners together are one of the 16 columns: the plate keeps 15/16 of mu A U / H, the
+// same 1/16 (0.0025 N) at 32 cells. The domain box is exact (+0.04 N), because its stored coefficient at the corner
+// reads dw/dx and so lies along z. A probe with the plate's index below the box's gave -0.04 N, which confirms the
+// cause.
+//
+// Pinned to 1e-6 relative: the 16-cell plate at -(15/16) mu A U / H, the domain box at +mu A U / H, and the 16 cells
+// added by doubling the length to 32 (far from both ends, so the corners cancel) at mu A U / H on the plate and on the
+// box.
 TEST(LiquidForce, ShearedPlate_IsMuAUOverH) {
   const PlateRun design = SolveShearedPlate(16, "sheared plate, 16 cells along x");
   const PlateRun longer = SolveShearedPlate(32, "sheared plate, 32 cells along x");
@@ -223,20 +229,23 @@ TEST(LiquidForce, ShearedPlate_IsMuAUOverH) {
             << largest_box_difference_error << " N (limit " << 1e-6 * expected_force << ")\n";
   EXPECT_LT(largest_plate_difference_error, 1e-6 * expected_force);
   EXPECT_LT(largest_box_difference_error, 1e-6 * expected_force);
-  // The whole-domain value: the domain box holds the design's value, and the plate holds 15/16 of it (recorded).
+  // The whole-domain values: the domain box holds the design's value, and the plate 15/16 of it.
+  const double corner_loss_fraction = 1.0 / 16.0;
+  const double expected_plate_force = (1.0 - corner_loss_fraction) * expected_force;
   EXPECT_LT(FindLargestError(design.box_force, expected_force), 1e-6 * expected_force);
-  EXPECT_GT(-design.plate_force.back(), 0.9 * expected_force);
-  EXPECT_LT(-design.plate_force.back(), expected_force);
+  EXPECT_LT(FindLargestError(design.plate_force, -expected_plate_force), 1e-6 * expected_plate_force);
 }
 
 // ---- The Couette channels ----
 
 constexpr int kChannelCellCount = 16;  // Cells across the height of 1 m.
-constexpr int kLongChannelCellCount =
-    16;  // Cells along x of the longer channel: 3 cells from an end has 10 cells left.
+// Cells along x of the longer channel: 3 cells from an end has 10 cells left.
+constexpr int kLongChannelCellCount = 16;
 constexpr double kChannelCellWidth = 1.0 / kChannelCellCount;  // m.
 constexpr double kChannelStepDuration = 0.005;  // s.
 constexpr int kChannelStepCount = 10;
+constexpr double kFreeSlipRecordBound = 0.05;  // About twice the measured 1.83e-2: a record, not the design's.
+constexpr double kFarFromEndsRecordBound = 0.01;  // About twice the measured 5.3e-3: a record, not the design's.
 constexpr double kFarFromEndsInCells = 3.0;  // Ruling 113: the design's tolerance holds at least 3 cells from an x end.
 
 // The channel of n 16: `x_cell_count` cells along x (0: the default 2), 2 cells in y, 16 in z, the domain box +infinity
@@ -379,10 +388,12 @@ void WriteCouetteErrors(const std::string& name, const CouetteRuns& runs) {
 // faces of the first layer of cells above the base, at the ends), and it is not solve error: the acceptance 1e-12 and
 // the inner tolerance 1e-14 give the same 1.832e-2 to four digits. The ends are the cause, but their effect does not
 // fall to 1e-6 within 3 cells of an end: on the channel of 16 cells along x it is 5.3e-3 at 3 cells from an end,
-// 2.2e-3 at 6 and 1.2e-3 at 9 (and 5.0e-3 at 3 cells on 32 cells along x), falling about as the inverse of the
-// distance. So the design's 1e-6 is checked on the same channel with the liquid sticking at the x ends (the domain box
-// closes the x sides at slip length 0; ShearChannelSettings::ends_stick), the cause removed, and the free-slip numbers
-// are recorded with bounds that pin the record (5 % at the design size, 1 % at 3 cells or more), not the design.
+// 2.2e-3 at 6 and 1.2e-3 at 9 (and 5.0e-3 at 3 cells on 32 cells along x), falling faster than the inverse of the
+// distance (which would give 5.3e-3, 2.7e-3 and 1.8e-3). So the design's 1e-6 is checked on the same channel with the
+// liquid sticking at the x ends (the domain box closes the x sides at slip length 0; ShearChannelSettings::ends_stick),
+// the cause removed. The free-slip numbers are records of the measured values, not derived tolerances: each bound is
+// about twice the measurement (kFreeSlipRecordBound 5 % for 1.83e-2 at the design size, kFarFromEndsRecordBound 1 % for
+// 5.3e-3 at 3 cells or more), so that a change of the end treatment shows without claiming the design's accuracy.
 TEST(LiquidForce, CouetteFullStick_LinearProfile) {
   const auto profile = [](double z) {
     return z;
@@ -393,9 +404,9 @@ TEST(LiquidForce, CouetteFullStick_LinearProfile) {
   EXPECT_GT(runs.sticking_ends.face_count, 0U);
   EXPECT_LT(runs.sticking_ends.largest_relative_error, 1e-6);
   EXPECT_GT(runs.free_slip_ends.face_count, 0U);
-  EXPECT_LT(runs.free_slip_ends.largest_relative_error, 0.05);
+  EXPECT_LT(runs.free_slip_ends.largest_relative_error, kFreeSlipRecordBound);
   EXPECT_GT(runs.far_from_free_slip_ends.face_count, 0U);
-  EXPECT_LT(runs.far_from_free_slip_ends.largest_relative_error, 0.01);
+  EXPECT_LT(runs.far_from_free_slip_ends.largest_relative_error, kFarFromEndsRecordBound);
 }
 
 // Free slip: the base and the plate slide freely (slip length +infinity), the plate is at rest, and the liquid and its
@@ -425,7 +436,7 @@ TEST(LiquidForce, CouetteFreeSlip_PlugFlow) {
 // profile is u = U z / (H + lambda), which the ends and the start hold. With the liquid sticking at the x ends every X
 // face stays on it to 1e-6 of its value (decision 46: the slip coefficient is 0.5 / sqrt(d (d + lambda)) at a wall
 // point at distance d). Ruling 113 as for the full stick: with free-slip ends the whole-domain error at the design
-// size is 1.8 % and 5.3e-3 at 3 cells from an end of the longer channel, recorded.
+// size is 1.8 % and 5.3e-3 at 3 cells from an end of the longer channel, recorded with the same bounds.
 TEST(LiquidForce, CouettePartialSlip_NavierProfile) {
   constexpr double kHeight = 1.0;  // m.
   constexpr double kSlipLength = 1.0;  // m.
@@ -439,9 +450,9 @@ TEST(LiquidForce, CouettePartialSlip_NavierProfile) {
   EXPECT_GT(runs.sticking_ends.face_count, 0U);
   EXPECT_LT(runs.sticking_ends.largest_relative_error, 1e-6);
   EXPECT_GT(runs.free_slip_ends.face_count, 0U);
-  EXPECT_LT(runs.free_slip_ends.largest_relative_error, 0.05);
+  EXPECT_LT(runs.free_slip_ends.largest_relative_error, kFreeSlipRecordBound);
   EXPECT_GT(runs.far_from_free_slip_ends.face_count, 0U);
-  EXPECT_LT(runs.far_from_free_slip_ends.largest_relative_error, 0.01);
+  EXPECT_LT(runs.far_from_free_slip_ends.largest_relative_error, kFarFromEndsRecordBound);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
