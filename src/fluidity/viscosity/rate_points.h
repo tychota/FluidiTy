@@ -239,7 +239,12 @@ struct RatePointInputs {
 //        kLiquidAtEdgeNotConnected  the liquid quarters around an edge are not joined through open face pieces
 //                            (cell_index the cell that builds the edge); reported after any stretch point failure
 //        kTooFewNearbyFaces  the fit of a fitted shear point found no four independent positions (cell_index the
-//                            cell); reported after any stretch or edge shear failure
+//                            cell); reported after any stretch or edge shear failure. A known layout that gives it
+//                            is not supported: a material surface on a size change from the fine side, a layer of near
+//                            faces in the fine cells whose top lies on the change. The coarse cells over it read
+//                            faces of x and y in their own layer only, one plane, and the fine cells of the layer
+//                            have no read face of z within the window of the fit. The fit is not loosened, so the
+//                            build fails there
 //        kInternalFault      the search for the faces of a fit failed (cell_index the cell); reported with the fitted
 //                            failures, or the grouping of the list by face failed; on the GPU also the buffers hold no
 //                            order buffers, a prefix sum of the build fails with a buffer error that is neither a

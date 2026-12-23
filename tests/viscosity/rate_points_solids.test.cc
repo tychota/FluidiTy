@@ -5,11 +5,14 @@
 //
 // The scene: LiquidBlockInAirSettings, kSameSize, n 8, w = 1/8 m, liquid [1/4, 3/4]^3, a springy layer z in [1/4, 3/8]
 // whose faces within kFitReach of a liquid cell are near faces, and a free box 0.125 m wide at (0.4375, 0.4375,
-// 0.5625), its planes on the 1/8 lattice.
+// 0.5625), its planes on the 1/8 lattice. The fitted points beside a material are also built for every cell of the
+// same block cut by a size change at z 0.5 (kSizeChange), with a layer of near faces on either side of the change.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -80,12 +83,107 @@ TEST(RatePointsSolids, LayerAndFreeBox_EveryEdgeFollowsTheReference) {
   CheckScene(data->Scene(), (**built).cell_viscosity, "layer and free box");
 }
 
+// What the fitted points of every active cell of a fixture give, for a scene with near material faces.
+struct FittedPointsAtAMaterial {
+  std::vector<std::uint32_t> failed_cell_places;  // Ascending.
+  ViscosityError first_error = ViscosityError::kNone;  // The status of the first cell that failed, by cell place.
+  int fitted_cell_count = 0;
+  int material_entry_count = 0;
+  int nonzero_material_entry_count = 0;
+  // 1/s: the largest |rate| of a fitted point under a uniform velocity of the liquid and of every near face.
+  double largest_translation_rate = 0.0;
+};
+
+// Builds the fitted points of every active cell of `fixture` (BuildFittedPointsOfCell) and gathers what they give.
+// Each material entry must be the unknown of the cell's own near face of its axis with the lowest face place (design 06
+// "Stick", fitted points); a test fails here for one that is not.
+FittedPointsAtAMaterial BuildFittedPointsAtAMaterial(const testing::RatePointFixture& fixture) {
+  FittedPointsAtAMaterial gathered;
+  std::vector<double> cell_viscosity;
+  const EdgeShearInputs inputs = fixture.ToStepInputs(cell_viscosity);
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  const std::vector<ViscousMaterialFace>& material_faces = fixture.scene->material_faces;
+  const Vec3 uniform = {.x = 0.3, .y = -0.2, .z = 0.1};
+  const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < cell_places; ++place) {
+    const grid::CellPlaceIndex cell{.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
+      continue;
+    }
+    CellFittedPoints points;
+    const RatePointItemResult built = BuildFittedPointsOfCell(inputs, cell, points);
+    if (built.error != ViscosityError::kNone) {
+      if (gathered.failed_cell_places.empty()) {
+        gathered.first_error = built.error;
+      }
+      gathered.failed_cell_places.push_back(place);
+      continue;
+    }
+    gathered.fitted_cell_count += points.point_count > 0 ? 1 : 0;
+    const grid::CellFacePieces pieces = grid::FindFacePieces(tables, cell);
+    for (int point_number = 0; point_number < points.point_count; ++point_number) {
+      const FittedShearPoint& made = points.points[point_number];
+      double rate = made.point.rate_from_solids;
+      for (std::int32_t entry = 0; entry < made.point.coefficient_count; ++entry) {
+        const FaceCoefficient& stored = made.coefficients[entry];
+        grid::FacePlaceIndex face = stored.face_piece_index;
+        if (stored.face_piece_index.value >= kFirstMaterialUnknown) {
+          const std::size_t near_entry = stored.face_piece_index.value - kFirstMaterialUnknown;
+          EXPECT_LT(near_entry, material_faces.size()) << "cell place " << place;
+          if (near_entry >= material_faces.size()) {
+            continue;
+          }
+          face = material_faces[near_entry].face_piece_index;
+          std::uint32_t lowest_place = grid::kNoIndex;
+          for (int piece_number = 0; piece_number < pieces.count; ++piece_number) {
+            const grid::FacePlaceIndex own_face = pieces.faces[piece_number];
+            const bool is_near_face = FindMaterialFaceEntry(inputs.records, own_face) >= 0;
+            if (is_near_face && grid::ToAxis(own_face) == grid::ToAxis(face) && own_face.value < lowest_place) {
+              lowest_place = own_face.value;
+            }
+          }
+          EXPECT_EQ(face.value, lowest_place) << "cell place " << place;
+          ++gathered.material_entry_count;
+          gathered.nonzero_material_entry_count += stored.coefficient != 0.0 ? 1 : 0;
+        }
+        rate += stored.coefficient * math::ComputeAlongAxis(uniform, grid::ToAxis(face));
+      }
+      gathered.largest_translation_rate = std::max(gathered.largest_translation_rate, std::abs(rate));
+    }
+  }
+  return gathered;
+}
+
+// The liquid block of LiquidBlockInAirSettings, kSizeChange, n 8 (cells of 1/8 m below z 0.5, of 1/4 m above), with
+// the near faces of the layer in the range of z [low_z, high_z] (FindNearFacesInLayer) as material faces. The
+// geometry is the pressure module's, with no hand edit. Null when the scene or its near faces could not be made.
+std::unique_ptr<testing::RatePointFixture> BuildSizeChangeSceneWithLayer(double low_z, double high_z) {
+  std::unique_ptr<testing::RatePointFixture> fixture = testing::BuildRatePointFixture(
+      testing::LiquidBlockInAirSettings{.layout = testing::SceneLayout::kSizeChange, .n = 8, .solids = {}}
+  );
+  if (fixture == nullptr) {
+    return nullptr;
+  }
+  const std::unique_ptr<EdgeRuleSceneData> data = BuildEdgeRuleScene(*fixture->scene);
+  if (data == nullptr) {
+    return nullptr;
+  }
+  const std::vector<grid::FacePlaceIndex> layer_faces = FindNearFacesInLayer(data->Scene(), low_z, high_z);
+  if (layer_faces.empty()) {
+    return nullptr;
+  }
+  for (const grid::FacePlaceIndex face : layer_faces) {
+    fixture->scene->material_faces.push_back({.face_piece_index = face, .material_set = 0, .face_mass = 1.0});
+  }
+  return fixture;
+}
+
 // The fitted points of every cell beside a material, on the geometry the pressure module builds: no covered surface is
 // written by hand. A near face of a bottom-layer cell is half blocked (its open area halved and its entry behind a
 // blocking material face), so the cells it joins are crossed and their quarters, and their neighbours' quarters at the
-// shared edges, join fitted points. Every active cell builds its fitted points. Each material entry is the unknown of a
-// near face of the point's own cell, the one of its axis with the lowest face place (design 06 "Stick", fitted
-// points), and a uniform velocity, the liquid's and every near face's, reads rate 0 at every fitted point.
+// shared edges, join fitted points. Every active cell builds its fitted points, each material entry is the unknown of
+// the near face of its axis with the lowest face place among the point's own cell's, and a uniform velocity, the
+// liquid's and every near face's, reads rate 0 at every fitted point.
 TEST(RatePointsSolids, FittedPointsBesideAMaterial_ReadTheLowestOwnNearFaceOfEachAxis) {
   std::unique_ptr<testing::RatePointFixture> fixture = testing::BuildRatePointFixture(
       testing::LiquidBlockInAirSettings{.layout = testing::SceneLayout::kSameSize, .n = 8, .solids = {}}
@@ -110,52 +208,77 @@ TEST(RatePointsSolids, FittedPointsBesideAMaterial_ReadTheLowestOwnNearFaceOfEac
     }
   }
   ASSERT_TRUE(is_blocked);
+  const FittedPointsAtAMaterial gathered = BuildFittedPointsAtAMaterial(*fixture);
+  EXPECT_TRUE(gathered.failed_cell_places.empty()) << "first at cell place " << gathered.failed_cell_places.front();
+  EXPECT_GT(gathered.fitted_cell_count, 2);
+  EXPECT_GT(gathered.material_entry_count, 0);
+  EXPECT_LT(gathered.largest_translation_rate, 1e-12);
+}
+
+// A material layer on the coarse side of a size change, z in [0.5, 0.625], on the geometry the pressure module builds
+// with no hand edit: the fitted cells at the change own near faces and read them. Every active cell builds its fitted
+// points, some material entry has a coefficient other than 0, and a uniform velocity reads rate 0 at every fitted
+// point.
+TEST(RatePointsSolids, MaterialLayerOnTheCoarseSideOfASizeChange_EveryCellBuildsAndReadsIt) {
+  const std::unique_ptr<testing::RatePointFixture> fixture = BuildSizeChangeSceneWithLayer(0.5, 0.625);
+  ASSERT_NE(fixture, nullptr);
+  const FittedPointsAtAMaterial gathered = BuildFittedPointsAtAMaterial(*fixture);
+  EXPECT_TRUE(gathered.failed_cell_places.empty()) << "first at cell place " << gathered.failed_cell_places.front();
+  EXPECT_GT(gathered.nonzero_material_entry_count, 0);
+  EXPECT_LT(gathered.largest_translation_rate, 1e-12);
+}
+
+// An unsupported layout, pinned as failing (see BuildRatePoints): a material layer in the fine cells just under a size
+// change, z in [0.375, 0.5], its top on the change, on the geometry the pressure module builds with no hand edit. 20
+// cells fail kTooFewNearbyFaces, and the fit is not loosened. Each owns a near face, so each is at the material.
+// - The 4 coarse cells over the layer (centre z 0.625) own the z near faces on the change and no near face of x: the
+//   fit of x reads faces of their own coarse layer only, one plane, since the fine x faces under them are near faces.
+// - The 16 fine cells of the layer (centre z 0.4375) read both x and y, but their fit of z reads no face at all: both
+//   of their z faces are near faces, the next fine z faces down are 1.5 widths away, out of the window, and the coarse
+//   z faces up are 2.5. Their own near faces of z, the only positions, lie on one line.
+TEST(RatePointsSolids, MaterialLayerOnTheFineSideOfASizeChange_FailsTooFewNearbyFaces) {
+  const std::unique_ptr<testing::RatePointFixture> fixture = BuildSizeChangeSceneWithLayer(0.375, 0.5);
+  ASSERT_NE(fixture, nullptr);
+  const FittedPointsAtAMaterial gathered = BuildFittedPointsAtAMaterial(*fixture);
+  const std::vector<std::uint32_t> expected_failed_cell_places = {
+      37, 38, 41, 42, 122, 123, 126, 127, 184, 185, 188, 189, 242, 243, 246, 247, 304, 305, 308, 309,
+  };
+  EXPECT_EQ(gathered.first_error, ViscosityError::kTooFewNearbyFaces);
+  EXPECT_EQ(gathered.failed_cell_places, expected_failed_cell_places);
   std::vector<double> cell_viscosity;
   const EdgeShearInputs inputs = fixture->ToStepInputs(cell_viscosity);
-  const std::vector<ViscousMaterialFace>& material_faces = fixture->scene->material_faces;
-  const Vec3 uniform = {.x = 0.3, .y = -0.2, .z = 0.1};
-  int material_entry_count = 0;
-  int fitted_cell_count = 0;
-  const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  for (std::uint32_t place = 0; place < cell_places; ++place) {
+  const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
+  int coarse_cell_count = 0;
+  int fine_cell_count = 0;
+  for (const std::uint32_t place : gathered.failed_cell_places) {
+    SCOPED_TRACE(place);
     const grid::CellPlaceIndex cell{.value = place};
-    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
-      continue;
+    const FittedSolidPoint solid_point = FindFittedSolidPoint(inputs, cell);
+    EXPECT_TRUE(solid_point.is_material);
+    std::array<AxisFit, 3> fits{};
+    std::array<ViscosityError, 3> fit_errors{};
+    for (int axis_number = 0; axis_number < 3; ++axis_number) {
+      const auto axis = static_cast<Axis>(axis_number);
+      const auto fit_index = static_cast<std::size_t>(axis_number);
+      fit_errors[fit_index] = FindAxisFit(inputs, cell, axis, solid_point, fits[fit_index]).error;
     }
-    CellFittedPoints points;
-    const RatePointItemResult built = BuildFittedPointsOfCell(inputs, cell, points);
-    ASSERT_EQ(built.error, ViscosityError::kNone) << "cell place " << place;
-    fitted_cell_count += points.point_count > 0 ? 1 : 0;
-    const grid::CellFacePieces pieces = grid::FindFacePieces(tables, cell);
-    for (int point_number = 0; point_number < points.point_count; ++point_number) {
-      const FittedShearPoint& made = points.points[point_number];
-      double rate = made.point.rate_from_solids;
-      for (std::int32_t entry = 0; entry < made.point.coefficient_count; ++entry) {
-        const FaceCoefficient& stored = made.coefficients[entry];
-        grid::FacePlaceIndex face = stored.face_piece_index;
-        if (stored.face_piece_index.value >= kFirstMaterialUnknown) {
-          const std::size_t near_entry = stored.face_piece_index.value - kFirstMaterialUnknown;
-          ASSERT_LT(near_entry, material_faces.size());
-          face = material_faces[near_entry].face_piece_index;
-          // The lowest face place among the cell's own near faces of the face's axis.
-          std::uint32_t lowest_place = grid::kNoIndex;
-          for (int piece_number = 0; piece_number < pieces.count; ++piece_number) {
-            const grid::FacePlaceIndex own_face = pieces.faces[piece_number];
-            const bool is_near_face = FindMaterialFaceEntry(inputs.records, own_face) >= 0;
-            if (is_near_face && grid::ToAxis(own_face) == grid::ToAxis(face) && own_face.value < lowest_place) {
-              lowest_place = own_face.value;
-            }
-          }
-          EXPECT_EQ(face.value, lowest_place) << "cell place " << place;
-          ++material_entry_count;
-        }
-        rate += stored.coefficient * math::ComputeAlongAxis(uniform, grid::ToAxis(face));
-      }
-      EXPECT_NEAR(rate, 0.0, 1e-12) << "cell place " << place;
+    const double centre_z = grid::ComputeCellCenter(tables, cell).z;
+    if (centre_z == 0.625) {
+      ++coarse_cell_count;
+      EXPECT_LT(solid_point.material_points[0].entry, 0);
+      EXPECT_GE(solid_point.material_points[2].entry, 0);
+      EXPECT_EQ(fit_errors[0], ViscosityError::kTooFewNearbyFaces);
+    } else {
+      ++fine_cell_count;
+      EXPECT_EQ(centre_z, 0.4375);
+      EXPECT_EQ(fit_errors[0], ViscosityError::kNone);
+      EXPECT_EQ(fit_errors[1], ViscosityError::kNone);
+      EXPECT_EQ(fit_errors[2], ViscosityError::kTooFewNearbyFaces);
+      EXPECT_EQ(fits[2].faces.count, 0);
     }
   }
-  EXPECT_GT(fitted_cell_count, 2);
-  EXPECT_GT(material_entry_count, 0);
+  EXPECT_EQ(coarse_cell_count, 4);
+  EXPECT_EQ(fine_cell_count, 16);
 }
 
 // The torque arm of a free solid's coefficient runs from its origin to the point Q of the stick, not to the centre of
