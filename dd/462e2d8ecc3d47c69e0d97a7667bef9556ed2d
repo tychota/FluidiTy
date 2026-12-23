@@ -1,0 +1,35 @@
+docs/glossary.md
+  s_3c9d154010e85d::t_8cdca50ed078f3 421-422
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_5715069f2209c6 238-244
+src/fluidity/viscosity/rate_points_cpu.cc
+  s_3c9d154010e85d::t_ddf2a6dd3838fb 102-104
+src/fluidity/viscosity/solve_viscosity_and_pressure.h
+  s_3c9d154010e85d::t_b207e7cc3e5b51 26-35,46-48,56-59,70-72,112-117,119,124-126,130-132,134-137,157-163,167-171,181-186,198,202-204,206-212,225-233,244-250
+src/fluidity/viscosity/solve_viscosity_and_pressure.solids.test.cc
+  s_3c9d154010e85d::t_2160dc30124576 1-660
+src/fluidity/viscosity/solve_viscosity_and_pressure.test.cc
+  s_3c9d154010e85d::t_76fc642d8fd46b 230,233-236
+src/fluidity/viscosity/solve_viscosity_and_pressure_cpu.cc
+  s_3c9d154010e85d::t_0b529ac8771efd 1,4,23,36,41-46,71-75,161-167,169-170,190-196,198,200-201,208-209,245-354,465-480,485,492-556,598-599,609-611,622-623,628-629,631-632,637,643-652,661-664,681,684-713,864,949,964,1047-1049,1073-1074,1077,1082-1085,1107-1111,1113,1144-1157
+src/fluidity/viscosity/testing/rate_point_fixture.cc
+  s_3c9d154010e85d::t_45f6d29aca0f1d 158-173,184-185,189-191,209-215,246,249,253-260,267
+src/fluidity/viscosity/testing/rate_point_fixture.h
+  s_3c9d154010e85d::t_b01d40eb6f3531 140-142,197-199,201,210-214,226-228,232-233,237-238,243-245
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dd462e2d8ecc3d47c69e0d97a7667bef9556ed2d",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
