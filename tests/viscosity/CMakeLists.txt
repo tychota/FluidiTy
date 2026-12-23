@@ -94,6 +94,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  rate_points_solids_functional_test
+  SOURCES
+  rate_points_solids.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
   rate_points_fitted_functional_test
   SOURCES
   rate_points_fitted.test.cc

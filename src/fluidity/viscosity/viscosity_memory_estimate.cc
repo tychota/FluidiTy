@@ -115,7 +115,7 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
       BuildEntry("viscosity: rate points", points, kElementBytes<DeformationRatePoint>),
       BuildEntry("viscosity: coefficients", coefficients, kElementBytes<FaceCoefficient>),
       BuildEntry("viscosity: point uses", coefficients, kElementBytes<RatePointUse>),
-      BuildEntry("viscosity: first use of face", faces + 1, kElementBytes<std::uint32_t>),
+      BuildEntry("viscosity: first use of face", faces + settings.max_material_faces + 1, kElementBytes<std::uint32_t>),
       BuildEntry("viscosity: grouping destination", coefficients, kElementBytes<std::uint32_t>),
       BuildEntry("viscosity: grouping item order", coefficients, kElementBytes<std::uint32_t>),
       BuildEntry("viscosity: rate point rates", points, kDoubleBytes),

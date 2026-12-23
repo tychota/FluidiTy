@@ -81,6 +81,8 @@ struct HeldBufferLimits {
   std::int64_t max_rate_point_count = 0;
   std::int64_t max_coefficient_count = 0;
   std::uint32_t max_solids = 4;
+  std::uint32_t max_material_faces = 0;
+  std::uint32_t max_free_solids = 0;
   std::uint32_t max_ingredients = 1;
   std::uint32_t max_sealed_gas_blobs = 0;
 };
@@ -141,6 +143,10 @@ struct RatePointFixture {
     ViscosityInputs viscosity_inputs;
     viscosity_inputs.rate_point_inputs = inputs();
     viscosity_inputs.rate_point_inputs.face_inertia = nullptr;
+    // The joint solve does not take the near faces and free solids yet (Task 29): it keeps its kBadInput on them.
+    viscosity_inputs.rate_point_inputs.material_faces = {};
+    viscosity_inputs.rate_point_inputs.free_solids = {};
+    viscosity_inputs.rate_point_inputs.free_solid_motion_before_pressure = {};
     viscosity_inputs.pressure_equations = &scene->equations;
     viscosity_inputs.pressure_buffers = &pressure_buffers();
     viscosity_inputs.blocking_material_faces = scene->blocking_faces;
@@ -157,6 +163,9 @@ struct RatePointFixture {
         .ingredient_viscosity = ingredient_viscosity,
         .solids = scene->solids,
         .solid_slip_length = scene->solid_slip_length,
+        .material_faces = scene->material_faces,
+        .free_solids = scene->free_solids,
+        .free_solid_motion_before_pressure = scene->free_solid_motion_before_pressure,
         .face_inertia = face_inertia.has_value() ? &face_inertia->values : nullptr,
         .velocity_before_pressure = &velocity_before_pressure(),
         .step_duration = scene->step_duration,
@@ -244,6 +253,8 @@ std::unique_ptr<RatePointFixture> BuildRatePointFixture(const Settings& settings
   std::optional<HeldAmounts> amounts = BuildHeldAmounts(staggered_grid, fixture->geometry.step_try);
   HeldBufferLimits limits;
   limits.max_solids = static_cast<std::uint32_t>(fixture->scene->solids.size());
+  limits.max_material_faces = static_cast<std::uint32_t>(fixture->scene->material_faces.size());
+  limits.max_free_solids = static_cast<std::uint32_t>(fixture->scene->free_solids.size());
   limits.max_sealed_gas_blobs = static_cast<std::uint32_t>(fixture->scene->sealed_gas_blobs.size());
   std::optional<HeldBuffers> buffers = BuildHeldBuffers(staggered_grid, limits);
   fixture->face_inertia = pressure::BuildHeldFaceValues<double>(staggered_grid, 0.0);

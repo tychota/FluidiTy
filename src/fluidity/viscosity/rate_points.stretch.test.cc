@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -116,6 +117,8 @@ BuildHeldBuffers(const grid::StaggeredGrid& staggered_grid, std::int64_t max_rat
       .max_cell_count = cell_count,
       .max_rate_point_count = point_count,
       .max_coefficient_count = point_count * kMaxFacesPerRatePoint,
+      .max_material_faces = 8,
+      .max_free_solids = 4,
       .max_solids = 4,
       .max_ingredients = 64,  // The most any test here gives: one ingredient for each of 64 cells.
   };
@@ -805,14 +808,11 @@ TEST(BuildRatePoints, TwoFreeSolidsOfOneSolidEntry_IsBadInput) {
   EXPECT_EQ(fixture->buffers().rate_point_step_try(), 0U);
 }
 
-// The rate points do not read the records yet: with valid material faces and free solids the call gives the points,
-// the coefficients and the list by face that it gives with none.
-TEST(BuildRatePoints, ValidSolidRecords_LeaveTheRatePointsAsTheyAre) {
+// The records are stored beside the rate points: the buffers count them, hold the words of each material face (face
+// place and material set, then the bits of the face mass) and each free solid's 6 x 6 mass block and solid entry.
+TEST(BuildRatePoints, ValidSolidRecords_AreStoredBesideTheRatePoints) {
   const std::unique_ptr<Fixture> fixture = BuildFixture(testing::ClosedBoxSettings{});
   ASSERT_NE(fixture, nullptr);
-  ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value());
-  const RatePointsSnapshot without_records = ReadRatePoints(fixture->buffers());
-
   const std::array<ViscousMaterialFace, 2> material_faces = {BuildMaterialFace(5, 0), BuildMaterialFace(9, 2)};
   const std::array<FreeSolidForViscousSolve, 1> free_solids = {BuildFreeSolid(0)};
   const std::array<double, 6> motion = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6};
@@ -821,23 +821,24 @@ TEST(BuildRatePoints, ValidSolidRecords_LeaveTheRatePointsAsTheyAre) {
   inputs.free_solids = free_solids;
   inputs.free_solid_motion_before_pressure = motion;
   ASSERT_TRUE(BuildRatePoints(inputs, fixture->buffers()).has_value());
-  const RatePointsSnapshot with_records = ReadRatePoints(fixture->buffers());
-
-  ASSERT_EQ(with_records.points.size(), without_records.points.size());
-  ASSERT_EQ(with_records.coefficients.size(), without_records.coefficients.size());
-  for (std::size_t index = 0; index < with_records.points.size(); ++index) {
-    const DeformationRatePoint& point = with_records.points[index];
-    const DeformationRatePoint& plain = without_records.points[index];
-    EXPECT_EQ(point.cell.value, plain.cell.value);
-    EXPECT_EQ(point.first_coefficient, plain.first_coefficient);
-    EXPECT_EQ(point.coefficient_count, plain.coefficient_count);
-    EXPECT_EQ(point.point_weight, plain.point_weight);
-    EXPECT_EQ(point.rate_from_solids, plain.rate_from_solids);
-  }
-  for (std::size_t index = 0; index < with_records.coefficients.size(); ++index) {
-    EXPECT_EQ(with_records.coefficients[index].coefficient, without_records.coefficients[index].coefficient);
-  }
-  EXPECT_EQ(with_records.first_use_of_face, without_records.first_use_of_face);
+  EXPECT_EQ(fixture->buffers().material_face_count(), 2);
+  EXPECT_EQ(fixture->buffers().free_solid_count(), 1);
+  const ViscosityArrays& arrays = fixture->buffers().arrays();
+  EXPECT_EQ(arrays.material_face_words.data()[0].first_word, std::uint64_t{5});
+  EXPECT_EQ(arrays.material_face_words.data()[1].first_word, std::uint64_t{9} | (std::uint64_t{2} << 32U));
+  EXPECT_EQ(std::bit_cast<double>(arrays.material_face_words.data()[1].second_word), 1.0);
+  // The mass block of the free solid: its mass of 2 kg on the first three diagonal places, its inertia 0.1 on the rest.
+  const double* block = arrays.free_solid_blocks.data();
+  EXPECT_EQ(block[0], 2.0);
+  EXPECT_EQ(block[(6 * 2) + 2], 2.0);
+  EXPECT_EQ(block[(6 * 3) + 3], 0.1);
+  EXPECT_EQ(block[(6 * 5) + 5], 0.1);
+  EXPECT_EQ(block[1], 0.0);
+  EXPECT_EQ(arrays.free_solid_vectors.data()[std::size_t{6} * kFreeSolidEntryVector], 0.0);
+  // A call with none clears the counts.
+  ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value());
+  EXPECT_EQ(fixture->buffers().material_face_count(), 0);
+  EXPECT_EQ(fixture->buffers().free_solid_count(), 0);
 }
 
 TEST(BuildRatePoints, StaleGeometry_IsWrongStageOrder) {

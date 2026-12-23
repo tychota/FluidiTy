@@ -19,7 +19,7 @@
 //
 // Owns:    kMaxFacesPerRatePoint, kMaxRatePointsPerCell, kSolidPlaneTolerance, RatePointKind, FaceCoefficient,
 //          RatePointUse, DeformationRatePoint, ComputeStretchWeight, ComputeShearWeight, ComputeMixtureViscosity,
-//          ComputeViscousEffectPerStep
+//          ComputeViscousEffectPerStep, kFirstMaterialUnknown
 // Uses:    Axis (base/axis.h), CellId, FacePlaceIndex (grid/grid_ids.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h)
 // Used by: the rate point builder, the viscous operator and the step's planner
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-rate-points>
@@ -54,7 +54,13 @@ enum class RatePointKind : std::uint8_t {
   kFittedShear,  // Rate of shear between two axes, at a cell centre, from a local fit.
 };
 
-// One face piece of a rate point and the coefficient of its velocity.
+// The first value of FaceCoefficient::face_piece_index that names a material face unknown, not a face place: the entry
+// kFirstMaterialUnknown + m is the coefficient of the velocity w of material face m (the m-th entry of
+// RatePointInputs::material_faces). No grid has that many face places, so a value at or above it is never a place.
+inline constexpr std::uint32_t kFirstMaterialUnknown = 0x80000000U;
+
+// One face piece of a rate point and the coefficient of its velocity. An entry at or above kFirstMaterialUnknown is the
+// coefficient of a material face's velocity instead.
 struct FaceCoefficient {
   grid::FacePlaceIndex face_piece_index{};  // Valid for one grid version only.
   double coefficient = 0;  // 1/m. Multiplies the face velocity.

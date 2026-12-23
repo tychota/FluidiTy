@@ -20,7 +20,7 @@
 // Owns:    ViscosityBufferSettings, ComputeViscosityBufferBytes, ViscosityBuffers, ViscosityArrays, MaterialFaceWords,
 // BuildViscosityBuffers, kKeptDirectionCount,
 //          kSealedGasBlobVectors, the kBlob...Vector positions, kMaterialFaceVectors, kFreeSolidVectors,
-//          kFreeSolidBlockLength, kSolidPointValues, kPushValues
+//          kFreeSolidBlockLength, kFreeSolidEntryVector, kSolidPointValues, kPushValues
 // Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), RunOn (base/run_on.h), Buffer
 //          (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers (base/stable_order.h), CellValues and
 //          FaceValues (grid/grid_values.h), DeformationRatePoint and FaceCoefficient (viscosity/deformation_rate.h),
@@ -85,6 +85,11 @@ inline constexpr int kFreeSolidVectors = 12 * 6;
 // Doubles of one free solid's 6 x 6 block, and of its factor (A27).
 inline constexpr int kFreeSolidBlockLength = 36;
 
+// Which of the kFreeSolidVectors vectors of a free solid holds, in its first number, the solid_entry of the free solid
+// (its index in RatePointInputs::solids), as a double. BuildRatePoints writes it, so that a pass finds the free solid
+// whose motion a rate point's stored solid index names.
+inline constexpr int kFreeSolidEntryVector = 11;
+
 // Doubles beside every rate point for the solid it reads: the six coefficients R (A60). With the 4-byte solid index
 // they are the 52 bytes beside a rate point.
 inline constexpr int kSolidPointValues = 6;
@@ -126,6 +131,10 @@ std::uint64_t ComputeViscosityBufferBytes(const ViscosityBufferSettings& setting
 
 // 16 bytes of the material face entry (A26): the record of one material face that the later stages fill. Plain
 // words, so that the array has its 16 bytes before the stage that gives them names.
+//
+// BuildRatePoints writes each entry from the material face of RatePointInputs::material_faces at the same index:
+// first_word holds the face place in its low 32 bits and the material set in its high 32 bits, second_word the bits of
+// the face mass (kg) as a double (std::bit_cast). The face pass reads the mass there.
 struct MaterialFaceWords {
   std::uint64_t first_word = 0;
   std::uint64_t second_word = 0;
@@ -145,7 +154,8 @@ struct ViscosityArrays {
   Buffer<FaceCoefficient> coefficients;  // By rate point: max_coefficient_count.
   // By face: max_coefficient_count entries. Each is a rate point's index and its scaled coefficient on the face.
   Buffer<RatePointUse> point_uses;
-  Buffer<std::uint32_t> first_use_of_face;  // max_face_count + 1.
+  Buffer<std::uint32_t> first_use_of_face;  // max_face_count + max_material_faces + 1: the face places, then one
+                                            // unknown for each material face (kFirstMaterialUnknown), then the end.
   // The work arrays of the grouping that builds the two lists above (BuildGroupsByDestination): the face place of each
   // coefficient and the coefficients by face. Not read after the call.
   Buffer<std::uint32_t> grouping_destination;  // max_coefficient_count.
@@ -277,6 +287,23 @@ class ViscosityBuffers {
     rate_coefficient_count_ = rate_coefficient_count;
   }
 
+  // How many material faces and free solids the call that set the mark was given: the entries of material_face_words
+  // and the blocks of free_solid_blocks it wrote. 0 with the mark, and when the call had none.
+  [[nodiscard]] std::int32_t material_face_count() const {
+    return material_face_count_;
+  }
+  [[nodiscard]] std::int32_t free_solid_count() const {
+    return free_solid_count_;
+  }
+
+  // Sets the two counts of the records written, as set_rate_point_counts does for the points.
+  // clang-tidy: the two counts are in the order of their accessors.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  void set_record_counts(std::int32_t material_face_count, std::int32_t free_solid_count) {
+    material_face_count_ = material_face_count;
+    free_solid_count_ = free_solid_count;
+  }
+
  private:
   friend std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstimate(
       const ViscosityBufferSettings& settings,
@@ -294,6 +321,8 @@ class ViscosityBuffers {
   double rate_point_step_duration_ = 0;
   std::int32_t rate_point_count_ = 0;
   std::int32_t rate_coefficient_count_ = 0;
+  std::int32_t material_face_count_ = 0;
+  std::int32_t free_solid_count_ = 0;
 };
 
 // Builds the working buffers for the limits `settings`: one buffer for each array of

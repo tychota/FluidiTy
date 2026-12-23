@@ -21,6 +21,7 @@
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -29,9 +30,12 @@ constexpr double kStepDuration = 0.01;  // s, the scene's step.
 constexpr double kFaceArea = 0.01;  // m2.
 constexpr double kBlockedArea = 0.004;  // m2, the part of the face between cells 1 and 3 that its material blocks.
 constexpr double kViscosity = 50;  // Pa s.
-// The hand points that touch neither the near face nor the free solid (ReferenceRatePoint::touches_near_face and
-// touches_free_solid): the points that the check on the open twin compares in full.
-// No point touches both: 66 - 6 - 12.
+// The hand points that do not touch the near face (ReferenceRatePoint::touches_near_face): the points that the check on
+// the open twin compares in full. The twin keeps the free plate, which the builder reads since Task 27, so the 12
+// points on the plate are compared too: 66 - 6.
+constexpr int kPointsAwayFromNearFaceCount = 60;
+// The hand points that touch neither the near face nor the free solid (touches_free_solid too): 66 - 6 - 12 = 48. No
+// point touches both.
 constexpr int kPointsAwayFromNearFaceAndFreeSolidCount = 48;
 
 // The pressure numbers of the cells: cell n (1 to 7) is n - 1; the blob is kPressureBlob.
@@ -597,6 +601,9 @@ double FindBuilderCoefficientAt(const BuilderTable& table, const DeformationRate
     const FaceCoefficient& coefficient =
         table.snapshot
             .coefficients[static_cast<std::size_t>(point.first_coefficient) + static_cast<std::size_t>(entry)];
+    if (coefficient.face_piece_index.value >= kFirstMaterialUnknown) {
+      continue;  // The coefficient of a near face's unknown, compared on its own.
+    }
     const Vec3 face_position = grid::ComputeFacePosition(table.tables, coefficient.face_piece_index);
     const bool is_same_face = static_cast<int>(grid::ToAxis(coefficient.face_piece_index)) == axis
         && ComputeIsSamePosition(face_position, position);
@@ -620,9 +627,37 @@ int FindFaceAxis(Vec3 position) {
   return is_on_plane(position.y) ? 1 : 2;
 }
 
+// The builder's coefficient on the unknown of the near face in `point` (the sum of its material unknown entries),
+// plain.
+double FindBuilderNearFaceCoefficient(const BuilderTable& table, const DeformationRatePoint& point) {
+  double sum = 0;
+  for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
+    const FaceCoefficient& coefficient =
+        table.snapshot
+            .coefficients[static_cast<std::size_t>(point.first_coefficient) + static_cast<std::size_t>(entry)];
+    if (coefficient.face_piece_index.value >= kFirstMaterialUnknown) {
+      sum += coefficient.coefficient;
+    }
+  }
+  return sum;
+}
+
+// The builder's stored coefficient k (below 6) of the solid beside rate point `point_index`, with the scale divided out
+// (0 when the point stores no solid or its scale is 0).
+double FindBuilderSolidCoefficient(const BuilderTable& table, std::size_t point_index, int k) {
+  const ViscosityArrays& arrays = table.fixture->buffers().arrays();
+  const DeformationRatePoint& point = table.snapshot.points[point_index];
+  const double scale = std::sqrt(table.fixture->scene->step_duration * point.point_weight);
+  if (arrays.solid_index_of_point.data()[point_index] < 0 || !(scale > 0.0)) {
+    return 0.0;
+  }
+  return arrays.solid_point_coefficients.data()[(point_index * kSolidPointValues) + static_cast<std::size_t>(k)]
+      / scale;
+}
+
 // Which hand points a comparison takes in full.
 enum class PointSelection : std::uint8_t {
-  kAwayFromNearFaceAndFreeSolid,  // The points that touch neither the near face nor the free solid.
+  kAwayFromNearFace,  // The points that do not touch the near face (the free solid they may touch is read).
   kAll,
 };
 
@@ -630,7 +665,7 @@ bool ComputeIsSelected(const ReferenceRatePoint& point, PointSelection selection
   if (selection == PointSelection::kAll) {
     return true;
   }
-  return !point.touches_near_face && !point.touches_free_solid;
+  return !point.touches_near_face;
 }
 
 // A double with 17 significant digits, so that two doubles that differ by one bit print differently.
@@ -706,6 +741,33 @@ void ApplyRatePointComparison(
       }
     }
     double hand_sum_of_squares = 0;
+    // The coefficient on the near face's unknown w, and the six on the free solid's (V, Omega), when the scene has
+    // them.
+    if (reference.liquid_face_count == kInteriorFaceCount) {
+      double hand_near_face = 0;
+      for (const ReferenceRatePointEntry& entry : hand.entries) {
+        if (entry.unknown_index == kUnknownNearFace) {
+          hand_near_face += entry.coefficient;
+        }
+      }
+      const double built_near_face = FindBuilderNearFaceCoefficient(table, built);
+      if (!ComputeIsClose(built_near_face, hand_near_face)) {
+        differences += ToDifference("coefficient on the near face", built_near_face, hand_near_face);
+      }
+      hand_sum_of_squares += hand_near_face * hand_near_face;
+      for (int k = 0; k < 6; ++k) {
+        double hand_solid = 0;
+        for (const ReferenceRatePointEntry& entry : hand.entries) {
+          if (entry.unknown_index == kUnknownSolidMotion + k) {
+            hand_solid += entry.coefficient;
+          }
+        }
+        const double built_solid = FindBuilderSolidCoefficient(table, index, k);
+        if (!ComputeIsClose(built_solid, hand_solid)) {
+          differences += ToDifference("solid coefficient " + std::to_string(k), built_solid, hand_solid);
+        }
+      }
+    }
     for (int face = 0; face < reference.liquid_face_count; ++face) {
       const Vec3 position = reference.unknown_positions[ToIndex(face)];
       const double built_coefficient = FindBuilderCoefficientAt(table, built, FindFaceAxis(position), position);
@@ -806,30 +868,30 @@ std::string ToMessage(const std::vector<std::string>& lines) {
   return joined;
 }
 
-// The hand points that touch neither the near face nor the free solid, counted by the rule of ReferenceRatePoint:
-// the points that the twin check compares in full.
-int ComputePointCountAwayFromNearFaceAndFreeSolid(const CoupledTermsReference& reference) {
+// The hand points that do not touch the near face, counted by the rule of ReferenceRatePoint: the points that the twin
+// check compares in full.
+int ComputePointCountAwayFromNearFace(const CoupledTermsReference& reference) {
   int count = 0;
   for (const ReferenceRatePoint& point : reference.rate_points) {
-    count += ComputeIsSelected(point, PointSelection::kAwayFromNearFaceAndFreeSolid) ? 1 : 0;
+    count += ComputeIsSelected(point, PointSelection::kAwayFromNearFace) ? 1 : 0;
   }
   return count;
 }
 
 // The open twin with the free plate (the face between cells 1 and 3 open, no material, the plate still a free solid) is
-// what BuildRatePoints builds today. Every hand point that touches neither the near face nor the free solid, and every
-// hand face inertia (none of them is the near face or a face of the plate), equals the builder's on the twin. The cell
+// what BuildRatePoints builds. Every hand point that does not touch the near face (the 12 on the free plate included,
+// with their coefficients on its six numbers), and every hand face inertia (none of them is the near face or a face of
+// the plate), equals the builder's on the twin. The cell
 // and axes of a point stand for its position, which DeformationRatePoint does not have.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(CoupledTermsReference, HandTable_IsTheTableOfBuildRatePointsOnTheOpenTwinWithTheFreePlate) {
   const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});
   const std::optional<BuilderTable> table = BuildBuilderTable(BuildTwinSettings());
   ASSERT_TRUE(table.has_value());
-  const TableComparison comparison =
-      BuildTableComparison(reference, *table, PointSelection::kAwayFromNearFaceAndFreeSolid);
+  const TableComparison comparison = BuildTableComparison(reference, *table, PointSelection::kAwayFromNearFace);
   EXPECT_TRUE(comparison.mismatches.empty()) << ToMessage(comparison.mismatches);
-  EXPECT_EQ(comparison.compared_point_count, kPointsAwayFromNearFaceAndFreeSolidCount);
-  EXPECT_EQ(comparison.compared_point_count, ComputePointCountAwayFromNearFaceAndFreeSolid(reference));
+  EXPECT_EQ(comparison.compared_point_count, kPointsAwayFromNearFaceCount);
+  EXPECT_EQ(comparison.compared_point_count, ComputePointCountAwayFromNearFace(reference));
   EXPECT_EQ(comparison.compared_face_count, kInteriorFaceCount);
 }
 
@@ -839,7 +901,7 @@ TEST(CoupledTermsReference, HandTable_IsTheTableOfBuildRatePointsOnTheOpenTwinWi
 TEST(CoupledTermsReference, HandTableWithOneWrongCoefficient_DiffersFromTheOpenTwinWithTheFreePlate) {
   CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});
   const auto is_mutable = [](const ReferenceRatePoint& point) {
-    return ComputeIsSelected(point, PointSelection::kAwayFromNearFaceAndFreeSolid) && !point.entries.empty()
+    return ComputeIsSelected(point, PointSelection::kAwayFromNearFace) && !point.entries.empty()
         && point.entries.front().unknown_index < kInteriorFaceCount;
   };
   const auto mutated_point = std::ranges::find_if(reference.rate_points, is_mutable);
@@ -847,8 +909,7 @@ TEST(CoupledTermsReference, HandTableWithOneWrongCoefficient_DiffersFromTheOpenT
   mutated_point->entries.front().coefficient *= 1 + 1e-11;
   const std::optional<BuilderTable> table = BuildBuilderTable(BuildTwinSettings());
   ASSERT_TRUE(table.has_value());
-  const TableComparison comparison =
-      BuildTableComparison(reference, *table, PointSelection::kAwayFromNearFaceAndFreeSolid);
+  const TableComparison comparison = BuildTableComparison(reference, *table, PointSelection::kAwayFromNearFace);
   ASSERT_EQ(comparison.mismatches.size(), 1U) << ToMessage(comparison.mismatches);
   EXPECT_EQ(comparison.mismatches.front().rfind(mutated_point->name + ":", 0), 0U) << comparison.mismatches.front();
 }
@@ -916,7 +977,7 @@ TEST(CoupledTermsReference, DrivenOpenTwinPlateShearPoint_HasTheHandRateFromSoli
 // kLiquidAtEdgeNotConnected). Then all 66 points and the 11 face inertias of the full scene equal the hand table's. The
 // columns on the near face and on the six solid numbers are compared when the builder stores them.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(CoupledTermsReference, DISABLED_HandTable_IsTheBuiltTableWithJoiningNearFacesAndFreeSolidsInTheRatePoints) {
+TEST(CoupledTermsReference, HandTable_IsTheBuiltTableWithJoiningNearFacesAndFreeSolidsInTheRatePoints) {
   const CoupledTermsReference reference = BuildCoupledTermsReference({.viscosity = kViscosity});
   const std::optional<BuilderTable> table = BuildBuilderTable(testing::CoupledTermsSceneSettings{});
   ASSERT_TRUE(table.has_value());

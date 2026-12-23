@@ -84,6 +84,8 @@ std::optional<HeldBuffers> BuildHeldBuffers(const grid::StaggeredGrid& staggered
       .max_rate_point_count = point_count,
       .max_coefficient_count = coefficient_count,
       .max_sealed_gas_blobs = limits.max_sealed_gas_blobs,
+      .max_material_faces = limits.max_material_faces,
+      .max_free_solids = limits.max_free_solids,
       .max_solids = limits.max_solids,
       .max_ingredients = limits.max_ingredients,
   };
@@ -258,6 +260,13 @@ EdgeShearInputs RatePointFixture::ToStepInputs(std::vector<double>& cell_viscosi
       .solid_slip_length = scene->solid_slip_length.empty() ? nullptr : scene->solid_slip_length.data(),
       .solid_count = static_cast<int>(scene->solids.size()),
       .velocity_before_pressure = velocity_before_pressure().data(),
+      .records = {
+          .material_faces = scene->material_faces.data(),
+          .material_face_count = static_cast<int>(scene->material_faces.size()),
+          .free_solids = scene->free_solids.data(),
+          .free_solid_count = static_cast<int>(scene->free_solids.size()),
+          .free_solid_motion_before_pressure = scene->free_solid_motion_before_pressure.data(),
+      },
   };
 }
 

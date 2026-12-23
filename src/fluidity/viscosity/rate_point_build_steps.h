@@ -100,6 +100,10 @@ struct RatePointBuildCall {
   std::uint32_t* first_point_of_cell = nullptr;
   std::uint32_t* first_coefficient_of_cell = nullptr;
   std::uint32_t* first_point_of_block = nullptr;  // Cell blocks of the grid + 1 entries.
+  // The solid stored beside each rate point (A60): max_point_count entries of the solid index (-1: none) and
+  // kSolidCoefficientCount coefficients R each, plain. Null: not written (the GPU build, which holds no solid records).
+  std::int32_t* solid_index_of_point = nullptr;
+  double* solid_point_coefficients = nullptr;
 };
 
 // The number of cell places of the call's range.
@@ -246,7 +250,9 @@ ComputeCellPointsFailureKey(const RatePointBuildCall& call, std::uint32_t item, 
 
 // Writes the points of `built` (`point_count` entries, each with a `point` and its `coefficients`) at the next free
 // place of `points`, and their coefficients at the next free places of `coefficients`; each point's first_coefficient
-// is set to its place. Advances `next_point` and `next_coefficient`.
+// is set to its place. Advances `next_point` and `next_coefficient`. When `solid_index_of_point` is not null, writes
+// beside each point its solid index and, in `solid_point_coefficients`, its six coefficients R (a point with no solid
+// holds -1 and zeros).
 template <typename BuiltPoint>
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: two running places (next point and next coefficient) that the call sites name.
@@ -256,12 +262,21 @@ FLUIDITY_CPU_AND_GPU inline void WriteBuiltPoints(
     DeformationRatePoint* points,
     FaceCoefficient* coefficients,
     std::uint32_t& next_point,
-    std::int32_t& next_coefficient
+    std::int32_t& next_coefficient,
+    std::int32_t* solid_index_of_point = nullptr,
+    double* solid_point_coefficients = nullptr
 ) {
   for (int point_number = 0; point_number < point_count; ++point_number) {
     DeformationRatePoint point = built[point_number].point;
     point.first_coefficient = next_coefficient;
     points[next_point] = point;
+    if (solid_index_of_point != nullptr) {
+      solid_index_of_point[next_point] = built[point_number].solid.solid_index;
+      for (int value = 0; value < kSolidCoefficientCount; ++value) {
+        solid_point_coefficients[(static_cast<std::uint64_t>(next_point) * kSolidCoefficientCount) + value] =
+            built[point_number].solid.coefficients[value];
+      }
+    }
     for (int entry = 0; entry < point.coefficient_count; ++entry) {
       coefficients[next_coefficient + entry] = built[point_number].coefficients[entry];
     }
@@ -324,6 +339,14 @@ FLUIDITY_CPU_AND_GPU inline CellPointsResult WritePointsOfCellAt(const RatePoint
       outcome.detail = kCellPointsStretchDetail;
       return outcome;
     }
+    if (call.solid_index_of_point != nullptr) {
+      for (std::uint32_t stretch = 0; stretch < 3; ++stretch) {
+        call.solid_index_of_point[next_point + stretch] = -1;
+        for (int value = 0; value < kSolidCoefficientCount; ++value) {
+          call.solid_point_coefficients[(std::uint64_t{next_point + stretch} * kSolidCoefficientCount) + value] = 0.0;
+        }
+      }
+    }
     next_point += 3;
     next_coefficient += ComputeStretchCoefficientCount(call.inputs.tables, call.inputs.geometry.face_pieces, cell);
   }
@@ -334,7 +357,9 @@ FLUIDITY_CPU_AND_GPU inline CellPointsResult WritePointsOfCellAt(const RatePoint
       call.points,
       call.coefficients,
       next_point,
-      next_coefficient
+      next_coefficient,
+      call.solid_index_of_point,
+      call.solid_point_coefficients
   );
   WriteBuiltPoints(
       fitted_points.points,
@@ -342,7 +367,9 @@ FLUIDITY_CPU_AND_GPU inline CellPointsResult WritePointsOfCellAt(const RatePoint
       call.points,
       call.coefficients,
       next_point,
-      next_coefficient
+      next_coefficient,
+      call.solid_index_of_point,
+      call.solid_point_coefficients
   );
   return outcome;
 }

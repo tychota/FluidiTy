@@ -64,7 +64,8 @@
 //          ComputeMovedCoord, FindActiveCellAtCoord, FindFaceAtCoord, ToEdgeCellCoord, ComputeQuarterVolume,
 //          ComputeIsEdgeCellCrossed, ComputeIsOpenConnection, ComputeSquaredCellOffset, ReplacementPairSearch,
 //          ApplyBetterReplacementPair, FindReplacementPair, kMaxEdgeShearCoefficients, EdgeShearTerms, ApplyFaceTerm,
-//          ApplyDerivativeTerms
+//          ApplyDerivativeTerms, SolidRecordInputs, FindMaterialFaceEntry, FindFreeSolidEntry, kSolidCoefficientCount,
+//          PointSolid, SolidTermSet, FindSolidOrigin, ApplySolidTerm, ApplyFinalSolidTerms
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h),
 //          GridTables, FindCellLow, ToCellId, ToAxis, FindCellPlace, FindFacePlace, ComputeFaceArea,
 //          ComputeFacePosition, ComputeCellCenter, ComputeCellWidth (grid/grid_tables.h), FindFacePieces,
@@ -81,6 +82,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "fluidity/base/axis.h"
@@ -98,6 +100,7 @@
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/fitted_change.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 
@@ -341,6 +344,17 @@ FLUIDITY_CPU_AND_GPU inline RatePointItemResult BuildStretchPointsOfCell(
 
 // ---- Edge shear points ----
 
+// The near material faces and the free solids of the step, as the edge shear and fitted steps read them. The default
+// value means none: no face is a near face, no solid is free, and no solid term is stored (the GPU build passes it).
+struct SolidRecordInputs {
+  const ViscousMaterialFace* material_faces = nullptr;  // material_face_count entries.
+  int material_face_count = 0;
+  const FreeSolidForViscousSolve* free_solids = nullptr;  // free_solid_count entries.
+  int free_solid_count = 0;
+  // V (m/s) then Omega (rad/s) of each free solid before pressure, 6 per free solid in the order of free_solids.
+  const double* free_solid_motion_before_pressure = nullptr;
+};
+
 // What the edge shear steps read, on one processor.
 struct EdgeShearInputs {
   grid::GridTables tables{};
@@ -360,22 +374,52 @@ struct EdgeShearInputs {
   // m/s, by face place: the velocity of a face given in a stretch point (a piece with face inertia 0). Read by
   // ApplyGivenStretchFaces only.
   const double* velocity_before_pressure = nullptr;
+  SolidRecordInputs records{};  // The near faces and the free solids; none by default.
 };
 
-// The class rule M gives one face of a pair, by the first test that holds: no face place, then read as solved, then
-// read as a solid-flow face, then not read. The near material faces and the faces in or on a free solid, the two other
-// missing classes of design 06, wait for the inputs that name them (RatePointInputs has no material faces or free
-// solids yet).
+// The class rule M gives one face of a pair, by the first test that holds: no face place (no place), a near material
+// face (m2), a face centre in or on a free solid (m3), then read as solved, read as a solid-flow face, then not read
+// (not read).
 enum class EdgeFaceClass : std::uint8_t {
   kSolved,  // Read: face inertia above 0 and not closed.
   kSolidFlowFace,  // Read: closed, kLiquidToSolid, on the surface of a fixed solid, a driven solid or the domain box.
-  kMissingNoPlace,  // Missing: no face place (beyond the grid).
-  kMissingNotRead,  // Missing: closed or of face inertia 0, and no solid-flow face.
+  kMissingNoPlace,  // Missing (no place): no face place (beyond the grid).
+  kMissingNotRead,  // Missing (not read): closed or of face inertia 0, and no solid-flow face.
+  kMissingNearMaterial,  // Missing (m2): the place is a material_faces entry. The material's surface is taken at h / 2.
+  kMissingInFreeSolid,  // Missing (m3): the face centre is in or on a free solid (ComputeDistanceToSolid at most the
+                        // tolerance). A free solid has no solid-flow face.
 };
 
 // Whether rule M reads a face of this class.
 FLUIDITY_CPU_AND_GPU inline bool ComputeIsEdgeFaceRead(EdgeFaceClass face_class) {
   return face_class == EdgeFaceClass::kSolved || face_class == EdgeFaceClass::kSolidFlowFace;
+}
+
+// The index of the entry of records.material_faces that stands for `face`, or -1 when none names it. Two entries on one
+// face place (two blocking sets hold the face): the one with the larger face_mass, the lower index on a tie.
+FLUIDITY_CPU_AND_GPU inline int FindMaterialFaceEntry(const SolidRecordInputs& records, grid::FacePlaceIndex face) {
+  int best_entry = -1;
+  for (int entry = 0; entry < records.material_face_count; ++entry) {
+    if (records.material_faces[entry].face_piece_index.value != face.value) {
+      continue;
+    }
+    if (best_entry < 0 || records.material_faces[entry].face_mass > records.material_faces[best_entry].face_mass) {
+      best_entry = entry;
+    }
+  }
+  return best_entry;
+}
+
+// The index in records.free_solids of the free solid that is the solid `solid_index` of the inputs' solids, or -1 when
+// that solid is not free.
+FLUIDITY_CPU_AND_GPU inline int FindFreeSolidEntry(const SolidRecordInputs& records, int solid_index) {
+  const auto wanted_solid_entry = static_cast<std::uint32_t>(solid_index);
+  for (int entry = 0; entry < records.free_solid_count; ++entry) {
+    if (records.free_solids[entry].solid_entry == wanted_solid_entry) {
+      return entry;
+    }
+  }
+  return -1;
 }
 
 // `vector` with its part along `axis` set to `value`.
@@ -445,13 +489,27 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeHasFaceInertia(const EdgeShearInputs& in
 // Gives the class rule M gives the face at `face`. `cell_width` (m) is the width of the cells of the pair, for the
 // tolerance kSolidPlaneTolerance x cell_width.
 //
-// Method: the tests in the order of EdgeFaceClass. A face is solved when it is not closed and has inertia: face_inertia
-//   above 0, or without that array a piece whose ends are kLiquidToLiquid or kLiquidToAir. A solid-flow face is closed,
-//   has ends kLiquidToSolid and has its centre within the tolerance of the surface of one of the solids.
+// Method: the tests in the order of EdgeFaceClass: a face place the near faces name is (m2), a face centre within the
+//   tolerance of a free solid (in it or on it) is (m3), and a free solid is never a solid-flow face. A face is solved
+//   when it is not closed and has inertia: face_inertia above 0, or without that array a piece whose ends are
+//   kLiquidToLiquid or kLiquidToAir. A solid-flow face is closed, has ends kLiquidToSolid and has its centre within the
+//   tolerance of the surface of one of the solids.
 FLUIDITY_CPU_AND_GPU inline EdgeFaceClass
 ComputeEdgeFaceClass(const EdgeShearInputs& inputs, grid::FacePlaceIndex face, double cell_width) {
   if (face.value == grid::kNoIndex) {
     return EdgeFaceClass::kMissingNoPlace;
+  }
+  if (FindMaterialFaceEntry(inputs.records, face) >= 0) {
+    return EdgeFaceClass::kMissingNearMaterial;
+  }
+  const Vec3 centre = grid::ComputeFacePosition(inputs.tables, face);
+  const double tolerance_length = kSolidPlaneTolerance * cell_width;
+  for (int free_entry = 0; free_entry < inputs.records.free_solid_count; ++free_entry) {
+    const contact::Solid& free_solid = inputs.solids[inputs.records.free_solids[free_entry].solid_entry];
+    const double distance = contact::ComputeDistanceToSolid(free_solid, free_solid.pose_at_step_start, centre).distance;
+    if (distance <= tolerance_length) {
+      return EdgeFaceClass::kMissingInFreeSolid;
+    }
   }
   const pressure::FacePieceGeometry& piece = inputs.geometry.face_pieces[face.value];
   const bool is_closed = ComputeIsEdgeFaceClosed(inputs, face);
@@ -460,9 +518,10 @@ ComputeEdgeFaceClass(const EdgeShearInputs& inputs, grid::FacePlaceIndex face, d
     return EdgeFaceClass::kSolved;
   }
   if (is_closed && piece.ends == pressure::FacePieceEnds::kLiquidToSolid) {
-    const Vec3 centre = grid::ComputeFacePosition(inputs.tables, face);
-    const double tolerance_length = kSolidPlaneTolerance * cell_width;
     for (int solid_index = 0; solid_index < inputs.solid_count; ++solid_index) {
+      if (FindFreeSolidEntry(inputs.records, solid_index) >= 0) {
+        continue;
+      }
       const contact::Solid& solid = inputs.solids[solid_index];
       const double distance = contact::ComputeDistanceToSolid(solid, solid.pose_at_step_start, centre).distance;
       if (math::Abs(distance) <= tolerance_length) {
@@ -898,8 +957,14 @@ FLUIDITY_CPU_AND_GPU inline EdgeFrame FindEdgeFrame(
 }
 
 // Whether the face of `axis` whose high cell is at `high_coord` is an open connection: the face piece exists, has an
-// open area above 0, and both cells it joins hold liquid (filled_volume above 0, a surface cell whose centre lies in
-// air included).
+// open area above 0 or is a blocking material face, and both cells it joins hold liquid (filled_volume above 0, a
+// surface cell whose centre lies in air included).
+//
+// A blocking material face (a material_faces entry with a blocking_face_index) is a connection although its open area
+// is 0, a departure from the open-connection rule of Ruling 69: the liquid beside it sticks to the material, which
+// carries it along (the near face unknown), so the wet quarters on its two sides are one body of liquid. Without
+// this, a fully blocked face between two wet cells would leave the wet quarters of an edge unconnected and the edge
+// would fail kLiquidAtEdgeNotConnected. This is an owner item.
 FLUIDITY_CPU_AND_GPU inline bool ComputeIsOpenConnection(
     const EdgeShearInputs& inputs,
     Axis axis,
@@ -907,7 +972,14 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeIsOpenConnection(
     grid::CellCoord high_coord
 ) {
   const grid::FacePlaceIndex face = FindFaceAtCoord(inputs.tables, axis, size_level, high_coord);
-  if (face.value == grid::kNoIndex || inputs.geometry.face_pieces[face.value].open_area <= 0.0) {
+  if (face.value == grid::kNoIndex) {
+    return false;
+  }
+  const bool is_open = inputs.geometry.face_pieces[face.value].open_area > 0.0;
+  const int material_entry = FindMaterialFaceEntry(inputs.records, face);
+  const bool is_blocking_material =
+      material_entry >= 0 && inputs.records.material_faces[material_entry].blocking_face_index != kNoBlockingFace;
+  if (!is_open && !is_blocking_material) {
     return false;
   }
   const grid::CellCoord low_coord = ComputeMovedCoord(high_coord, axis, -1);
@@ -962,6 +1034,11 @@ struct EdgeDerivativeResult {
   // 1/m, on the read face: -/+ 0.5 / sqrt(d (d + lambda)), minus when the read face is the lower one. 0 for no solid.
   double coefficient = 0;
   Vec3 velocity{};  // m/s, world: the solid's at Q (rule (a)), else 0.
+  // The index in material_faces of the near face the stick of (m2) reads, else -1. Then solid_index is -1, the
+  // stick_distance is h / 2 and the coefficient is -/+ 0.5 / d = -/+ 1 / h on the read face, with the opposite one on
+  // the near face's unknown w.
+  int material_entry = -1;
+  Vec3 point_q{};  // m, world: the point Q of rule (a), the middle of the pair on its plane; set with solid_index.
   // The pair of rule (b), lower face first; kNoIndex both when there is none or the result is not rule (b).
   grid::FacePlaceIndex replacement_faces[2] = {{.value = grid::kNoIndex}, {.value = grid::kNoIndex}};  // NOLINT
 };
@@ -1068,11 +1145,33 @@ FLUIDITY_CPU_AND_GPU inline bool FindReplacementPair(
 }
 
 // Whether `result` is a derivative with no usable pair of faces: some face of the nominal pair is missing, no solid
-// of rule (a) stands in for it and rule (b) found no replacement pair.
+// of rule (a) stands in for it, no near material face is stuck to (m2) and rule (b) found no replacement pair.
 FLUIDITY_CPU_AND_GPU inline bool ComputeHasNoFacePair(const EdgeDerivativeResult& result) {
   const bool is_nominal_pair_read =
       ComputeIsEdgeFaceRead(result.face_class[0]) && ComputeIsEdgeFaceRead(result.face_class[1]);
-  return !is_nominal_pair_read && result.solid_index < 0 && result.replacement_faces[0].value == grid::kNoIndex;
+  return !is_nominal_pair_read && result.solid_index < 0 && result.material_entry < 0
+      && result.replacement_faces[0].value == grid::kNoIndex;
+}
+
+// The point Q (m, world) of the edge `frame`: the corner of the owner cell's centre moved half a cell width along
+// `derivative_axis` and along `along_axis`, toward the corner the point sits at.
+FLUIDITY_CPU_AND_GPU inline Vec3 FindStickPointQ(const EdgeFrame& frame, Axis derivative_axis, Axis along_axis) {
+  const bool is_derivative_high =
+      derivative_axis == frame.first_axis ? frame.corner_number % 2 == 1 : frame.corner_number / 2 == 1;
+  const bool is_along_high =
+      along_axis == frame.first_axis ? frame.corner_number % 2 == 1 : frame.corner_number / 2 == 1;
+  const double derivative_offset = is_derivative_high ? 0.5 * frame.cell_width : -0.5 * frame.cell_width;
+  const double along_offset = is_along_high ? 0.5 * frame.cell_width : -0.5 * frame.cell_width;
+  const Vec3 moved_along_derivative = ComputeWithCoordAlongAxis(
+      frame.owner_centre,
+      derivative_axis,
+      math::ComputeAlongAxis(frame.owner_centre, derivative_axis) + derivative_offset
+  );
+  return ComputeWithCoordAlongAxis(
+      moved_along_derivative,
+      along_axis,
+      math::ComputeAlongAxis(frame.owner_centre, along_axis) + along_offset
+  );
 }
 
 // Computes the class of each face of the pair, and the solid, distance, coefficient and velocity of rule (a) or the
@@ -1091,10 +1190,6 @@ FLUIDITY_CPU_AND_GPU inline EdgeDerivativeResult
 ComputeEdgeDerivative(const EdgeShearInputs& inputs, const EdgeFrame& frame, Axis derivative_axis) {
   EdgeDerivativeResult result;
   const Axis along_axis = derivative_axis == frame.first_axis ? frame.second_axis : frame.first_axis;
-  const bool is_derivative_high =
-      derivative_axis == frame.first_axis ? frame.corner_number % 2 == 1 : frame.corner_number / 2 == 1;
-  const bool is_along_high =
-      along_axis == frame.first_axis ? frame.corner_number % 2 == 1 : frame.corner_number / 2 == 1;
   // The faces of the pair are the faces of `derivative_axis` just above cell number 0 along it, at cell number 0's
   // coordinate along `along_axis` and one cell further.
   const grid::CellCoord lower_cell = ComputeMovedCoord(frame.low_cell, derivative_axis, 1);
@@ -1110,28 +1205,28 @@ ComputeEdgeDerivative(const EdgeShearInputs& inputs, const EdgeFrame& frame, Axi
   }
   if (is_lower_read || is_upper_read) {
     const int sign = is_upper_read ? 1 : -1;
-    Vec3 point_q = frame.owner_centre;
-    const double derivative_offset = is_derivative_high ? 0.5 * frame.cell_width : -0.5 * frame.cell_width;
-    const double along_offset = is_along_high ? 0.5 * frame.cell_width : -0.5 * frame.cell_width;
-    point_q = ComputeWithCoordAlongAxis(
-        point_q,
-        derivative_axis,
-        math::ComputeAlongAxis(frame.owner_centre, derivative_axis) + derivative_offset
-    );
-    point_q = ComputeWithCoordAlongAxis(
-        point_q,
-        along_axis,
-        math::ComputeAlongAxis(frame.owner_centre, along_axis) + along_offset
-    );
+    const Vec3 point_q = FindStickPointQ(frame, derivative_axis, along_axis);
+    const EdgeFaceClass missing_class = result.face_class[is_upper_read ? 0 : 1];
+    const double stick_distance = 0.5 * frame.cell_width;
+    if (missing_class == EdgeFaceClass::kMissingNearMaterial) {
+      // (m2): the material's surface is on the face plane between the point and the near face, at d = h / 2.
+      const grid::FacePlaceIndex near_face = result.nominal_faces[is_upper_read ? 0 : 1];
+      result.material_entry = FindMaterialFaceEntry(inputs.records, near_face);
+      result.stick_distance = stick_distance;
+      result.coefficient = sign * 0.5 / stick_distance;
+      return result;
+    }
     const int solid_index = FindStickSolid(inputs, along_axis, sign, point_q, frame.cell_width);
     if (solid_index >= 0) {
       const contact::Solid& solid = inputs.solids[solid_index];
-      const double slip_length = inputs.solid_slip_length != nullptr ? inputs.solid_slip_length[solid_index] : 0.0;
-      const double stick_distance = 0.5 * frame.cell_width;
+      const bool is_free = FindFreeSolidEntry(inputs.records, solid_index) >= 0;
+      const double slip_length =
+          (inputs.solid_slip_length != nullptr && !is_free) ? inputs.solid_slip_length[solid_index] : 0.0;
       result.solid_index = solid_index;
       result.stick_distance = stick_distance;
       result.coefficient = sign * 0.5 / math::Sqrt(stick_distance * (stick_distance + slip_length));
       result.velocity = contact::ComputeSolidVelocity(solid, solid.pose_at_step_start, point_q);
+      result.point_q = point_q;
       return result;
     }
   }
@@ -1142,12 +1237,123 @@ ComputeEdgeDerivative(const EdgeShearInputs& inputs, const EdgeFrame& frame, Axi
 // The most coefficients one edge shear point holds: two derivatives with two faces each.
 inline constexpr int kMaxEdgeShearCoefficients = 4;
 
+// The doubles of the solid coefficient R of one rate point: the coefficients of V (3), then of Omega (3).
+inline constexpr int kSolidCoefficientCount = 6;
+
+// The solid a rate point stores beside it: the solid index, or -1 for none, and the six coefficients R of its velocity
+// at the point's places, plain (without the scale sqrt(step duration x weight)), 1/m.
+struct PointSolid {
+  std::int32_t solid_index = -1;
+  double coefficients[kSolidCoefficientCount]{};  // NOLINT(modernize-avoid-c-arrays)
+};
+
+// The solid terms a rate point gathers before it stores the one of the lowest solid index: at most two solids (the two
+// derivatives of an edge point may stick to two different solids; a fitted point has one solid point).
+struct SolidTermSet {
+  PointSolid terms[2]{};  // NOLINT(modernize-avoid-c-arrays)
+  int count = 0;
+};
+
+// The origin (m, world) the solid `solid_index` of the inputs turns about: the centre of mass at the start of the
+// step for a free solid, the pose origin at the start of the step for any other.
+FLUIDITY_CPU_AND_GPU inline Vec3 FindSolidOrigin(const EdgeShearInputs& inputs, int solid_index) {
+  const int free_entry = FindFreeSolidEntry(inputs.records, solid_index);
+  if (free_entry >= 0) {
+    return inputs.records.free_solids[free_entry].origin_at_start;
+  }
+  return inputs.solids[solid_index].pose_at_step_start.origin;
+}
+
+// Adds to `terms` the part of a rate point that stands on the velocity of the solid `solid_index` along `axis` at the
+// point `point` (m, world), with `coefficient_on_solid` (1/m; minus the coefficient on the liquid face in rule (a)).
+//
+// Method: the solid's velocity along `axis` at `point` is e_axis . V + ((point - origin) x e_axis) . Omega, so the
+//   term adds coefficient_on_solid x e_axis to the coefficients of V and coefficient_on_solid x ((point - origin) x
+//   e_axis) to those of Omega: the torque arm runs from the origin of the solid to `point`, not to the face's centre. A
+//   solid that is not free also adds coefficient_on_solid x `velocity_along_axis` to `rate_from_solids`, its known
+//   velocity; a free solid's velocity is an unknown, so nothing is added for it here (ApplyFinalSolidTerms).
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): the index, the coefficient and the velocity differ in meaning.
+FLUIDITY_CPU_AND_GPU inline void ApplySolidTerm(
+    const EdgeShearInputs& inputs,
+    int solid_index,
+    double coefficient_on_solid,
+    Axis axis,
+    Vec3 point,
+    double velocity_along_axis,
+    SolidTermSet& terms,
+    double& rate_from_solids
+) {
+  int unknown = -1;
+  for (int candidate = 0; candidate < terms.count; ++candidate) {
+    if (terms.terms[candidate].solid_index == solid_index) {
+      unknown = candidate;
+    }
+  }
+  if (unknown < 0) {
+    if (terms.count >= 2) {
+      return;
+    }
+    unknown = terms.count;
+    terms.terms[unknown].solid_index = solid_index;
+    ++terms.count;
+  }
+  const Vec3 arm = point - FindSolidOrigin(inputs, solid_index);
+  Vec3 turning_arm{};  // arm x e_axis
+  if (axis == Axis::kX) {
+    turning_arm = {.x = 0.0, .y = arm.z, .z = -arm.y};
+  } else if (axis == Axis::kY) {
+    turning_arm = {.x = -arm.z, .y = 0.0, .z = arm.x};
+  } else {
+    turning_arm = {.x = arm.y, .y = -arm.x, .z = 0.0};
+  }
+  double* values = terms.terms[unknown].coefficients;
+  values[static_cast<int>(axis)] += coefficient_on_solid;
+  values[3] += coefficient_on_solid * turning_arm.x;
+  values[4] += coefficient_on_solid * turning_arm.y;
+  values[5] += coefficient_on_solid * turning_arm.z;
+  if (FindFreeSolidEntry(inputs.records, solid_index) < 0) {
+    rate_from_solids += coefficient_on_solid * velocity_along_axis;
+  }
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
+// Chooses the solid a rate point stores and folds the others into `rate_from_solids`: the stored solid is the lowest
+// solid index of `terms` (A60), with its coefficients R; each other solid's term stays in rate_from_solids, a fixed
+// or driven one already there at its velocity, a free one added here at its motion before pressure, R . xi_before.
+FLUIDITY_CPU_AND_GPU inline PointSolid
+ApplyFinalSolidTerms(const EdgeShearInputs& inputs, const SolidTermSet& terms, double& rate_from_solids) {
+  PointSolid stored;
+  if (terms.count == 0) {
+    return stored;
+  }
+  const int stored_unknown = (terms.count == 2 && terms.terms[1].solid_index < terms.terms[0].solid_index) ? 1 : 0;
+  stored = terms.terms[stored_unknown];
+  for (int unknown = 0; unknown < terms.count; ++unknown) {
+    if (unknown == stored_unknown) {
+      continue;
+    }
+    const int free_entry = FindFreeSolidEntry(inputs.records, terms.terms[unknown].solid_index);
+    if (free_entry < 0) {
+      continue;
+    }
+    const double* motion = inputs.records.free_solid_motion_before_pressure
+        + (static_cast<std::ptrdiff_t>(kSolidCoefficientCount) * free_entry);
+    double rate = 0.0;
+    for (int value = 0; value < kSolidCoefficientCount; ++value) {
+      rate += terms.terms[unknown].coefficients[value] * motion[value];
+    }
+    rate_from_solids += rate;
+  }
+  return stored;
+}
+
 // An edge shear point, or why there is none.
 struct EdgeShearPoint {
   bool is_made = false;  // False: this cell builds no edge shear point at that edge (see item for a failure).
   RatePointItemResult item{};
   DeformationRatePoint point{};  // first_coefficient is 0: the caller places the coefficients.
   FaceCoefficient coefficients[kMaxEdgeShearCoefficients]{};  // NOLINT(modernize-avoid-c-arrays): by face place.
+  PointSolid solid{};  // The solid stored beside the point (solid_index -1: none).
 };
 
 // Where the coefficients of an edge shear point are gathered.
@@ -1155,6 +1361,7 @@ struct EdgeShearTerms {
   FaceCoefficient entries[kMaxEdgeShearCoefficients]{};  // NOLINT(modernize-avoid-c-arrays)
   int entry_count = 0;
   double rate_from_solids = 0;  // 1/s.
+  SolidTermSet solids{};
 };
 
 // Adds the face `face`, read, with coefficient `coefficient` (1/m) to `terms`: a solved face adds the coefficient; a
@@ -1180,8 +1387,10 @@ FLUIDITY_CPU_AND_GPU inline void ApplyFaceTerm(
 }
 
 // Adds what one derivative reads to `terms`, in the order lower face, upper face, then the solid's term: both read, the
-// nominal pair with -/+ 0.5 / h; one read and a solid, the read face with the rule (a) coefficient and, in
-// rate_from_solids, minus that coefficient times the solid's velocity along `derivative_axis` at Q; else the
+// nominal pair with -/+ 0.5 / h; one read and its neighbour a near material face (m2), the read face with -/+ 1 / h
+// and the near face's unknown w (the unknown kFirstMaterialUnknown + its material_faces index) with the opposite; one
+// read and a solid, the read face with the rule (a) coefficient and the solid's term (ApplySolidTerm: a fixed or driven
+// solid's velocity along `derivative_axis` at Q in rate_from_solids, its R in terms.solids); else the
 // replacement pair of rule (b) with -/+ 0.5 / h. A derivative with no pair (ComputeHasNoFacePair) adds nothing; the
 // caller makes no edge point of it.
 FLUIDITY_CPU_AND_GPU inline void ApplyDerivativeTerms(
@@ -1199,10 +1408,29 @@ FLUIDITY_CPU_AND_GPU inline void ApplyDerivativeTerms(
     ApplyFaceTerm(inputs, cell_width, result.nominal_faces[1], pair_coefficient, terms);
     return;
   }
+  if (result.material_entry >= 0) {
+    // (m2): the read face with the stick coefficient, and the near face's unknown w with the opposite one.
+    const grid::FacePlaceIndex read_face = is_upper_read ? result.nominal_faces[1] : result.nominal_faces[0];
+    ApplyFaceTerm(inputs, cell_width, read_face, result.coefficient, terms);
+    terms.entries[terms.entry_count].face_piece_index.value =
+        kFirstMaterialUnknown + static_cast<std::uint32_t>(result.material_entry);
+    terms.entries[terms.entry_count].coefficient = -result.coefficient;
+    ++terms.entry_count;
+    return;
+  }
   if (result.solid_index >= 0) {
     const grid::FacePlaceIndex read_face = is_upper_read ? result.nominal_faces[1] : result.nominal_faces[0];
     ApplyFaceTerm(inputs, cell_width, read_face, result.coefficient, terms);
-    terms.rate_from_solids += -result.coefficient * math::ComputeAlongAxis(result.velocity, derivative_axis);
+    ApplySolidTerm(
+        inputs,
+        result.solid_index,
+        -result.coefficient,
+        derivative_axis,
+        result.point_q,
+        math::ComputeAlongAxis(result.velocity, derivative_axis),
+        terms.solids,
+        terms.rate_from_solids
+    );
     return;
   }
   if (result.replacement_faces[0].value != grid::kNoIndex) {
@@ -1253,6 +1481,7 @@ FLUIDITY_CPU_AND_GPU inline EdgeShearPoint BuildEdgeShearPoint(
   EdgeShearTerms terms;
   ApplyDerivativeTerms(inputs, frame.cell_width, first_axis, first_result, terms);
   ApplyDerivativeTerms(inputs, frame.cell_width, second_axis, second_result, terms);
+  const PointSolid point_solid = ApplyFinalSolidTerms(inputs, terms.solids, terms.rate_from_solids);
   double nonfinite_value = frame.weight;
   bool is_every_value_finite = math::IsFinite(frame.weight) && math::IsFinite(terms.rate_from_solids);
   if (!math::IsFinite(terms.rate_from_solids)) {
@@ -1282,6 +1511,7 @@ FLUIDITY_CPU_AND_GPU inline EdgeShearPoint BuildEdgeShearPoint(
   for (int entry = 0; entry < terms.entry_count; ++entry) {
     result.coefficients[entry] = terms.entries[entry];
   }
+  result.solid = point_solid;
   result.is_made = true;
   result.point.kind = RatePointKind::kEdgeShear;
   result.point.first_axis = first_axis;
@@ -1416,6 +1646,7 @@ struct FittedShearPoint {
   RatePointItemResult item{};
   DeformationRatePoint point{};  // first_coefficient is 0: the caller places the coefficients.
   FaceCoefficient coefficients[kMaxFittedShearCoefficients]{};  // NOLINT(modernize-avoid-c-arrays): by face place.
+  PointSolid solid{};  // The solid stored beside the point (solid_index -1: none).
 };
 
 // The fitted shear points one cell builds, in axis pair order (XY, XZ, YZ).
@@ -1546,13 +1777,15 @@ struct FittedShearTerms {
   FaceCoefficient entries[kMaxFittedShearCoefficients]{};  // NOLINT(modernize-avoid-c-arrays)
   int entry_count = 0;
   double rate_from_solids = 0;  // 1/s.
+  SolidTermSet solids{};
 };
 
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): the two axes are named at every call.
 // Adds the four picks of `fit` along `derivative_axis`, with half the coefficient, to `terms`: a solved face adds its
 // entry; a solid-flow face adds the entry with coefficient 0 and half the coefficient times the solid's flow through it
 // (solid_volume_rate over its area) to rate_from_solids; the solid point adds no entry, only half the coefficient
-// times its velocity along the fit's axis `velocity_axis`.
+// times its velocity along the fit's axis `velocity_axis` (ApplySolidTerm: a free solid's is the unknown R xi, kept in
+// terms.solids; any other solid's known velocity is in rate_from_solids).
 FLUIDITY_CPU_AND_GPU inline void ApplyFitTerms(
     const EdgeShearInputs& inputs,
     double cell_width,
@@ -1566,7 +1799,16 @@ FLUIDITY_CPU_AND_GPU inline void ApplyFitTerms(
     const FaceCoefficient& picked = fit.change.per_axis[static_cast<int>(derivative_axis)][pick];
     const double half_coefficient = 0.5 * picked.coefficient;
     if (picked.face_piece_index.value == grid::kNoIndex) {
-      terms.rate_from_solids += half_coefficient * math::ComputeAlongAxis(solid_point.velocity, velocity_axis);
+      ApplySolidTerm(
+          inputs,
+          solid_point.solid_index,
+          half_coefficient,
+          velocity_axis,
+          solid_point.surface_point,
+          math::ComputeAlongAxis(solid_point.velocity, velocity_axis),
+          terms.solids,
+          terms.rate_from_solids
+      );
       continue;
     }
     double stored_coefficient = half_coefficient;
@@ -1719,6 +1961,7 @@ BuildFittedPointsOfCell(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell
         solid_point,
         terms
     );
+    const PointSolid point_solid = ApplyFinalSolidTerms(inputs, terms.solids, terms.rate_from_solids);
     const RatePointItemResult terms_item = CheckAndSortFittedTerms(terms);
     if (terms_item.error != ViscosityError::kNone) {
       return terms_item;
@@ -1727,6 +1970,7 @@ BuildFittedPointsOfCell(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell
     for (int entry = 0; entry < terms.entry_count; ++entry) {
       made.coefficients[entry] = terms.entries[entry];
     }
+    made.solid = point_solid;
     made.is_made = true;
     made.point = {
         .kind = RatePointKind::kFittedShear,

@@ -89,15 +89,22 @@ struct RatePointInputs {
   // m, one per entry of `solids`, or empty (every solid sticks). 0 is full stick; +infinity is free slip.
   std::span<const double> solid_slip_length;
   // The near faces of every blocking material set: velocity unknowns of the joint solve. Sorted by face_piece_index,
-  // then material_set, each pair once. May be empty. BuildRatePoints checks them and does not read them yet.
+  // then material_set, each pair once. May be empty. An edge shear point that
+  // reads a near face as a missing face of its pair (rule M, (m2)) sticks to the material at half a cell width and
+  // holds a coefficient on the face's unknown w (the entry kFirstMaterialUnknown + the index in this list). A blocking
+  // material face joins the wet quarters of an edge (ComputeIsOpenConnection), although its open area is 0.
   // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
   std::span<const ViscousMaterialFace> material_faces{};
   // One for each free solid of the try, in pressure::FreeSolidPush::solid_index order. May be empty. Each one's slip
-  // length (solid_slip_length at its solid_entry) is 0: a free solid sticks. Checked, not read yet.
+  // length (solid_slip_length at its solid_entry) is 0: a free solid sticks. A face whose centre lies in or on a free
+  // solid is a missing face (rule M, (m3)); an edge point that sticks to one holds, beside the point, the six
+  // coefficients R of its velocity at the stick point Q (the solid_point_coefficients), and no rate_from_solids part
+  // for it.
   // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
   std::span<const FreeSolidForViscousSolve> free_solids{};
   // V (m/s) then Omega (rad/s), 6 for each entry of free_solids: the motion before pressure. Empty with no free solid.
-  // Checked, not read yet.
+  // Read for a rate point that reads two different solids: the one of the higher solid index stays in rate_from_solids
+  // at this motion.
   // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
   std::span<const double> free_solid_motion_before_pressure{};
   // kg; 0 marks a given face. Read by the edge shear points (rule M: a face is solved when its inertia is above 0 and
@@ -147,15 +154,21 @@ struct RatePointInputs {
 //   Step 4 also folds in the given stretch faces: a stretch face without face inertia is given at the velocity before
 //   pressure, so its stored coefficient becomes 0 and coefficient x velocity goes into rate_from_solids. This is done
 //   for each cell right after its stretch points, before any scale.
-//   Step 5 scales every stored coefficient by sqrt(step_duration x point weight), then builds the list by face from the
-//   scaled values: BuildGroupsByDestination over the coefficients (point_uses, first_use_of_face). It sets the
-//   counts, the step duration and the mark last.
-//   On the GPU steps 3 to 5 give the same points, weights, coefficients, counts and lists as on the CPU, each double
-//   within 1e-15 + 1e-13 |value| of the CPU's and every integer and order the same: one thread for each cell builds
-//   its viscosity and counts its points, a prefix sum gives each cell its first point and first coefficient, a second
-//   launch writes them, one thread for each rate point scales its coefficients, and the list by face is grouped as on
-//   the CPU. The call writes the solids, their slip lengths and the ingredient viscosities to the buffers' GPU arrays
-//   first, so it asks for no memory.
+//   Step 4 also stores, beside each rate point, the solid it reads (solid_index_of_point, -1 for none) and the six
+//   coefficients R of its velocity there (solid_point_coefficients): for a solid of any motion kind. A fixed or driven
+//   solid keeps its known velocity in rate_from_solids and R is stored for the force report; a free solid's velocity is
+//   the unknown R xi. A point that reads two solids stores the lower solid index; the other's term stays in
+//   rate_from_solids (a free one at its motion before pressure). The call also writes the near faces and free solids
+//   into the buffers (the words of each material face, each free solid's mass block and solid entry) for the passes.
+//   Step 5 scales every stored coefficient and every stored R by sqrt(step_duration x point weight), then builds the
+//   list by face from the scaled values (the near face unknowns are the unknowns after the face places):
+//   BuildGroupsByDestination over the coefficients (point_uses, first_use_of_face). It sets the counts, the step
+//   duration and the mark last. On the GPU steps 3 to 5 give the same points, weights, coefficients, counts and lists
+//   as on the CPU, each double within 1e-15 + 1e-13 |value| of the CPU's and every integer and order the same: one
+//   thread for each cell builds its viscosity and counts its points, a prefix sum gives each cell its first point and
+//   first coefficient, a second launch writes them, one thread for each rate point scales its coefficients, and the
+//   list by face is grouped as on the CPU. The call writes the solids, their slip lengths and the ingredient
+//   viscosities to the buffers' GPU arrays first, so it asks for no memory.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, weights in kg m2/s, viscosity in Pa s.
 // Order: points by block of the range, then ascending cell place (the order of CellId inside a block), then kind
 //   (the three stretch points, then the edge shear points, then the fitted shear points), then axis pair, then corner
@@ -199,13 +212,16 @@ struct RatePointInputs {
 //        kWrongStageOrder    the geometry's step_try is 0 or its arrays carry another try, or the cell amounts carry
 //                            another try than the geometry's (including 0)
 //        kBuffersTooSmall    cell_viscosity holds fewer cells than the grid, first_use_of_face fewer entries than the
-//                            grid's face places + 1, on the GPU the solids or the ingredient viscosities are more than
-//                            the buffers' GPU arrays hold (settings.max_solids, max_ingredients), or the points or the
-//                            coefficients are more than the arrays hold (magnitude the number needed, limit the
-//                            number held); the solids and the ingredient viscosities are checked against
-//                            settings.max_solids and max_ingredients on the CPU too; on the GPU a total of points or
-//                            of coefficients above 2^32 - 1 is this error as well (magnitude 2^32, limit the entries
-//                            of the points or of the coefficients)
+//                            grid's face places + material_faces.size() + 1, material_faces or free_solids are more
+//                            than settings.max_material_faces or max_free_solids hold, on the GPU the solids or the
+//                            ingredient viscosities are more than the buffers' GPU arrays hold (settings.max_solids,
+//                            max_ingredients), or the points or the coefficients are more than the arrays hold
+//                            (magnitude the number needed, limit the number held); the solids and the ingredient
+//                            viscosities are checked against settings.max_solids and max_ingredients on the CPU too; on
+//                            the GPU a total of points or of coefficients above 2^32 - 1 is this error as well
+//                            (magnitude 2^32, limit the entries of the points or of the coefficients)
+//        kBadInput           the buffers are on the GPU and material_faces or free_solids is not empty (the GPU build
+//                            takes none until the device work of the solids, Task 35); after the room checks above
 //        Steps 3 and 4 report the first item in this order: the viscosity of all cells before the stretch points.
 //        kBadInput           an ingredient volume is negative or not finite (cell_index the cell that read it, a
 //                            border cell included when an edge point read its viscosity); an open volume is not

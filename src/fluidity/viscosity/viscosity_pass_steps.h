@@ -26,7 +26,8 @@
 // Owns:    kPassPointRates, kPassFaceMomentum, kPassPowerBlocks, ComputeScaledPointRate, ComputeMomentumOfFace,
 //          ComputePowerOfPoint, ComputePowerOfBlock, FindBlockOfPoint, ViscosityPassCall, ApplyPointRateAt,
 //          ApplyFaceMomentumAt, ApplyPowerPartialAt, ComputePointRateFailureKey, ComputeFaceMomentumFailureKey,
-//          BuildPointNotFiniteFailure, BuildFaceNotFiniteFailure, FindPassFailureOfKey
+//          BuildPointNotFiniteFailure, BuildFaceNotFiniteFailure, FindPassFailureOfKey, PointSolidInputs,
+//          FindPointSolidInputs
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::Sqrt and math::IsFinite (base/scalar_math.h),
 //          ToCellCoord, ToCellPlaceIndex (grid/grid_ids.h), DeformationRatePoint, FaceCoefficient, RatePointUse
 //          (viscosity/deformation_rate.h), ViscosityFailure (viscosity/viscosity_error.h), ToViscosityFailureKey
@@ -54,22 +55,42 @@ inline constexpr std::uint32_t kPassPointRates = 1;
 inline constexpr std::uint32_t kPassFaceMomentum = 2;
 inline constexpr std::uint32_t kPassPowerBlocks = 3;
 
+// What a rate point reads besides the velocity of the liquid faces: the velocities of the material faces its entries
+// of kFirstMaterialUnknown and above name, and the motion of the free solid it stores. The default value means none.
+struct PointSolidInputs {
+  const double* material_face_velocity = nullptr;  // m/s along +axis, one per material face.
+  const double* solid_coefficients = nullptr;  // The point's six stored coefficients R; null: no free solid term.
+  const double* free_solid_motion = nullptr;  // V (m/s) then Omega (rad/s) of the point's free solid.
+};
+
 // Computes the scaled rate of one rate point: the sum over its stored coefficients, in the order of the coefficient
-// array, of coefficient x face velocity, one running sum from +0.0.
+// array, of coefficient x face velocity (a material face's velocity for an entry of kFirstMaterialUnknown and above),
+// then the free solid term, the six stored coefficients R times the free solid's motion, one running sum from +0.0.
 //
 // Units: m kg^(1/2) / s, the stored coefficients being in 1/m times sqrt(step duration x weight) and the velocities
 //   in m/s.
 // Requires: `coefficients` holds the point's entries from point.first_coefficient on, and `face_velocity` holds every
-//   face place the entries name. Nothing is written.
+//   face place the entries name; `solids.material_face_velocity` holds the material face of every unknown an entry
+//   names; `solids.solid_coefficients` and `solids.free_solid_motion` are both null or both set. Nothing is written.
 FLUIDITY_CPU_AND_GPU inline double ComputeScaledPointRate(
     const DeformationRatePoint& point,
     const FaceCoefficient* coefficients,
-    const double* face_velocity
+    const double* face_velocity,
+    const PointSolidInputs& solids = {}
 ) {
   double scaled_rate = 0.0;
   for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
     const FaceCoefficient& stored = coefficients[point.first_coefficient + entry];
-    scaled_rate += stored.coefficient * face_velocity[stored.face_piece_index.value];
+    const std::uint32_t named = stored.face_piece_index.value;
+    const double velocity = named >= kFirstMaterialUnknown
+        ? solids.material_face_velocity[named - kFirstMaterialUnknown]
+        : face_velocity[named];
+    scaled_rate += stored.coefficient * velocity;
+  }
+  if (solids.free_solid_motion != nullptr) {
+    for (int value = 0; value < 6; ++value) {
+      scaled_rate += solids.solid_coefficients[value] * solids.free_solid_motion[value];
+    }
   }
   return scaled_rate;
 }
@@ -170,6 +191,13 @@ struct ViscosityPassCall {
   const std::uint32_t* first_point_of_block = nullptr;  // block_count + 1 entries.
   const double* face_inertia = nullptr;  // kg, face_place_count entries.
   const double* velocity = nullptr;  // m/s along +axis, face_place_count entries.
+  // The near faces and free solids; all null / 0 when the rate points hold none.
+  const double* material_face_velocity = nullptr;  // m/s along +axis, one per material face.
+  const double* free_solid_motion = nullptr;  // V then Omega, 6 per free solid.
+  const std::int32_t* solid_index_of_point = nullptr;  // point_count entries: the stored solid, or -1.
+  const double* solid_point_coefficients = nullptr;  // kSolidPointValues (6) per point: R, scaled.
+  const double* free_solid_vectors = nullptr;  // kFreeSolidVectors per free solid; vector 11 starts with its solid.
+  std::uint32_t free_solid_count = 0;
   double* point_rate = nullptr;  // Written by ApplyPointRateAt: point_count entries.
   double* momentum = nullptr;  // Written by ApplyFaceMomentumAt: face_place_count entries.
   double* block_power = nullptr;  // Written by ApplyPowerPartialAt: block_count entries.
@@ -179,9 +207,37 @@ struct ViscosityPassCall {
   std::uint32_t block_count = 0;
 };
 
+// What rate point `point_index` reads beside the liquid faces: the call's material face velocities, and, when the
+// point stores a free solid (its stored solid index is the solid_entry of one of the call's free solids), its R and
+// that solid's motion. A fixed or driven solid's R is stored for the force report only and is not read here.
+FLUIDITY_CPU_AND_GPU inline PointSolidInputs
+FindPointSolidInputs(const ViscosityPassCall& call, std::uint32_t point_index) {
+  PointSolidInputs solids;
+  solids.material_face_velocity = call.material_face_velocity;
+  if (call.free_solid_motion == nullptr || call.solid_index_of_point[point_index] < 0) {
+    return solids;
+  }
+  const std::int32_t stored_solid = call.solid_index_of_point[point_index];
+  for (std::uint32_t free_solid = 0; free_solid < call.free_solid_count; ++free_solid) {
+    // kFreeSolidVectors = 72 doubles per free solid; kFreeSolidEntryVector = 11, so its solid is at 66.
+    const double entry_value = call.free_solid_vectors[(std::uint64_t{free_solid} * 72U) + 66U];
+    if (static_cast<std::int32_t>(entry_value) == stored_solid) {
+      solids.solid_coefficients = call.solid_point_coefficients + (std::uint64_t{point_index} * 6U);
+      solids.free_solid_motion = call.free_solid_motion + (std::uint64_t{free_solid} * 6U);
+      return solids;
+    }
+  }
+  return solids;
+}
+
 // Writes the scaled rate of rate point `point_index` to call.point_rate, and says whether it is finite.
 FLUIDITY_CPU_AND_GPU inline bool ApplyPointRateAt(const ViscosityPassCall& call, std::uint32_t point_index) {
-  const double scaled_rate = ComputeScaledPointRate(call.points[point_index], call.coefficients, call.velocity);
+  const double scaled_rate = ComputeScaledPointRate(
+      call.points[point_index],
+      call.coefficients,
+      call.velocity,
+      FindPointSolidInputs(call, point_index)
+  );
   call.point_rate[point_index] = scaled_rate;
   return math::IsFinite(scaled_rate);
 }
@@ -204,14 +260,14 @@ FLUIDITY_CPU_AND_GPU inline bool ApplyFaceMomentumAt(const ViscosityPassCall& ca
 
 // Writes the power partial of cell block `block` to call.block_power: ComputePowerOfBlock over the block's points.
 FLUIDITY_CPU_AND_GPU inline void ApplyPowerPartialAt(const ViscosityPassCall& call, std::uint32_t block) {
-  call.block_power[block] = ComputePowerOfBlock(
-      call.first_point_of_block,
-      block,
-      call.points,
-      call.coefficients,
-      call.velocity,
-      call.step_duration
-  );
+  // The same sum as ComputePowerOfBlock, with the material face and free solid terms of each point.
+  double block_partial = 0.0;
+  for (std::uint32_t point = call.first_point_of_block[block]; point < call.first_point_of_block[block + 1]; ++point) {
+    const double scaled_rate =
+        ComputeScaledPointRate(call.points[point], call.coefficients, call.velocity, FindPointSolidInputs(call, point));
+    block_partial += ComputePowerOfPoint(call.points[point], scaled_rate, call.step_duration);
+  }
+  call.block_power[block] = block_partial;
 }
 
 // The failure key of the scaled rate of rate point `point_index`: the pass kPassPointRates and the point's index.

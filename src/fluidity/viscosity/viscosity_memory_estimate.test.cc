@@ -70,7 +70,7 @@ std::vector<ExpectedEntry> BuildExpectedEntries() {
       BuildExpectedEntry("viscosity: rate points", 100, 40, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: coefficients", 300, 16, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: point uses", 300, 16, 1, kInRunMemory),
-      BuildExpectedEntry("viscosity: first use of face", 2401, 4, 1, kInRunMemory),
+      BuildExpectedEntry("viscosity: first use of face", 2404, 4, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: grouping destination", 300, 4, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: grouping item order", 300, 4, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: rate point rates", 100, 8, 1, kInRunMemory),
@@ -205,7 +205,8 @@ TEST(BuildViscosityMemoryEstimate, FaceInertiaIsSizedPerFace_NotPerCell) {
   const std::vector<MemoryEstimateEntry> seven_blocks = BuildViscosityMemoryEstimate(settings);
   EXPECT_EQ(FindEntry(seven_blocks, "viscosity: face inertia")->given_count, 1680U);
   EXPECT_EQ(FindEntry(seven_blocks, "viscosity: face vectors")->given_count, 1680U);
-  EXPECT_EQ(FindEntry(seven_blocks, "viscosity: first use of face")->given_count, 1681U);
+  // The face places, the three material faces' unknowns and the end.
+  EXPECT_EQ(FindEntry(seven_blocks, "viscosity: first use of face")->given_count, 1684U);
   EXPECT_EQ(FindEntry(seven_blocks, "viscosity: cell vectors")->given_count, 448U);
   EXPECT_EQ(FindEntry(seven_blocks, "viscosity: cell viscosity")->given_count, 448U);
 }

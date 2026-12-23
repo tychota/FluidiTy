@@ -65,6 +65,7 @@
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity::testing {
 
@@ -301,6 +302,10 @@ struct ViscousScene {
   std::optional<pressure::HeldCellValues<double>> gas_pressure_above_background;
   // The motion before pressure of each free solid given to the equations, 6 numbers for a solid (V then Omega).
   std::vector<double> free_solid_motion_before_pressure;
+  // The near material faces and the free solids as the rate points take them (RatePointInputs::material_faces and
+  // free_solids). Empty except in the coupled terms scene.
+  std::vector<ViscousMaterialFace> material_faces;
+  std::vector<FreeSolidForViscousSolve> free_solids;
   std::vector<contact::Solid> solids;  // Ascending solid_id, from 1.
   std::vector<double> solid_slip_length;  // m, one for each entry of `solids`.
   // Pa s, by cell place: the liquid's in every cell with filled_volume > 0 (a kAir surface cell that holds liquid

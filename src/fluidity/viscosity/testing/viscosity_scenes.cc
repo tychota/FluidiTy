@@ -537,6 +537,15 @@ ApplyCoupledTermsInputs(ViscousScene& scene, const CoupledTermsSceneSettings& se
         .coverage_volume_rate = blocked_flow,
     };
     scene.blocking_faces = {blocking_face};
+    scene.material_faces = {
+        {
+            .face_piece_index = near_face,
+            .material_set = 0,
+            .face_mass = settings.near_face_mass,
+            .velocity_before_pressure = settings.near_face_velocity_before,
+            .blocking_face_index = 0,
+        },
+    };
   }
 
   // Step 3: the sealed gas blob in cell 0, whose connections carry the reference offset.
@@ -571,6 +580,15 @@ ApplyCoupledTermsInputs(ViscousScene& scene, const CoupledTermsSceneSettings& se
     return {};
   }
   pressure_scene.arrays.free_solids = {{.mass = settings.solid_mass, .inertia_at_start = settings.solid_inertia}};
+  // The plate is the second solid of the scene (the domain box is the first).
+  scene.free_solids = {
+      {
+          .mass = settings.solid_mass,
+          .inertia_at_start = settings.solid_inertia,
+          .origin_at_start = settings.solid_origin,
+          .solid_entry = 1,
+      },
+  };
   scene.free_solid_motion_before_pressure = {
       settings.solid_velocity.x,
       settings.solid_velocity.y,

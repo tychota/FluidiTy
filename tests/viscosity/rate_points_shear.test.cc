@@ -4,7 +4,8 @@
 //
 // The rules are the shared steps of viscosity/rate_point_steps.h, called for one edge at a time through
 // CheckEdgeRules. The scenes with a free solid or a near material face (floating_cube, near_layer_low, near_layer_mid,
-// cylinder_cap_free) are left out: the builder has no inputs that name those faces yet.
+// cylinder_cap_free) are here too: the near faces and the free solids of the reference scene are mapped to the step
+// inputs' records (SolidRecordInputs).
 //
 // The units on the liquid block n 10 (BuildRatePoints on the whole block and on each block alone) are here too: they
 // take more than 50 ms in a debug build, the limit of a unit test.
@@ -59,6 +60,7 @@
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -78,6 +80,10 @@ FaceClass ToReferenceClass(EdgeFaceClass face_class) {
       return FaceClass::kMissingNoPlace;
     case EdgeFaceClass::kMissingNotRead:
       return FaceClass::kMissingNotRead;
+    case EdgeFaceClass::kMissingNearMaterial:
+      return FaceClass::kMissingNearMaterial;
+    case EdgeFaceClass::kMissingInFreeSolid:
+      return FaceClass::kMissingInFreeSolid;
   }
   return FaceClass::kMissingNotRead;
 }
@@ -87,6 +93,9 @@ struct StepsOfScene {
   std::vector<contact::Solid> solids;
   std::vector<double> solid_slip_length;
   std::vector<double> cell_viscosity;
+  std::vector<ViscousMaterialFace> material_faces;
+  std::vector<FreeSolidForViscousSolve> free_solids;
+  std::vector<double> free_solid_motion;
   EdgeShearInputs inputs{};
 
   // Reads `scene`; `viscosity` (Pa s) is the one of every cell place when `cell_viscosity_by_place` is empty.
@@ -95,6 +104,33 @@ struct StepsOfScene {
     for (const EdgeRuleSolid& solid : scene.solids) {
       solids.push_back(solid.shape);
       solid_slip_length.push_back(solid.slip_length);
+    }
+    for (const grid::FacePlaceIndex near_face : scene.near_face_places) {
+      material_faces.push_back({.face_piece_index = near_face, .material_set = 0, .face_mass = 1.0});
+    }
+    for (std::size_t index = 0; index < scene.solids.size(); ++index) {
+      const EdgeRuleSolid& solid = scene.solids[index];
+      if (!solid.is_free) {
+        continue;
+      }
+      free_solids.push_back({
+          .mass = 1.0,
+          .inertia_at_start =
+              {.xx = 1.0, .xy = 0.0, .xz = 0.0, .yx = 0.0, .yy = 1.0, .yz = 0.0, .zx = 0.0, .zy = 0.0, .zz = 1.0},
+          .origin_at_start = solid.shape.pose_at_step_start.origin,
+          .solid_entry = static_cast<std::uint32_t>(index),
+      });
+      const contact::SolidMotion& motion = solid.shape.motion;
+      for (const double value : {
+               motion.linear_velocity.x,
+               motion.linear_velocity.y,
+               motion.linear_velocity.z,
+               motion.angular_velocity.x,
+               motion.angular_velocity.y,
+               motion.angular_velocity.z,
+           }) {
+        free_solid_motion.push_back(value);
+      }
     }
     const std::size_t place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
     cell_viscosity.assign(place_count, 1.0);
@@ -111,6 +147,13 @@ struct StepsOfScene {
         .solids = solids.data(),
         .solid_slip_length = solid_slip_length.data(),
         .solid_count = static_cast<int>(solids.size()),
+        .records = {
+            .material_faces = material_faces.data(),
+            .material_face_count = static_cast<int>(material_faces.size()),
+            .free_solids = free_solids.data(),
+            .free_solid_count = static_cast<int>(free_solids.size()),
+            .free_solid_motion_before_pressure = free_solid_motion.data(),
+        },
     };
   }
 };
@@ -892,33 +935,17 @@ TEST(RatePointsShear, LiquidBlockScenes_EveryEdgeFollowsTheReference) {
 
 TEST(RatePointsShear, HandScenes_EveryEdgeFollowsTheReference) {
   const std::vector<std::string_view> scene_names = {
-      "channel_n4",
-      "channel_n4_base_slip",
-      "channel_n4_top_speed",
-      "closed_box_n2",
-      "boxes_seam",
-      "boxes_overlap",
-      "box_border",
-      "cylinder_cap_fixed",
-      "air_face",
-      "air_face_tie",
-      "air_face_on_box",
-      "diagonal_liquid",
-      "closed_side_layer",
-      "fitted_box_off_plane",
-      "air_film",
-      "one_layer_open",
-      "block_size_change",
+      "channel_n4",        "channel_n4_base_slip", "channel_n4_top_speed",
+      "closed_box_n2",     "boxes_seam",           "boxes_overlap",
+      "box_border",        "cylinder_cap_fixed",   "air_face",
+      "air_face_tie",      "air_face_on_box",      "diagonal_liquid",
+      "closed_side_layer", "fitted_box_off_plane", "air_film",
+      "one_layer_open",    "block_size_change",    "floating_cube",
+      "near_layer_low",    "near_layer_mid",       "cylinder_cap_free",
   };
   for (const std::string_view scene_name : scene_names) {
     const std::unique_ptr<EdgeRuleSceneData> data = BuildNamedEdgeRuleScene(scene_name);
     ASSERT_NE(data, nullptr) << scene_name;
-    if (!data->near_face_places.empty()) {
-      // A near material face is a class the builder cannot name yet: the scene is left out here, and its (m2) cases
-      // wait for the inputs that name those faces.
-      std::cout << scene_name << ": left out, it has near material faces\n";
-      continue;
-    }
     CheckScene(data->Scene(), {}, std::string(scene_name));
   }
 }

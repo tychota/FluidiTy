@@ -17,8 +17,12 @@
 //   smallest of which names the failure the CPU would report first. The partials are kept in the buffers'
 //   power_partials array, which the fixed tree adds on either processor. Example: a liquid block that moves as one has
 //   every rate point at rate 0, so its power lost is 0.0. A channel sheared at rate s through liquid of viscosity mu
-//   and volume V loses mu s^2 V. The material faces and the free solids are not built into the rate points yet: their
-//   arrays are null here, and a non-null one is kBadInput until the rate points hold them.
+//   and volume V loses mu s^2 V. The rate points may also hold near material faces and free solids (BuildRatePoints):
+//   then the point pass adds, after the coefficients on the liquid faces, the coefficients on the near faces'
+//   velocities (the entries of kFirstMaterialUnknown and above) and, for a point that stores a free solid, the six
+//   stored coefficients R times that solid's motion; the face pass also gives each near face its face mass times its
+//   velocity plus its terms, and each free solid its 6 x 6 mass block times its motion plus the stored R of its points
+//   times their scaled rates, the points in point order.
 //
 // Words:
 //   scaled rate   the sum of stored coefficient x face velocity of one rate point, sqrt(step duration x weight) times
@@ -60,9 +64,10 @@ namespace fluidity::viscosity {
 //   this is sqrt(dt W) E u without g.
 // Order: one sum per point, no sum across points. Two calls on equal inputs give equal bits.
 // Requires: `buffers` and `velocity` are on one processor, the CPU or the GPU; the rate points were built
-//   (BuildRatePoints) for the grid `velocity` is bound to. The material face and free solid arrays are null: the rate
-//   points hold no material face and no free solid yet.
-// Fails: kBadInput          material_face_velocity or free_solid_motion is not null (the rate points hold none)
+//   (BuildRatePoints) for the grid `velocity` is bound to. material_face_velocity holds one value for each material
+//   face of the rate points (null when they hold none) and free_solid_motion six for each free solid (null when none).
+// Fails: kBadInput          material_face_velocity or free_solid_motion is not the size the rate points hold (null with
+//                           none, else one value per material face, six per free solid)
 //        kRunOnCallFailed   `buffers` and `velocity` are not on one processor, a build without GPU code is given GPU
 //                           arrays, or on the GPU a launch, the reset or a read of the status record failed
 //        kWrongStageOrder   the rate point mark of `buffers` is 0
@@ -93,9 +98,12 @@ std::expected<void, ViscosityFailure> ComputeScaledPointRates(
 // Requires: as ComputeScaledPointRates; `momentum` is on the buffers' processor, bound to the same grid, and is not
 //   `velocity`; the buffers' face_inertia is bound to that grid too and holds the inertia the rate points were built
 //   with (a face that BuildRatePoints solved must not read 0 there: its momentum would be 0 while its coefficients
-//   still enter the other faces' momentum); the material face and free solid arrays, in and out, are null.
-// Fails: kBadInput          a material face or free solid array is not null; `momentum` is `velocity` or the buffers'
-//                           face_inertia
+//   still enter the other faces' momentum); the material face and free solid arrays, in and out, are
+//   the size the rate points hold (null with none; one value per material face and six per free solid, a momentum in
+//   kg m/s and in N s then N m s), and an output is not its input array. The material faces and free solids are on the
+//   CPU: a buffer set that holds any is built by BuildRatePoints on the CPU only.
+// Fails: kBadInput          a material face or free solid array is not the size the rate points hold; an output
+//                           array is its input array; `momentum` is `velocity` or the buffers' face_inertia
 //        kRunOnCallFailed   `buffers`, `velocity`, `momentum` or the buffers' face_inertia are not on one processor, a
 //                           build without GPU code is given GPU arrays, or on the GPU a launch, the reset or a read of
 //                           the status record failed
@@ -133,9 +141,9 @@ std::expected<void, ViscosityFailure> ComputeMomentumFromVelocity(
 //   coefficient names, a given face included, is read and must be finite; a given face enters the rate only through
 //   g, which BuildRatePoints stored.
 // Requires: `buffers` and `velocity` are on one processor, the CPU or the GPU; the rate points were built
-//   (BuildRatePoints) for the grid `velocity` is bound to. The two spans are empty: with no material face and no free
-//   solid in the rate points there is no velocity to give. `buffers` is not const: the call writes power_partials.
-// Fails: kBadInput          material_face_velocity or free_solid_motion is not empty
+//   (BuildRatePoints) for the grid `velocity` is bound to. The two spans hold one value for each material face and six
+//   for each free solid of the rate points (empty with none). `buffers` is not const: the call writes power_partials.
+// Fails: kBadInput          material_face_velocity or free_solid_motion is not the size the rate points hold
 //        kRunOnCallFailed   `buffers` and `velocity` are not on one processor, a build without GPU code is given GPU
 //                           arrays, or on the GPU a launch or the sum of the partials failed
 //        kWrongStageOrder   the rate point mark of `buffers` is 0
