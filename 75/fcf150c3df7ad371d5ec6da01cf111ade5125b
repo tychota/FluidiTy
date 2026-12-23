@@ -1,0 +1,41 @@
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_4a1b3af3e923bd 136
+src/fluidity/viscosity/rate_point_steps.h
+  s_3c9d154010e85d::t_7001a5722d3312 840-844,971,975-978
+src/fluidity/viscosity/rate_points.h
+  s_3c9d154010e85d::t_aba99c3ad7ad91 144-176,229
+src/fluidity/viscosity/rate_points.solids.test.cc
+  s_3c9d154010e85d::t_439f6e65ace475 34,601,604-605,622-626,631-632,636,638-704
+src/fluidity/viscosity/rate_points_cpu.cc
+  s_3c9d154010e85d::t_b91ed034688b45 1084
+src/fluidity/viscosity/testing/coupled_terms_reference.test.cc
+  s_3c9d154010e85d::t_78803465d7d1d7 34,974-977
+src/fluidity/viscosity/testing/rate_point_fixture.h
+  s_3c9d154010e85d::t_180702ca073fff 146
+src/fluidity/viscosity/testing/steps_of_scene.cc
+  s_3c9d154010e85d::t_d0252b39339c8b 1-135
+src/fluidity/viscosity/testing/steps_of_scene.h
+  s_3c9d154010e85d::t_9438680e7df06b 1-69
+src/fluidity/viscosity/viscosity_passes.h
+  s_3c9d154010e85d::t_1f599aa8f73ecc 14-18,25-31
+tests/viscosity/rate_points_shear.test.cc
+  s_3c9d154010e85d::t_870502eaf33ee0 59,73,75
+tests/viscosity/rate_points_solids.test.cc
+  s_3c9d154010e85d::t_b886115cb52125 35,47,49,69-72,75-79
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "75fcf150c3df7ad371d5ec6da01cf111ade5125b",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "unknown"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
