@@ -28,7 +28,8 @@
 //                  (at x 0.5 in the planar extension)
 // Owns:    SceneLayout, ShearChannelSettings, PlanarExtensionSettings, LiquidBlockInAirSettings, SyrupColumnSettings,
 //          ClosedBoxSettings, CubePlacement, CubeDensities, FloatingCubeSettings, CoupledTermsSceneSettings,
-//          ViscousScene, BuildViscousScene (seven overloads), SnapSolidDistance, SolidFacesProblem,
+//          SpringyLayerSettings, BathLayerSettings, GasColumnSettings, HeatedPocketSettings,
+//          ViscousScene, BuildViscousScene (eleven overloads), SnapSolidDistance, SolidFacesProblem,
 //          SolidFacesFailure, CheckSolidFacesClosed
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, Solid, Box, ClosedSides (contact/solid_shapes.h),
 //          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
@@ -283,6 +284,85 @@ struct CoupledTermsSceneSettings {
   Vec3 solid_angular_velocity = {.x = 0.1, .y = -0.2, .z = 0.3};  // rad/s.
 };
 
+// Water over a springy layer, with an optional free box in the water.
+//
+// Grid: cells of `cell_width` over [0, 0.2]^2 x [0, 0.4] m (4 x 4 x 8 cells at 0.05 m, 8 x 8 x 16 at 0.025 m); liquid
+// of
+//   `density` and `viscosity` from the layer's top at z 0.1 m to z 0.3 m, air above. Solids: 1 the domain box, its four
+//   sides and floor closed, slip length 0; with `has_free_box` 2 the free box, a contact::Box of `free_box.side` m
+//   centred at `free_box.centre`, its faces on cell planes, slip length 0, `box_density` kg/m3, at rest before
+//   gravity. The layer is not a solid of the list: it is the half space below its top, which the geometry treats as
+//   solid (the distance of the layer and the box taken together and snapped by the plane rule), and its top faces
+//   (one for each column) are the blocking-material faces (pressure's BuildBlockingMaterialFacesForTest, the box's
+//   faces left out) and the near faces, one for each, in ascending face place. Each top face is a spring of
+//   `spring_stiffness` N/m and carries the face mass of `layer_density` x w^3: its velocity before pressure is dt (-k x
+//   - m g) / m, with x the extension x* + `start_offset` of the rest extension x* = -(A p_1 + m g) / k, A = w^2 and p_1
+//   the hydrostatic pressure of the lowest water cell. The box's pushes are those of every liquid cell beside it, each
+//   through the face between them, and its motion before pressure is -g dt on Vz.
+//   The box needs a gap of at least two cells between it and each wall and the layer: a channel one cell across
+//   between two closed sides closes whole, so at 0.05 m, where the box 0.1 m wide centred at (0.1, 0.1, 0.2) leaves
+//   one cell on each side, every liquid cell under the box's top plane is solid and the scene does not build.
+struct SpringyLayerSettings {
+  double cell_width = 0.05;  // m.
+  double dt = 0.01;  // s.
+  double density = 1000;  // kg/m3, of the water.
+  double viscosity = 1;  // Pa s.
+  double gravity = 9.81;  // m/s2, along -z.
+  double layer_density = 300;  // kg/m3.
+  double spring_stiffness = 475;  // N/m for each top face.
+  // m: the extension of the layer's top faces beyond the rest extension x* at the start of the step. The default is
+  // 0.1 of a cell width.
+  double start_offset = 0.005;
+  bool has_free_box = false;
+  CubePlacement free_box = {.centre = {.x = 0.1, .y = 0.1, .z = 0.2}, .side = 0.1};
+  double box_density = 1000;  // kg/m3.
+};
+
+// A light layer floating in a bath.
+//
+// Grid: 16 x 2 x 12 cells of 0.025 m over [0, 0.4] x [0, 0.05] x [0, 0.3]. Water of `density` and `viscosity` up to the
+//   free surface at z `free_surface_height`. Solids: 1 the domain box, its four sides and floor closed, slip length 0.
+//   The layer is a box of `layer_density`, 0.1 m thick, over x in [0, 0.2], its bottom at `layer_bottom_height`; as
+//   in the layer above it is solid to the geometry and not a solid of the list. Its 16 bottom faces are the
+//   blocking-material faces and the near faces, each of mass `layer_density` x w^2 x 0.1 m, at the velocity -g dt
+//   before pressure.
+struct BathLayerSettings {
+  double dt = 0.01;  // s.
+  double density = 1000;  // kg/m3, of the water.
+  double viscosity = 1;  // Pa s.
+  double gravity = 9.81;  // m/s2, along -z.
+  double layer_density = 200;  // kg/m3.
+  double layer_bottom_height = 0.1375;  // m.
+  double free_surface_height = 0.1575;  // m.
+};
+
+// A column of water between two open ends, with sealed gas above it.
+//
+// Grid: 2 x 2 x 16 cells of 0.025 m over [0, 0.05]^2 x [0, 0.4]; water from z 0.05 m (over the open floor) to z 0.25 m,
+//   `density` and `viscosity`. Solids: 1 the domain box, its four sides and top closed, slip length 0. The gas is the
+//   24 cells above the water, one sealed blob of volume A x 0.15 m (3.75e-4 m3), background pressure the atmosphere,
+//   heat ratio 1.4, carried pressure `blob_pressure_above_atmosphere` above the atmosphere and `heat_volume_rate`
+//   m3/s of heat.
+struct GasColumnSettings {
+  double dt = 0.01;  // s.
+  double density = 1000;  // kg/m3.
+  double viscosity = 0.1;  // Pa s.
+  double gravity = 9.81;  // m/s2, along -z.
+  double blob_pressure_above_atmosphere = 0;  // Pa.
+  double heat_volume_rate = 0;  // m3/s.
+};
+
+// The heated pocket of pressure's tests: water to z 0.2 m in a box of 0.2 x 0.2 x 0.4 m (4 x 4 x 8 cells of 0.05 m)
+// over a closed floor, the 0.008 m3 of gas above it one sealed blob that takes pressure's BuildHeatedPocket heat.
+// Solids: 1 the domain box, closed on every side, slip length 0.
+struct HeatedPocketSettings {
+  double dt = 0.03;  // s.
+  double density = 1000;  // kg/m3.
+  double viscosity = 1;  // Pa s.
+  double gravity = 9.81;  // m/s2, along -z.
+  double blob_pressure_above_atmosphere = 0;  // Pa.
+};
+
 // A built scene. Held by a unique_ptr: the equations and the geometry point into the members, so the object is not
 // moved or copied.
 struct ViscousScene {
@@ -341,6 +421,18 @@ std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildVis
 );
 std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
     const CoupledTermsSceneSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const SpringyLayerSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const BathLayerSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const GasColumnSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const HeatedPocketSettings& settings
 );
 
 // The plane rule: gives 0 for a distance within kSolidPlaneTolerance x `smallest_cell_width` of 0, else the distance.

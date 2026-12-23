@@ -37,6 +37,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
+#include "fluidity/pressure/testing/sealed_gas_box_scene.h"
 
 namespace fluidity::viscosity::testing {
 namespace {
@@ -61,6 +62,10 @@ struct SolidFunctionsContext {
   double smallest_cell_width = 0;  // m.
   pressure::SolidNormalVelocityFunction given_velocity = nullptr;  // Null: every solid at rest.
   const void* given_velocity_context = nullptr;
+  // A material that the geometry treats as solid but the list of solids does not hold (a springy layer): its signed
+  // distance, negative inside. Null: none.
+  pressure::SurfaceDistanceFunction material_distance = nullptr;
+  const void* material_context = nullptr;
 };
 
 // The distance to the solids written into the geometry: the smallest ComputeDistanceToSolid over every solid at its
@@ -71,6 +76,9 @@ double ComputeSceneSolidDistance(Vec3 position, const void* context) {
   for (const contact::Solid& solid : functions.solids) {
     const double distance = contact::ComputeDistanceToSolid(solid, solid.pose_at_step_start, position).distance;
     nearest_distance = std::min(nearest_distance, distance);
+  }
+  if (functions.material_distance != nullptr) {
+    nearest_distance = std::min(nearest_distance, functions.material_distance(position, functions.material_context));
   }
   return SnapSolidDistance(nearest_distance, functions.smallest_cell_width);
 }
@@ -159,6 +167,9 @@ struct SceneParts {
   const void* surface_context = nullptr;
   pressure::SolidNormalVelocityFunction given_velocity = nullptr;  // Null: every solid at rest.
   const void* given_velocity_context = nullptr;
+  // A material solid to the geometry that is not in `solids`: see SolidFunctionsContext. Null: none.
+  pressure::SurfaceDistanceFunction material_distance = nullptr;
+  const void* material_context = nullptr;
   double density = 0;  // kg/m3.
   // Pa s, asked at the centre of each cell with filled_volume > 0: kLiquid cells and kAir surface cells that hold
   // liquid.
@@ -186,7 +197,7 @@ pressure::BufferSizes BuildViscousBufferSizes(
       .max_corners = block_count * 125,
       .max_air_pockets = 8,
       .max_free_solids = 3,
-      .max_free_solid_pushes = 64,
+      .max_free_solid_pushes = 128,
       .has_viscous_ingredient = true,
       .size_level_count = size_level_count,
       .max_blocking_material_faces = parts.max_blocking_material_faces,
@@ -228,6 +239,8 @@ SceneResult BuildAssembledScene(SceneParts parts) {
       .smallest_cell_width = smallest_cell_width,
       .given_velocity = parts.given_velocity,
       .given_velocity_context = parts.given_velocity_context,
+      .material_distance = parts.material_distance,
+      .material_context = parts.material_context,
   };
   auto pressure_scene_owner = std::make_unique<pressure::EquationScene>(std::move(parts.test_grid));
   scene->pressure_scene = std::move(pressure_scene_owner);
@@ -687,6 +700,415 @@ SceneResult BuildCoupledTermsScene(const CoupledTermsSceneSettings& settings) {
   return BuildAssembledScene(std::move(parts));
 }
 
+// ---- The scenes of the springy layers and the sealed gas ----
+
+constexpr double kLayerTopHeight = 0.1;  // m, the springy layer's top.
+constexpr double kLayerWaterTopHeight = 0.3;  // m.
+constexpr double kLayerPlaneTolerance = 1e-12;  // m, how far a face may lie from the layer's top plane.
+constexpr double kBathCellWidth = 0.025;  // m.
+constexpr double kBathLayerLength = 0.2;  // m, the layer covers x in [0, 0.2].
+constexpr double kBathLayerThickness = 0.1;  // m.
+constexpr double kAtmosphere = 101325.0;  // Pa.
+constexpr double kGasHeatRatio = 1.4;
+
+// The half space below a plane z = `height` (m) behind `context`: negative below it.
+double ComputeDistanceBelowPlane(Vec3 position, const void* context) {
+  return position.z - *static_cast<const double*>(context);
+}
+
+// The bath layer: the box over x in [0, length] between two heights, negative inside.
+struct BathLayerBox {
+  double bottom_height = 0;  // m.
+};
+
+double ComputeDistanceToBathLayer(Vec3 position, const void* context) {
+  const BathLayerBox& layer = *static_cast<const BathLayerBox*>(context);
+  const double beyond_end = position.x - kBathLayerLength;
+  const double below_layer = layer.bottom_height - position.z;
+  const double above_layer = position.z - (layer.bottom_height + kBathLayerThickness);
+  return std::max({beyond_end, below_layer, above_layer});
+}
+
+// What each face of a layer holds: its mass in kg and its velocity before pressure in m/s along +z.
+struct LayerFaceValues {
+  double face_mass = 0;
+  double velocity_before = 0;
+};
+
+// Gives the scene the blocking-material faces of pressure's builder that `is_kept` accepts (by the centre of the face),
+// each with `values`, and the near faces that stand behind them one for one, in the same order.
+std::expected<void, pressure::PressureFailure> ApplyLayerFaces(
+    ViscousScene& scene,
+    const LayerFaceValues& values,
+    const std::function<bool(Vec3 face_centre)>& is_kept
+) {
+  const pressure::EquationScene& pressure_scene = *scene.pressure_scene;
+  const grid::StaggeredGrid& staggered_grid = pressure_scene.test_grid.grid;
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const std::vector<pressure::BlockingMaterialFace> faces =
+      pressure::BuildBlockingMaterialFacesForTest(staggered_grid, pressure_scene.geometry, values.face_mass, 0.0);
+  scene.blocking_faces.clear();
+  scene.material_faces.clear();
+  for (pressure::BlockingMaterialFace face : faces) {
+    if (!is_kept(grid::ComputeFacePosition(tables, face.face_piece_index))) {
+      continue;
+    }
+    face.velocity_before_pressure = values.velocity_before;
+    scene.material_faces.push_back({
+        .face_piece_index = face.face_piece_index,
+        .material_set = face.material_set,
+        .face_mass = face.face_mass,
+        .velocity_before_pressure = face.velocity_before_pressure,
+        .blocking_face_index = static_cast<std::uint32_t>(scene.blocking_faces.size()),
+    });
+    scene.blocking_faces.push_back(face);
+  }
+  if (scene.blocking_faces.empty()) {
+    return BuildFailureAt(pressure::PressureError::kInternalFault);
+  }
+  return {};
+}
+
+// The free box of the springy layer scene: its mass and inertia, its rate point record, its motion before pressure
+// (-g dt on Vz) and the push of every liquid cell beside it. A liquid cell whose neighbour along a direction has its
+// centre inside the box pushes through the face between them with force w^2 along the direction from the cell to the
+// box, at the face's centre. The pushes go in ascending equation index, as pressure expects.
+std::expected<void, pressure::PressureFailure>
+ApplyFreeBox(ViscousScene& scene, const SpringyLayerSettings& settings, double cell_width) {
+  pressure::EquationScene& pressure_scene = *scene.pressure_scene;
+  const grid::StaggeredGrid& staggered_grid = pressure_scene.test_grid.grid;
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const double side = settings.free_box.side;
+  const Vec3 origin = settings.free_box.centre;
+  const double mass = settings.box_density * side * side * side;
+  const double inertia = mass * side * side / 6.0;
+  const Mat3 inertia_at_start = {
+      .xx = inertia,
+      .xy = 0.0,
+      .xz = 0.0,
+      .yx = 0.0,
+      .yy = inertia,
+      .yz = 0.0,
+      .zx = 0.0,
+      .zy = 0.0,
+      .zz = inertia,
+  };
+  pressure_scene.arrays.free_solids = {{.mass = mass, .inertia_at_start = inertia_at_start}};
+  scene.free_solids = {
+      {.mass = mass, .inertia_at_start = inertia_at_start, .origin_at_start = origin, .solid_entry = 1},
+  };
+  scene.free_solid_motion_before_pressure = {0.0, 0.0, -settings.gravity * settings.dt, 0.0, 0.0, 0.0};
+  std::optional<pressure::HeldCellValues<std::uint32_t>> equation_of_cell =
+      pressure::BuildHeldCellValues<std::uint32_t>(staggered_grid, 0);
+  if (!equation_of_cell.has_value()) {
+    return BuildFailureAt(pressure::PressureError::kOutOfMemory);
+  }
+  const std::expected<std::uint32_t, pressure::PressureFailure> equation_count =
+      pressure::ComputeEquationIndexes(pressure_scene.geometry, staggered_grid.all_blocks(), equation_of_cell->values);
+  if (!equation_count.has_value()) {
+    return std::unexpected(equation_count.error());
+  }
+  const double half_side = 0.5 * side;
+  const auto is_inside_box = [&](Vec3 point) {
+    return std::abs(point.x - origin.x) < half_side && std::abs(point.y - origin.y) < half_side
+        && std::abs(point.z - origin.z) < half_side;
+  };
+  const std::array<Vec3, 6> directions = {
+      Vec3{.x = 1.0, .y = 0.0, .z = 0.0},
+      Vec3{.x = -1.0, .y = 0.0, .z = 0.0},
+      Vec3{.x = 0.0, .y = 1.0, .z = 0.0},
+      Vec3{.x = 0.0, .y = -1.0, .z = 0.0},
+      Vec3{.x = 0.0, .y = 0.0, .z = 1.0},
+      Vec3{.x = 0.0, .y = 0.0, .z = -1.0},
+  };
+  std::vector<pressure::FreeSolidPush> pushes;
+  const std::size_t cell_place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)
+        || pressure_scene.geometry.cells->data()[place].content != pressure::CellContent::kLiquid) {
+      continue;
+    }
+    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+    for (const Vec3 direction : directions) {
+      if (!is_inside_box(centre + (cell_width * direction))) {
+        continue;
+      }
+      const Vec3 face_centre = centre + (0.5 * cell_width * direction);
+      const Vec3 force = (cell_width * cell_width) * direction;
+      pushes.push_back({
+          .solid_index = 0,
+          .equation_index = equation_of_cell->values.data()[place],
+          .force_per_pressure = force,
+          .torque_per_pressure = math::Cross(face_centre - origin, force),
+      });
+    }
+  }
+  std::ranges::stable_sort(pushes, [](const pressure::FreeSolidPush& left, const pressure::FreeSolidPush& right) {
+    return left.equation_index < right.equation_index;
+  });
+  pressure_scene.arrays.free_solid_pushes = std::move(pushes);
+  return {};
+}
+
+SceneResult BuildSpringyLayerScene(const SpringyLayerSettings& settings) {
+  const bool is_valid = settings.cell_width > 0.0 && settings.dt > 0.0 && settings.density > 0.0
+      && settings.viscosity >= 0.0 && settings.layer_density > 0.0 && settings.spring_stiffness > 0.0
+      && settings.box_density > 0.0 && (!settings.has_free_box || settings.free_box.side > 0.0);
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const double width = settings.cell_width;
+  const GridCells cells = {
+      .x = ComputeWholeCellCount(0.2, width),
+      .y = ComputeWholeCellCount(0.2, width),
+      .z = ComputeWholeCellCount(0.4, width),
+  };
+  if (cells.x < 0 || cells.z < 0) {
+    return BuildBadInput();
+  }
+  const Vec3 high_corner = ToBoxCorner(cells, width);
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, width, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  const contact::ClosedSides sides_closed = {
+      .left = true,
+      .right = true,
+      .front = true,
+      .back = true,
+      .bottom = true,
+      .top = false,
+  };
+  std::vector<contact::Solid> solids = {BuildDomainSolid(high_corner, sides_closed)};
+  std::vector<double> slip_length = {0.0};
+  if (settings.has_free_box) {
+    const double half_side = 0.5 * settings.free_box.side;
+    const contact::Box box = {
+        .center = settings.free_box.centre,
+        .axes = kIdentity,
+        .half_size = {.x = half_side, .y = half_side, .z = half_side},
+    };
+    contact::Solid box_solid = contact::ToSolid(box, kNoMotion, 2);
+    box_solid.reports_reaction = true;
+    solids.push_back(box_solid);
+    slip_length.push_back(0.0);
+  }
+  double layer_top = kLayerTopHeight;
+  double water_top = kLayerWaterTopHeight;
+  const double viscosity = settings.viscosity;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = std::move(solids),
+      .solid_slip_length = std::move(slip_length),
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceBelowHeight,
+      .surface_context = &water_top,
+      .given_velocity = nullptr,
+      .given_velocity_context = nullptr,
+      .material_distance = ComputeDistanceBelowPlane,
+      .material_context = &layer_top,
+      .density = settings.density,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = settings.dt,
+      .gravity = settings.gravity,
+      .max_blocking_material_faces = static_cast<std::uint32_t>(cells.x * cells.y),
+      .max_sealed_gas_blobs = 0,
+      .prepare_equation_inputs = [&settings](ViscousScene& scene) -> std::expected<void, pressure::PressureFailure> {
+        // The start of the step: x* = -(A p_1 + m g) / k from the lowest water cell's hydrostatic pressure, then the
+        // spring's pull and the weight over one step.
+        const double area = settings.cell_width * settings.cell_width;
+        const double face_mass = settings.layer_density * area * settings.cell_width;
+        const double lowest_depth = kLayerWaterTopHeight - (kLayerTopHeight + (0.5 * settings.cell_width));
+        const double lowest_pressure = settings.density * settings.gravity * lowest_depth;
+        const double rest_extension =
+            -((area * lowest_pressure) + (face_mass * settings.gravity)) / settings.spring_stiffness;
+        const double extension = rest_extension + settings.start_offset;
+        const double acceleration =
+            ((-settings.spring_stiffness * extension) - (face_mass * settings.gravity)) / face_mass;
+        const double velocity_before = settings.dt * acceleration;
+        const std::expected<void, pressure::PressureFailure> faces =
+            ApplyLayerFaces(scene, {.face_mass = face_mass, .velocity_before = velocity_before}, [](Vec3 face_centre) {
+              return std::abs(face_centre.z - kLayerTopHeight) <= kLayerPlaneTolerance;
+            });
+        if (!faces.has_value() || !settings.has_free_box) {
+          return faces;
+        }
+        return ApplyFreeBox(scene, settings, settings.cell_width);
+      },
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+SceneResult BuildBathLayerScene(const BathLayerSettings& settings) {
+  const bool is_valid = settings.dt > 0.0 && settings.density > 0.0 && settings.viscosity >= 0.0
+      && settings.layer_density > 0.0 && settings.layer_bottom_height > 0.0
+      && settings.free_surface_height > settings.layer_bottom_height;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const GridCells cells = {.x = 16, .y = 2, .z = 12};
+  const Vec3 high_corner = ToBoxCorner(cells, kBathCellWidth);
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, kBathCellWidth, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  const contact::ClosedSides sides_closed = {
+      .left = true,
+      .right = true,
+      .front = true,
+      .back = true,
+      .bottom = true,
+      .top = false,
+  };
+  BathLayerBox layer = {.bottom_height = settings.layer_bottom_height};
+  double free_surface = settings.free_surface_height;
+  const double viscosity = settings.viscosity;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(high_corner, sides_closed)},
+      .solid_slip_length = {0.0},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceBelowHeight,
+      .surface_context = &free_surface,
+      .given_velocity = nullptr,
+      .given_velocity_context = nullptr,
+      .material_distance = ComputeDistanceToBathLayer,
+      .material_context = &layer,
+      .density = settings.density,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = settings.dt,
+      .gravity = settings.gravity,
+      .max_blocking_material_faces = 16,
+      .max_sealed_gas_blobs = 0,
+      .prepare_equation_inputs =
+          [&settings](ViscousScene& scene) {
+            const double face_mass = settings.layer_density * kBathCellWidth * kBathCellWidth * kBathLayerThickness;
+            return ApplyLayerFaces(
+                scene,
+                {.face_mass = face_mass, .velocity_before = -settings.gravity * settings.dt},
+                [](Vec3 /*face_centre*/) {
+                  return true;
+                }
+            );
+          },
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+// A closed box of water with one sealed gas blob above it: the cells whose centre lies between the water top and the
+// box's top.
+struct GasBoxScene {
+  Vec3 high_corner{};  // m.
+  double cell_width = 0;  // m.
+  GridCells cells{};
+  contact::ClosedSides sides_closed{};
+  double water_bottom_height = 0;  // m.
+  double water_top_height = 0;  // m.
+  double dt = 0;
+  double density = 0;
+  double viscosity = 0;
+  double gravity = 0;
+  double gas_volume = 0;  // m3.
+  double blob_pressure_above_atmosphere = 0;  // Pa.
+  double heat_volume_rate = 0;  // m3/s.
+};
+
+// The distance to the water: negative between its bottom and its top.
+double ComputeDistanceToWaterBetweenHeights(Vec3 position, const void* context) {
+  const GasBoxScene& box = *static_cast<const GasBoxScene*>(context);
+  return std::max(box.water_bottom_height - position.z, position.z - box.water_top_height);
+}
+
+// Gives the equations of the gas box the sealed blob of its gas cells.
+std::expected<void, pressure::PressureFailure> ApplyGasBlob(ViscousScene& scene, const GasBoxScene& box) {
+  const pressure::EquationScene& pressure_scene = *scene.pressure_scene;
+  const grid::StaggeredGrid& staggered_grid = pressure_scene.test_grid.grid;
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  std::optional<pressure::HeldCellValues<std::uint32_t>> blob_of_cell =
+      pressure::BuildHeldCellValues<std::uint32_t>(staggered_grid, pressure::kNoBlob);
+  std::optional<pressure::HeldCellValues<double>> gas_pressure =
+      pressure::BuildHeldCellValues<double>(staggered_grid, 0.0);
+  if (!blob_of_cell.has_value() || !gas_pressure.has_value()) {
+    return BuildFailureAt(pressure::PressureError::kOutOfMemory);
+  }
+  std::uint32_t first_gas_cell = grid::kNoIndex;
+  const std::size_t cell_place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  for (std::size_t place = 0; place < cell_place_count; ++place) {
+    const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
+      continue;
+    }
+    const double centre_height = grid::ComputeCellCenter(tables, cell).z;
+    if (centre_height > box.water_top_height && centre_height < box.high_corner.z) {
+      blob_of_cell->values.data()[place] = 0;
+      first_gas_cell = std::min(first_gas_cell, cell.value);
+    }
+  }
+  if (first_gas_cell == grid::kNoIndex) {
+    return BuildFailureAt(pressure::PressureError::kInternalFault);
+  }
+  scene.sealed_gas_blob_of_cell = std::move(blob_of_cell);
+  scene.gas_pressure_above_background = std::move(gas_pressure);
+  scene.sealed_gas_blobs = {
+      {
+          .first_cell_index = {.value = first_gas_cell},
+          .gas_volume = box.gas_volume,
+          .background_pressure = kAtmosphere,
+          .heat_ratio = kGasHeatRatio,
+          .pressure_above_atmosphere = box.blob_pressure_above_atmosphere,
+          .heat_volume_rate = box.heat_volume_rate,
+          .boundary_volume_rate = 0.0,
+      },
+  };
+  return {};
+}
+
+SceneResult BuildGasBoxScene(GasBoxScene box) {
+  const bool is_valid = box.dt > 0.0 && box.density > 0.0 && box.viscosity >= 0.0 && box.gas_volume > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, box.cell_width, box.cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  const double viscosity = box.viscosity;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(box.high_corner, box.sides_closed)},
+      .solid_slip_length = {0.0},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceToWaterBetweenHeights,
+      .surface_context = &box,
+      .given_velocity = nullptr,
+      .given_velocity_context = nullptr,
+      .density = box.density,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = box.dt,
+      .gravity = box.gravity,
+      .max_blocking_material_faces = 0,
+      .max_sealed_gas_blobs = 1,
+      .prepare_equation_inputs =
+          [&box](ViscousScene& scene) {
+            return ApplyGasBlob(scene, box);
+          },
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
 }  // namespace
 
 SceneResult BuildViscousScene(const ShearChannelSettings& settings) {
@@ -1036,6 +1458,70 @@ SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
 
 SceneResult BuildViscousScene(const CoupledTermsSceneSettings& settings) {
   return BuildCoupledTermsScene(settings);
+}
+
+SceneResult BuildViscousScene(const SpringyLayerSettings& settings) {
+  return BuildSpringyLayerScene(settings);
+}
+
+SceneResult BuildViscousScene(const BathLayerSettings& settings) {
+  return BuildBathLayerScene(settings);
+}
+
+SceneResult BuildViscousScene(const GasColumnSettings& settings) {
+  constexpr double kColumnWidth = 0.025;
+  const GridCells cells = {.x = 2, .y = 2, .z = 16};
+  const Vec3 high_corner = ToBoxCorner(cells, kColumnWidth);
+  constexpr double kColumnWaterTop = 0.25;
+  // The gas fills the tube above the water: A x (0.4 - 0.25) m.
+  const double gas_volume = high_corner.x * high_corner.y * (high_corner.z - kColumnWaterTop);
+  return BuildGasBoxScene({
+      .high_corner = high_corner,
+      .cell_width = kColumnWidth,
+      .cells = cells,
+      .sides_closed =
+          {
+              .left = true,
+              .right = true,
+              .front = true,
+              .back = true,
+              .bottom = false,
+              .top = true,
+          },
+      .water_bottom_height = 0.05,
+      .water_top_height = kColumnWaterTop,
+      .dt = settings.dt,
+      .density = settings.density,
+      .viscosity = settings.viscosity,
+      .gravity = settings.gravity,
+      .gas_volume = gas_volume,
+      .blob_pressure_above_atmosphere = settings.blob_pressure_above_atmosphere,
+      .heat_volume_rate = settings.heat_volume_rate,
+  });
+}
+
+SceneResult BuildViscousScene(const HeatedPocketSettings& settings) {
+  const pressure::HeatedPocket pocket = pressure::BuildHeatedPocket();
+  const GridCells cells = {
+      .x = pressure::kHeatedCellCount.x,
+      .y = pressure::kHeatedCellCount.y,
+      .z = pressure::kHeatedCellCount.z,
+  };
+  return BuildGasBoxScene({
+      .high_corner = pocket.layout.box.high_corner,
+      .cell_width = pressure::kHeatedCellWidth,
+      .cells = cells,
+      .sides_closed = kAllSidesClosed,
+      .water_bottom_height = pocket.layout.water_bottom_height,
+      .water_top_height = pocket.layout.water_top_height,
+      .dt = settings.dt,
+      .density = settings.density,
+      .viscosity = settings.viscosity,
+      .gravity = settings.gravity,
+      .gas_volume = pocket.gas_volume,
+      .blob_pressure_above_atmosphere = settings.blob_pressure_above_atmosphere,
+      .heat_volume_rate = pocket.heat_volume_rate,
+  });
 }
 
 // One pass per kind of problem, in the order the header gives.

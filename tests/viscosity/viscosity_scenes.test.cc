@@ -23,9 +23,11 @@
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/pressure/viscosity_geometry.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity::testing {
 namespace {
@@ -185,6 +187,100 @@ TEST(ViscousScenesFunctional, FloatingCube_FacesAtNonBinaryPlanesClosed) {
     }
   }
   EXPECT_EQ(closed_piece_count, 24U);
+}
+
+// The springy layer: 16 top faces, each blocking-material face with one near face that repeats its mass and velocity,
+// at the spring's velocity before pressure.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, SpringyLayer_HasSixteenTopFacesWithTheirNearFaces) {
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(SpringyLayerSettings{});
+  ASSERT_NE(scene, nullptr);
+  const grid::GridTables tables = FindTables(*scene);
+  ASSERT_EQ(scene->blocking_faces.size(), 16U);
+  ASSERT_EQ(scene->material_faces.size(), 16U);
+  EXPECT_EQ(scene->equations.blocking_material_face_count, 16U);
+  EXPECT_TRUE(scene->free_solids.empty());
+  EXPECT_EQ(scene->solids.size(), 1U);
+  // x* = -(A p_1 + m g) / k = -(0.0025 x 1716.75 + 0.0375 x 9.81) / 475 m, then x = x* + 0.005 m, and the velocity
+  // before pressure is dt (-k x - m g) / m.
+  const double face_mass = 300.0 * 0.05 * 0.05 * 0.05;
+  const double rest_extension = -((0.0025 * 1716.75) + (face_mass * 9.81)) / 475.0;
+  const double extension = rest_extension + 0.005;
+  const double expected_velocity = 0.01 * (((-475.0 * extension) - (face_mass * 9.81)) / face_mass);
+  for (std::size_t index = 0; index < scene->blocking_faces.size(); ++index) {
+    const pressure::BlockingMaterialFace& blocking_face = scene->blocking_faces[index];
+    const ViscousMaterialFace& near_face = scene->material_faces[index];
+    EXPECT_EQ(near_face.face_piece_index.value, blocking_face.face_piece_index.value);
+    EXPECT_EQ(near_face.blocking_face_index, index);
+    EXPECT_EQ(near_face.face_mass, blocking_face.face_mass);
+    EXPECT_EQ(near_face.velocity_before_pressure, blocking_face.velocity_before_pressure);
+    EXPECT_NEAR(blocking_face.face_mass, face_mass, 1e-15);
+    EXPECT_NEAR(blocking_face.velocity_before_pressure, expected_velocity, 1e-12);
+    EXPECT_NEAR(grid::ComputeFacePosition(tables, blocking_face.face_piece_index).z, 0.1, 1e-12);
+    EXPECT_NEAR(blocking_face.blocked_area, 0.0025, 1e-15);
+  }
+}
+
+// The layer with the free box, at 0.025 m (the box's gaps are two cells): the box's faces are closed and are not
+// blocking faces, and the box holds one push for each liquid cell face beside it (6 sides of 4 x 4 faces).
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, SpringyLayerWithBox_BoxFacesClosedAndPushedByNinetySixFaces) {
+  const std::unique_ptr<ViscousScene> scene =
+      BuildOrFail(SpringyLayerSettings{.cell_width = 0.025, .has_free_box = true});
+  ASSERT_NE(scene, nullptr);
+  EXPECT_EQ(scene->blocking_faces.size(), 64U);
+  ASSERT_EQ(scene->free_solids.size(), 1U);
+  EXPECT_EQ(scene->free_solids[0].solid_entry, 1U);
+  EXPECT_DOUBLE_EQ(scene->free_solids[0].mass, 1.0);
+  EXPECT_EQ(scene->equations.free_solid_pushes.size(), 96U);
+  ASSERT_EQ(scene->free_solid_motion_before_pressure.size(), 6U);
+  EXPECT_DOUBLE_EQ(scene->free_solid_motion_before_pressure[2], -9.81 * 0.01);
+  const std::expected<void, SolidFacesFailure> closed = CheckSolidFacesClosed(*scene, 2);
+  EXPECT_TRUE(closed.has_value()) << "problem " << static_cast<int>(closed.error().problem) << " at place "
+                                  << closed.error().place;
+  // The pushes along a pair of opposite directions cancel in a force sum.
+  Vec3 net_force = {.x = 0.0, .y = 0.0, .z = 0.0};
+  for (const pressure::FreeSolidPush& push : scene->equations.free_solid_pushes) {
+    net_force = net_force + push.force_per_pressure;
+  }
+  EXPECT_NEAR(net_force.x, 0.0, 1e-15);
+  EXPECT_NEAR(net_force.y, 0.0, 1e-15);
+  EXPECT_NEAR(net_force.z, 0.0, 1e-15);
+}
+
+TEST(ViscousScenesFunctional, BathLayer_HasSixteenBottomFaces) {
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(BathLayerSettings{});
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->blocking_faces.size(), 16U);
+  ASSERT_EQ(scene->material_faces.size(), 16U);
+  EXPECT_NEAR(scene->blocking_faces[0].face_mass, 0.0125, 1e-15);
+  EXPECT_NEAR(scene->blocking_faces[0].velocity_before_pressure, -9.81 * 0.01, 1e-15);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, GasColumn_HasOneBlobOfTwentyFourCells) {
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(GasColumnSettings{});
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->sealed_gas_blobs.size(), 1U);
+  EXPECT_EQ(scene->equations.sealed_gas_blob_count, 1U);
+  EXPECT_NEAR(scene->sealed_gas_blobs[0].gas_volume, 3.75e-4, 1e-18);
+  ASSERT_TRUE(scene->sealed_gas_blob_of_cell.has_value());
+  std::size_t gas_cell_count = 0;
+  const std::uint32_t cell_places = ComputeCellPlaceCount(FindTables(*scene));
+  for (std::uint32_t place = 0; place < cell_places; ++place) {
+    if (scene->sealed_gas_blob_of_cell->values.data()[place] == 0) {
+      ++gas_cell_count;
+    }
+  }
+  EXPECT_EQ(gas_cell_count, 24U);
+}
+
+TEST(ViscousScenesFunctional, HeatedPocket_HasTheStatedGasAndHeat) {
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(HeatedPocketSettings{});
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->sealed_gas_blobs.size(), 1U);
+  EXPECT_NEAR(scene->sealed_gas_blobs[0].gas_volume, 0.008, 1e-15);
+  EXPECT_NEAR(scene->sealed_gas_blobs[0].heat_volume_rate, ((0.4 / 1.4) * 4.375) / 101325.0, 1e-18);
 }
 
 }  // namespace
