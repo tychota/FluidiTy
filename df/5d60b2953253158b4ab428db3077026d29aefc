@@ -1,0 +1,27 @@
+src/fluidity/viscosity/rate_points.solids.test.cc
+  s_3c9d154010e85d::t_38d4f8142fc41a 616-645
+src/fluidity/viscosity/solve_viscosity_and_pressure.h
+  s_3c9d154010e85d::t_57c33c3509743f 231-232
+src/fluidity/viscosity/solve_viscosity_and_pressure_cpu.cc
+  s_3c9d154010e85d::t_ff0d38beea076a 191-194,196-197,645-646
+src/fluidity/viscosity/velocity_solve_cpu.cc
+  s_3c9d154010e85d::t_3e1ea8cfa136ff 706-708
+tests/viscosity/errors.test.cc
+  s_3c9d154010e85d::t_bbb0bba2aa8e0d 238-239,360-377,839-843,915-917,950-952,1193-1195,1357-1359
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "df5d60b2953253158b4ab428db3077026d29aefc",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
