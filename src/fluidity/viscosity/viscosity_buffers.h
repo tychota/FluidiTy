@@ -91,10 +91,15 @@ inline constexpr int kMaterialErrorVector = 1;
 inline constexpr int kMaterialScaledErrorVector = 2;
 inline constexpr int kMaterialDirectionVector = 3;
 inline constexpr int kMaterialOperatorOutputVector = 4;
+// The joint solve's base momentum of each near face: face mass x velocity before pressure, less the terms of its uses.
+inline constexpr int kMaterialBaseMomentumVector = 5;
 inline constexpr int kFreeSolidErrorVector = 0;
 inline constexpr int kFreeSolidScaledErrorVector = 1;
 inline constexpr int kFreeSolidDirectionVector = 2;
 inline constexpr int kFreeSolidOperatorOutputVector = 3;
+// The joint solve's base momentum of each free solid: its mass block times its motion before pressure, less the terms
+// of the rate points that store it.
+inline constexpr int kFreeSolidBaseMomentumVector = 4;
 
 // Doubles of one free solid's 6 x 6 block, and of its factor (A27).
 inline constexpr int kFreeSolidBlockLength = 36;
@@ -204,6 +209,18 @@ struct ViscosityArrays {
   // (below 6) of vector v (below 12) of free solid s is at ((v x free_solid_count() + s) x 6) + k. So a vector is one
   // run of the size that ComputeMomentumFromVelocityOnValues takes.
   Buffer<double> free_solid_vectors;
+  // The arrays that the inner solve and pressure's pieces take as whole Buffers, one value for each material face (the
+  // first material_face_count() values; the rest is room for the limit) or six for each free solid (the first 6 x
+  // free_solid_count()). The joint solve writes them and nothing else reads them.
+  Buffer<double> material_face_momentum;  // The near faces' momentum of the inner solve, N s.
+  Buffer<double> material_face_velocity;  // The near faces' velocity w, m/s along +axis.
+  // The velocity of each blocking-material face given to pressure's pieces: entry k is the w of the near face whose
+  // blocking_face_index is k (one for each BlockingMaterialFace, never more than the near faces).
+  Buffer<double> blocking_material_velocity;
+  Buffer<double> blocking_material_push;  // dt A_k (p_low - p_high) of face k (ComputeCoupledPush), N s.
+  Buffer<double> free_solid_momentum;  // The free solids' momentum of the inner solve: force N s, then torque N m s.
+  Buffer<double> free_solid_motion;  // V (m/s) then Omega (rad/s), as the inner solve's unknowns xi.
+  Buffer<double> free_solid_push;  // The push of the pressure on each free solid (ComputeCoupledPush): N s then N m s.
   // kFreeSolidBlockLength per free solid, the 6 x 6 block (and its factor) by matrix row: the entry in matrix row r and
   // column c of free solid s is at s x kFreeSolidBlockLength + 6 r + c.
   Buffer<double> free_solid_blocks;

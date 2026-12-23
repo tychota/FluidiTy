@@ -158,6 +158,13 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
           kDoubleBytes
       ),
       BuildEntry("viscosity: free solid entries", settings.max_free_solids, kElementBytes<std::int32_t>),
+      BuildEntry("viscosity: material face joint vectors", settings.max_material_faces, kDoubleBytes, 4),
+      BuildEntry(
+          "viscosity: free solid joint vectors",
+          std::uint64_t{settings.max_free_solids} * kFreeSolidMotionValues,
+          kDoubleBytes,
+          3
+      ),
 
       // Step 5: the solid at each rate point and the push on the solids.
       BuildEntry("viscosity: solid index of rate points", points, kElementBytes<std::int32_t>),

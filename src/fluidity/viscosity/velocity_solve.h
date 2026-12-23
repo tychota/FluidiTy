@@ -174,7 +174,8 @@ std::expected<void, ViscosityFailure> ComputeVelocityDiagonal(ViscosityBuffers& 
 //   operator_output are bound to that grid too. `velocity` and `momentum` are two arrays of the same grid and neither
 //   is one of those six arrays (the buffers' momentum, base_momentum and candidate_velocity are allowed). The four
 //   material face and free solid arrays are null where the rate points hold none of the kind (BuildRatePoints'
-//   material_faces, free_solids), else one value for each near face and six for each free solid, on the CPU; the two
+//   material_faces, free_solids), else at least one value for each near face and six for each free solid (the first
+//   values are read and written; the joint solve's arrays hold room for the limits of the run), on the CPU; the two
 //   momentum arrays are not their velocity arrays, and none of the four is one of the buffers' material_face_vectors,
 //   free_solid_vectors, free_solid_factors or free_solid_blocks (the solve works in the vectors of
 //   kMaterialDiagonalVector to kMaterialOperatorOutputVector and kFreeSolidErrorVector to
@@ -183,9 +184,9 @@ std::expected<void, ViscosityFailure> ComputeVelocityDiagonal(ViscosityBuffers& 
 // Fails, in the order of the checks:
 //        kBadInput          settings.max_iterations is below 1, or settings.tolerance is not above 0 and below 1; a
 //                           material face or free solid array is null where the rate points hold some, not null where
-//                           they hold none, or another size; a velocity array is its momentum array or one of the
-//                           buffers' arrays listed above; `velocity` is `momentum` or one of the six arrays above, or
-//                           `momentum` is one of them
+//                           they hold none, or shorter than one value for each near face or six for each free
+//                           solid; a velocity array is its momentum array or one of the buffers' arrays listed above;
+//                           `velocity` is `momentum` or one of the six arrays above, or `momentum` is one of them
 //        kRunOnCallFailed   `buffers`, `momentum`, `velocity` or one of the six arrays is not on the CPU
 //        kWrongStageOrder   the rate point mark of `buffers` is 0
 //        kWrongGridVersion  `momentum`, `velocity` or one of the six arrays is not bound to the grid version and block

@@ -78,6 +78,12 @@ std::vector<std::uint64_t> BuildArrayBytes(const ViscosityArrays& arrays) {
       + ComputeBufferByteCount(arrays.candidate_velocity) + ComputeBufferByteCount(arrays.error)
       + ComputeBufferByteCount(arrays.scaled_error) + ComputeBufferByteCount(arrays.direction)
       + ComputeBufferByteCount(arrays.operator_output);
+  const std::uint64_t material_face_joint_bytes = ComputeBufferByteCount(arrays.material_face_momentum)
+      + ComputeBufferByteCount(arrays.material_face_velocity)
+      + ComputeBufferByteCount(arrays.blocking_material_velocity)
+      + ComputeBufferByteCount(arrays.blocking_material_push);
+  const std::uint64_t free_solid_joint_bytes = ComputeBufferByteCount(arrays.free_solid_momentum)
+      + ComputeBufferByteCount(arrays.free_solid_motion) + ComputeBufferByteCount(arrays.free_solid_push);
   const std::uint64_t free_solid_block_bytes =
       ComputeBufferByteCount(arrays.free_solid_blocks) + ComputeBufferByteCount(arrays.free_solid_factors);
   std::vector<std::uint64_t> bytes = {
@@ -104,6 +110,8 @@ std::vector<std::uint64_t> BuildArrayBytes(const ViscosityArrays& arrays) {
       free_solid_block_bytes,
       ComputeBufferByteCount(arrays.free_solid_motion_before_pressure),
       ComputeBufferByteCount(arrays.free_solid_entries),
+      material_face_joint_bytes,
+      free_solid_joint_bytes,
       ComputeBufferByteCount(arrays.solid_index_of_point),
       ComputeBufferByteCount(arrays.solid_point_coefficients),
       ComputeBufferByteCount(arrays.solid_push_partials),

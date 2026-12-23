@@ -659,8 +659,13 @@ TEST(SolveVelocity, RecordArraysThatAreNotRight_AreBadInput) {
   const VelocitySolveSettings settings;
   grid::FaceValues<double>& velocity = scene->velocity->values;
   const grid::FaceValues<double>& momentum = scene->momentum->values;
-  std::expected<Buffer<double>, BufferError> too_long = BuildBuffer<double>(RunOn::kCpu, 7);
-  ASSERT_TRUE(too_long.has_value());
+  // The coupled scene has one near face and one free solid: one value and six values are the least that is right.
+  std::expected<Buffer<double>, BufferError> longer = BuildBuffer<double>(RunOn::kCpu, 7);
+  std::expected<Buffer<double>, BufferError> five_values = BuildBuffer<double>(RunOn::kCpu, 5);
+  std::expected<Buffer<double>, BufferError> no_values = BuildBuffer<double>(RunOn::kCpu, 0);
+  ASSERT_TRUE(longer.has_value());
+  ASSERT_TRUE(five_values.has_value());
+  ASSERT_TRUE(no_values.has_value());
   const auto solve = [&](const Buffer<double>* material_momentum,
                          const Buffer<double>* solid_momentum,
                          Buffer<double>* material_velocity,
@@ -685,8 +690,12 @@ TEST(SolveVelocity, RecordArraysThatAreNotRight_AreBadInput) {
   EXPECT_TRUE(is_bad_input(solve(&scene->material_momentum, nullptr, &material_velocity, &solid_motion)));
   EXPECT_TRUE(is_bad_input(solve(&scene->material_momentum, &scene->solid_momentum, nullptr, &solid_motion)));
   EXPECT_TRUE(is_bad_input(solve(&scene->material_momentum, &scene->solid_momentum, &material_velocity, nullptr)));
-  EXPECT_TRUE(is_bad_input(solve(&scene->material_momentum, &*too_long, &material_velocity, &solid_motion)));
-  EXPECT_TRUE(is_bad_input(solve(&*too_long, &scene->solid_momentum, &material_velocity, &solid_motion)));
+  // Shorter than the records need is bad; longer is accepted, since the first values are the ones read.
+  EXPECT_TRUE(is_bad_input(solve(&scene->material_momentum, &*five_values, &material_velocity, &solid_motion)));
+  EXPECT_TRUE(is_bad_input(solve(&*no_values, &scene->solid_momentum, &material_velocity, &solid_motion)));
+  EXPECT_TRUE(is_bad_input(solve(&scene->material_momentum, &scene->solid_momentum, &*no_values, &solid_motion)));
+  EXPECT_TRUE(solve(&scene->material_momentum, &*longer, &material_velocity, &solid_motion).has_value());
+  EXPECT_TRUE(solve(&*longer, &scene->solid_momentum, &material_velocity, &solid_motion).has_value());
   // The velocity is the momentum.
   EXPECT_TRUE(is_bad_input(solve(&material_velocity, &scene->solid_momentum, &material_velocity, &solid_motion)));
   EXPECT_TRUE(is_bad_input(solve(&scene->material_momentum, &solid_motion, &material_velocity, &solid_motion)));

@@ -130,12 +130,13 @@ bool IsAnyAliased(
 }
 
 // Whether an array of the caller for the material faces or the free solids is as the rate points need it: null when
-// they hold none of the kind, else one value for each material face and six for each free solid.
+// they hold none of the kind, else at least one value for each material face and six for each free solid (the solve
+// reads the first values; the joint solve's arrays hold room for the limits of the run).
 bool IsRecordArrayRight(const Buffer<double>* array, std::int32_t count, std::size_t values_per_entry) {
   if (count == 0) {
     return array == nullptr;
   }
-  return array != nullptr && array->size() == static_cast<std::size_t>(count) * values_per_entry;
+  return array != nullptr && array->size() >= static_cast<std::size_t>(count) * values_per_entry;
 }
 
 // Whether two arrays of the caller are one array, or one of them is a working array of the record vectors or a block
