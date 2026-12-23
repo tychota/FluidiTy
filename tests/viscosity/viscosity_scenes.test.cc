@@ -1,8 +1,11 @@
 // Functional test of the viscosity scenes: the scenes that are too large for a unit, built at their stated size.
 //
 // Purpose: check the default syrup column (8 x 8 x 16 cells of 0.0125 m) and the floating cube (512 cells of 0.01 m),
-//   each of which takes more than a unit's 50 ms to build and check in a debug build.
-// Uses:    BuildViscousScene, CheckSolidFacesClosed (viscosity/testing/viscosity_scenes.h)
+//   each of which takes more than a unit's 50 ms to build and check in a debug build, and that the floating cube's
+//   liquid makes room for the cube over two steps of the joint solve.
+// Uses:    BuildViscousScene, CheckSolidFacesClosed, ApplyFreeSolidFlows (viscosity/testing/viscosity_scenes.h),
+//          BuildRatePointFixture, ApplyLiquidViscosity, BuildHeldSolvedArrays, RunViscousSceneSteps
+//          (viscosity/testing/rate_point_fixture.h)
 
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 
@@ -13,9 +16,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <iostream>
+#include <limits>
 #include <memory>
 #include <utility>
+#include <vector>
 
+#include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/contact/solid_shapes.h"
@@ -27,6 +34,9 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/pressure/viscosity_geometry.h"
+#include "fluidity/viscosity/solve_viscosity_and_pressure.h"
+#include "fluidity/viscosity/testing/rate_point_fixture.h"
+#include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity::testing {
@@ -187,6 +197,155 @@ TEST(ViscousScenesFunctional, FloatingCube_FacesAtNonBinaryPlanesClosed) {
     }
   }
   EXPECT_EQ(closed_piece_count, 24U);
+}
+
+// The pieces between a cube cell and a liquid cell: closed, one end in the cube (a kSolid cell) and the other a liquid
+// cell, in ascending face place.
+std::vector<std::uint32_t> FindCubePieces(const ViscousScene& scene) {
+  const grid::GridTables tables = FindTables(scene);
+  const pressure::GeometrySnapshot& geometry = scene.pressure_scene->geometry;
+  std::vector<std::uint32_t> cube_pieces;
+  for (std::uint32_t place = 0; place < ComputeFacePlaceCount(tables); ++place) {
+    const grid::FacePlaceIndex face{place};
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells) {
+      continue;
+    }
+    if (geometry.face_pieces->data()[place].open_area != 0.0) {
+      continue;
+    }
+    const pressure::CellContent low_content = geometry.cells->data()[grid::FindCellLow(tables, face).value].content;
+    const pressure::CellContent high_content = geometry.cells->data()[grid::FindCellHigh(tables, face).value].content;
+    const bool is_low_in_cube = low_content == pressure::CellContent::kSolid;
+    const bool is_high_in_cube = high_content == pressure::CellContent::kSolid;
+    if (is_low_in_cube != is_high_in_cube) {
+      cube_pieces.push_back(place);
+    }
+  }
+  return cube_pieces;
+}
+
+// The flow of a rigid motion (V, Omega about `centre`) through a piece of area `area` at `position` along +axis (m3/s),
+// written out by component.
+double
+ComputeRigidFlow(const std::array<double, 6>& motion, Vec3 centre, Vec3 position, std::size_t axis, double area) {
+  const Vec3 arm = position - centre;
+  const std::array<double, 3> turning_velocity = {
+      (motion[4] * arm.z) - (motion[5] * arm.y),
+      (motion[5] * arm.x) - (motion[3] * arm.z),
+      (motion[3] * arm.y) - (motion[4] * arm.x),
+  };
+  return area * (motion[axis] + turning_velocity[axis]);
+}
+
+// The 24 pieces the cube closes carry the flow of its motion before pressure, which pressure's free solid term needs:
+// that term holds only the change of the motion over the step. The scene's motion is -g dt on Vz; a motion that turns
+// is then given and applied again.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, FloatingCube_ClosedPiecesCarryTheCubeMotion) {
+  const FloatingCubeSettings settings = BuildFloatingCubeSettings();
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(settings);
+  ASSERT_NE(scene, nullptr);
+  const grid::GridTables tables = FindTables(*scene);
+  const pressure::FacePieceGeometry* face_pieces = scene->pressure_scene->geometry.face_pieces->data();
+  const std::vector<std::uint32_t> cube_pieces = FindCubePieces(*scene);
+  ASSERT_EQ(cube_pieces.size(), 24U);
+  const double face_area = settings.w * settings.w;
+  const std::array<double, 6> sinking = {0.0, 0.0, -settings.gravity * settings.dt, 0.0, 0.0, 0.0};
+  const std::array<double, 6> turning = {0.1, -0.2, 0.3, 1.0, 2.0, 3.0};  // m/s, then rad/s.
+  for (const std::array<double, 6>& motion : {sinking, turning}) {
+    for (std::size_t value = 0; value < motion.size(); ++value) {
+      scene->free_solid_motion_before_pressure[value] = motion[value];
+    }
+    ApplyFreeSolidFlows(*scene);
+    for (const std::uint32_t place : cube_pieces) {
+      const grid::FacePlaceIndex face{place};
+      const double expected = ComputeRigidFlow(
+          motion,
+          settings.cube.centre,
+          grid::ComputeFacePosition(tables, face),
+          static_cast<std::size_t>(grid::ToAxis(face)),
+          face_area
+      );
+      // The two products of the turning flow round differently from the cross product of the builder.
+      EXPECT_NEAR(face_pieces[place].solid_volume_rate, expected, 1e-15 * face_area) << "face place " << place;
+    }
+  }
+}
+
+// The flow up through the plane of the cube's middle, z = cube.centre.z, after the solve (m3/s): the liquid's through
+// the open Z pieces whose centre lies on it, and the cube's, its cross-section times its solved Vz. The pieces inside
+// the cube are closed. NaN when the solve wrote no velocity.
+double ComputeFlowUpThroughPlane(const RatePointFixture& fixture, const HeldSolvedArrays& solved, CubePlacement cube) {
+  if (!solved.velocity_after_pressure.has_value()) {
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+  const double height = cube.centre.z;
+  const double cube_area = cube.side * cube.side;
+  const grid::GridTables tables = FindTables(*fixture.scene);
+  const pressure::FacePieceGeometry* face_pieces = fixture.scene->pressure_scene->geometry.face_pieces->data();
+  const double* velocity = solved.velocity_after_pressure->values.data();
+  double liquid_flow = 0.0;
+  for (std::uint32_t place = 0; place < ComputeFacePlaceCount(tables); ++place) {
+    const grid::FacePlaceIndex face{place};
+    if (!IsPiece(tables, place) || grid::ToAxis(face) != Axis::kZ) {
+      continue;
+    }
+    if (std::abs(grid::ComputeFacePosition(tables, face).z - height) > 1e-9) {
+      continue;
+    }
+    liquid_flow += face_pieces[place].open_area * velocity[place];
+  }
+  return liquid_flow + (cube_area * solved.free_solid_motion[2]);
+}
+
+// The liquid makes room for the sinking cube: in the closed box the flow up through the plane of the cube's middle,
+// liquid and cube together, is the flow imbalance of the cells below it, which the solve accepts at the pressure
+// module's limit. Two steps from rest at 10 Pa s, the pose held: the second step's flow comes from the step start, at
+// the motion the first step solved plus -g dt. Without the cube's flow in the geometry the liquid only answers the
+// change of the cube's motion, and the plane's flow is the cube's flow before pressure, -4e-4 m2 x 9.81e-3 m/s.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, FloatingCube_LiquidMakesRoomForTheSinkingCube) {
+  const FloatingCubeSettings settings = BuildFloatingCubeSettings();
+  const std::unique_ptr<RatePointFixture> fixture = BuildRatePointFixture(settings);
+  ASSERT_NE(fixture, nullptr);
+  ApplyLiquidViscosity(*fixture, settings.viscosity);
+  const std::unique_ptr<HeldSolvedArrays> solved = BuildHeldSolvedArrays(*fixture);
+  ASSERT_NE(solved, nullptr);
+  const double cube_area = settings.cube.side * settings.cube.side;
+  const double plane_height = settings.cube.centre.z;
+  std::vector<double> plane_flow;
+  std::vector<double> cube_flow;
+  const auto record_flows = [&](int /*step_index*/) {
+    plane_flow.push_back(ComputeFlowUpThroughPlane(*fixture, *solved, settings.cube));
+    cube_flow.push_back(cube_area * solved->free_solid_motion[2]);
+  };
+  const ViscositySettings solve_settings{};
+  const std::expected<std::vector<ViscosityResult>, ViscosityFailure> results =
+      RunViscousSceneSteps(*fixture, *solved, 2, solve_settings, record_flows);
+  ASSERT_TRUE(results.has_value()) << "error " << static_cast<int>(results.error().error);
+  for (const ViscosityResult& result : *results) {
+    std::cout << "floating cube step: " << result.pressure_iteration_count << " outer iterations, "
+              << result.velocity_solve_count << " inner solves, " << result.velocity_iteration_count
+              << " inner iterations\n";
+  }
+  // The bound: the acceptance limit of every liquid cell below the plane, max_volume_error_rate x filled_volume.
+  const grid::GridTables tables = FindTables(*fixture->scene);
+  const pressure::CellGeometry* cells = fixture->scene->pressure_scene->geometry.cells->data();
+  double liquid_volume_below = 0.0;
+  for (std::uint32_t place = 0; place < ComputeCellPlaceCount(tables); ++place) {
+    const grid::CellPlaceIndex cell{place};
+    if (grid::ComputeIsActiveCellPlace(tables, cell) && grid::ComputeCellCenter(tables, cell).z < plane_height) {
+      liquid_volume_below += cells[place].filled_volume;
+    }
+  }
+  const double flow_bound = solve_settings.pressure_acceptance.max_volume_error_rate * liquid_volume_below;
+  ASSERT_EQ(plane_flow.size(), 2U);
+  for (std::size_t step = 0; step < plane_flow.size(); ++step) {
+    std::cout << "step " << step + 1 << ": flow up through the plane " << plane_flow[step] << " m3/s, the cube's "
+              << cube_flow[step] << " m3/s, bound " << flow_bound << " m3/s\n";
+    EXPECT_LT(cube_flow[step], -10.0 * flow_bound) << "the cube sinks, step " << step + 1;
+    EXPECT_LE(std::abs(plane_flow[step]), flow_bound) << "step " << step + 1;
+  }
 }
 
 // The springy layer: 16 top faces, each blocking-material face with one near face that repeats its mass and velocity,

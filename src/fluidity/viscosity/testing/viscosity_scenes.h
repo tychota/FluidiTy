@@ -29,8 +29,9 @@
 // Owns:    SceneLayout, ShearChannelSettings, PlanarExtensionSettings, LiquidBlockInAirSettings,
 //          SyrupColumnSettings, ClosedBoxSettings, CubePlacement, CubeDensities, FloatingCubeSettings,
 //          CoupledTermsSceneSettings, SpringyLayerSettings, BathLayerSettings, GasColumnSettings, HeatedPocketSettings,
-//          DraggedLayerSettings, ViscousScene, BuildViscousScene (twelve overloads), ApplyDraggedLayerEnds,
-//          SnapSolidDistance, SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
+//          DraggedLayerSettings, FreeCubeShape, ViscousScene, BuildViscousScene (twelve overloads),
+//          ApplyDraggedLayerEnds, ApplyFreeSolidFlows, SnapSolidDistance, SolidFacesProblem, SolidFacesFailure,
+//          CheckSolidFacesClosed
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, Solid, Box, ClosedSides (contact/solid_shapes.h),
 //          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
 //          PressureEquations, PressureFailure (pressure/testing/pressure_scenes.h and the pressure headers it
@@ -38,7 +39,8 @@
 // Implementation uses: BuildBoxGrid, BuildTwoLevelGrid, BuildSurfaceFromFunction, BuildSolidFromFunction,
 //          BuildEquationSceneArrays, BuildHeldPressureBuffers (pressure/testing/pressure_scenes.h),
 //          FindLiquidSurface (pressure/liquid_surface.h), BuildPressureEquations (pressure/pressure_equations.h),
-//          ComputeDistanceToSolid, ToSolid, CheckSolid (contact/solid_shapes.h), the corner and face tables of the grid
+//          ComputeDistanceToSolid, ToSolid, CheckSolid (contact/solid_shapes.h), the corner and face tables of the
+//          grid, math::ComputeAlongAxis (base/axis.h)
 // Used by: the tests of the viscosity module (the library fluidity_viscosity_test_support), never the library itself
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity>
 
@@ -183,7 +185,8 @@ struct CubeDensities {
 //   the pose and geometry built here (the cube's cells are solid, its mass is `densities.cube` times its volume and its
 //   inertia is that of a uniform cube). The scene lists the cube's rate point record (origin at its centre, its entry
 //   in the solids), its motion before pressure (-g dt on Vz) and the push of every liquid cell beside it, as the
-//   springy layer's free box does. The cube lies inside the domain; the caller keeps it at least two cells from each
+//   springy layer's free box does, and its free_cubes entry: the pieces it closes carry the flow of that motion
+//   (ApplyFreeSolidFlows). The cube lies inside the domain; the caller keeps it at least two cells from each
 //   side (a channel one cell across between two closed sides closes whole), and CheckSolidFacesClosed checks the faces.
 struct FloatingCubeSettings {
   Vec3 domain{};  // m, the extent of the domain box from the origin.
@@ -397,6 +400,13 @@ struct DraggedLayerSettings {
   double dt = 0.01;  // s.
 };
 
+// The shape of a free cube that closes face pieces of the liquid: an axis-aligned cube whose faces lie on cell planes.
+struct FreeCubeShape {
+  Vec3 centre{};  // m, the cube's centre and the origin of its motion (its centre of mass).
+  double half_side = 0;  // m.
+  std::uint32_t free_solid_index = 0;  // Its entry in ViscousScene::free_solids and its six numbers of motion.
+};
+
 // A built scene. Held by a unique_ptr: the equations and the geometry point into the members, so the object is not
 // moved or copied.
 struct ViscousScene {
@@ -425,6 +435,10 @@ struct ViscousScene {
   double material_face_spring_stiffness = 0;
   std::vector<double> material_face_extension;
   std::vector<FreeSolidForViscousSolve> free_solids;
+  // The free cubes whose motion before pressure ApplyFreeSolidFlows gives to the geometry, as the solid flow through
+  // the face pieces they close. The floating cube scene holds its cube; the other scenes hold none, so their free
+  // solids give no flow (the springy layer's box and the coupled terms scene's plate).
+  std::vector<FreeCubeShape> free_cubes;
   std::vector<contact::Solid> solids;  // Ascending solid_id, from 1.
   std::vector<double> solid_slip_length;  // m, one for each entry of `solids`.
   // Pa s, by cell place: the liquid's in every cell with filled_volume > 0 (a kAir surface cell that holds liquid
@@ -482,6 +496,21 @@ std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildVis
 // rate (A x velocity). The faces of the scene's equations read both, so the call is made before ApplyStepStart builds
 // the equations of the step. Every other face is left as it is.
 void ApplyDraggedLayerEnds(ViscousScene& scene, const std::function<double(double height)>& profile);
+
+// Gives the geometry the solid flow of every free cube of `scene`: each face piece that is closed (open area 0) and
+// lies between a cell whose centre is inside the cube and a cell whose centre is outside gets `solid_volume_rate` =
+// area x (V + Omega x (r - centre)) . e_axis, with V and Omega the cube's motion before pressure
+// (`free_solid_motion_before_pressure`), r the piece's centre and e_axis the piece's axis (m3/s, toward +axis).
+//
+// Why: pressure's free solid term is the flow of the change of motion over the step, push . (xi - xi_before), so the
+//   geometry must carry the flow of xi_before for the cells beside the cube to see the cube's whole motion. With a flow
+//   of 0 they see a cube that moves by the change only: at rest before pressure, a cube that sinks at 0.1 m/s leaves
+//   the liquid at rest. The stretch points read the same values (rate_from_solids).
+// Example: a cube moving at V = (0, 0, -0.1) m/s with no turn, cells of 0.01 m: the piece under the cube and the piece
+//   over it each carry 1e-4 x -0.1 = -1e-5 m3/s; the pieces of its x and y sides carry 0.
+// Requires: the scene's equations are built after the call (ApplyStepStart rebuilds them), because the equations read
+//   the flow imbalance of the geometry when they are built. Every other piece is left as it is.
+void ApplyFreeSolidFlows(ViscousScene& scene);
 
 // The plane rule: gives 0 for a distance within kSolidPlaneTolerance x `smallest_cell_width` of 0, else the distance.
 //

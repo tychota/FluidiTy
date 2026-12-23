@@ -246,6 +246,8 @@ std::expected<void, ViscosityFailure> ApplyStepStart(
         last_free_solid_motion[value] + (is_velocity_z ? gravity_change : 0.0);
   }
   ApplyNearFaceCarry(scene, last_material_face_velocity);
+  // The geometry carries the free cubes' flow at their new motion before pressure (a scene with no cube: nothing).
+  ApplyFreeSolidFlows(scene);
   pressure::EquationInputs inputs = scene.pressure_scene->inputs();
   inputs.blocking_material_faces = std::span<const pressure::BlockingMaterialFace>(scene.blocking_faces);
   if (scene.sealed_gas_blob_of_cell.has_value() && scene.gas_pressure_above_background.has_value()) {

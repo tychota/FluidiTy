@@ -781,12 +781,15 @@ struct FreeCubeProperties {
   double step_duration = 0;  // s.
   double cell_width = 0;  // m.
   std::uint32_t solid_entry = 0;  // The cube's index in the scene's solids.
+  // Whether the scene's geometry carries the cube's flow through the pieces it closes (ApplyFreeSolidFlows).
+  bool has_solid_flow = false;
 };
 
-// The free cube of a scene: its mass and inertia, its rate point record, its motion before pressure (-g dt on Vz) and
-// the push of every liquid cell beside it. A liquid cell whose neighbour along a direction has its centre inside the
-// cube pushes through the face between them with force w^2 along the direction from the cell to the cube, at the face's
-// centre. The pushes go in ascending equation index, as pressure expects.
+// The free cube of a scene: its mass and inertia, its rate point record, its motion before pressure (-g dt on Vz), the
+// push of every liquid cell beside it and, with has_solid_flow, the flow of that motion through the pieces it closes. A
+// liquid cell whose neighbour along a direction has its centre inside the cube pushes through the face between them
+// with force w^2 along the direction from the cell to the cube, at the face's centre. The pushes go in ascending
+// equation index, as pressure expects.
 std::expected<void, pressure::PressureFailure> ApplyFreeCube(ViscousScene& scene, const FreeCubeProperties& record) {
   pressure::EquationScene& pressure_scene = *scene.pressure_scene;
   const grid::StaggeredGrid& staggered_grid = pressure_scene.test_grid.grid;
@@ -817,6 +820,10 @@ std::expected<void, pressure::PressureFailure> ApplyFreeCube(ViscousScene& scene
       },
   };
   scene.free_solid_motion_before_pressure = {0.0, 0.0, -record.gravity * record.step_duration, 0.0, 0.0, 0.0};
+  scene.free_cubes.clear();
+  if (record.has_solid_flow) {
+    scene.free_cubes.push_back({.centre = origin, .half_side = 0.5 * side, .free_solid_index = 0});
+  }
   std::optional<pressure::HeldCellValues<std::uint32_t>> equation_of_cell =
       pressure::BuildHeldCellValues<std::uint32_t>(staggered_grid, 0);
   if (!equation_of_cell.has_value()) {
@@ -867,6 +874,7 @@ std::expected<void, pressure::PressureFailure> ApplyFreeCube(ViscousScene& scene
     return left.equation_index < right.equation_index;
   });
   pressure_scene.arrays.free_solid_pushes = std::move(pushes);
+  ApplyFreeSolidFlows(scene);
   return {};
 }
 
@@ -1647,6 +1655,7 @@ SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
                     .step_duration = settings.dt,
                     .cell_width = settings.w,
                     .solid_entry = cube_entry,
+                    .has_solid_flow = true,
                 }
             );
           },
@@ -1752,6 +1761,52 @@ void ApplyDraggedLayerEnds(ViscousScene& scene, const std::function<double(doubl
     const double velocity = profile(centre.z);
     pressure_scene.arrays.velocity_before_pressure.data()[place] = velocity;
     pieces[place].solid_volume_rate = grid::ComputeFaceArea(tables, face) * velocity;
+  }
+}
+
+void ApplyFreeSolidFlows(ViscousScene& scene) {
+  pressure::EquationScene& pressure_scene = *scene.pressure_scene;
+  const grid::GridTables tables = pressure_scene.test_grid.grid.tables(RunOn::kCpu);
+  const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  pressure::FacePieceGeometry* pieces =
+      pressure::ToPressureArrays(*pressure_scene.held.buffers).face_piece_geometry.data();
+  for (const FreeCubeShape& cube : scene.free_cubes) {
+    const std::size_t first_motion_value = std::size_t{6} * cube.free_solid_index;
+    const std::vector<double>& motion = scene.free_solid_motion_before_pressure;
+    const Vec3 linear_velocity = {
+        .x = motion[first_motion_value],
+        .y = motion[first_motion_value + 1],
+        .z = motion[first_motion_value + 2],
+    };
+    const Vec3 angular_velocity = {
+        .x = motion[first_motion_value + 3],
+        .y = motion[first_motion_value + 4],
+        .z = motion[first_motion_value + 5],
+    };
+    const auto is_inside_cube = [&cube](Vec3 point) {
+      const Vec3 offset = point - cube.centre;
+      return std::abs(offset.x) < cube.half_side && std::abs(offset.y) < cube.half_side
+          && std::abs(offset.z) < cube.half_side;
+    };
+    for (std::size_t place = 0; place < face_place_count; ++place) {
+      const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+      if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells) {
+        continue;
+      }
+      if (pieces[place].open_area > 0.0) {
+        continue;
+      }
+      const bool is_low_cell_inside = is_inside_cube(grid::ComputeCellCenter(tables, grid::FindCellLow(tables, face)));
+      const bool is_high_cell_inside =
+          is_inside_cube(grid::ComputeCellCenter(tables, grid::FindCellHigh(tables, face)));
+      if (is_low_cell_inside == is_high_cell_inside) {
+        continue;
+      }
+      const Vec3 face_centre = grid::ComputeFacePosition(tables, face);
+      const Vec3 piece_velocity = linear_velocity + math::Cross(angular_velocity, face_centre - cube.centre);
+      pieces[place].solid_volume_rate =
+          grid::ComputeFaceArea(tables, face) * math::ComputeAlongAxis(piece_velocity, grid::ToAxis(face));
+    }
   }
 }
 

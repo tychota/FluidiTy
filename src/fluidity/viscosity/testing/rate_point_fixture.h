@@ -226,13 +226,13 @@ void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity);
 // and the gas volume and the heat and boundary rates stay as the scene built them (it holds the geometry of its first
 // step). The free solids are carried: the motion of free solid s before pressure becomes `last_free_solid_motion[6 s
 // .. 6 s + 5]` (the motion the step before solved) plus gravity x step duration along -z on its velocity (empty: the
-// scene's own motion, unchanged). The near material faces are carried: for near face f,
-// `last_material_face_velocity[f]` is the w the step before solved (empty: the face keeps the velocity the scene gave
-// it). A face with a spring (ViscousScene::material_face_spring_stiffness above 0), of any axis, first moves its
-// extension by step duration x w, and then its velocity before pressure is w - step duration x stiffness x extension /
-// face mass, less gravity x step duration on a z face only; a face with no spring is w, less that gravity term on a z
-// face. The velocity of the near face and of the blocking-material face behind it (the one-source rule of
-// ViscousMaterialFace) get the same bits.
+// scene's own motion, unchanged), and the flow through the pieces each free cube of the scene closes follows that
+// motion (ApplyFreeSolidFlows). The near material faces are carried: for near face f, `last_material_face_velocity[f]`
+// is the w the step before solved (empty: the face keeps the velocity the scene gave it). A face with a spring
+// (ViscousScene::material_face_spring_stiffness above 0), of any axis, first moves its extension by step duration x w,
+// and then its velocity before pressure is w - step duration x stiffness x extension / face mass, less gravity x step
+// duration on a z face only; a face with no spring is w, less that gravity term on a z face. The velocity of the near
+// face and of the blocking-material face behind it (the one-source rule of ViscousMaterialFace) get the same bits.
 //
 // Requires: `last_velocity`, when given, is bound to the fixture's grid.
 // Fails: kBadInput when `last_sealed_gas_pressure` is not empty and does not hold one value for each sealed gas blob of
