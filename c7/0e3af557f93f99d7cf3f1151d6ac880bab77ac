@@ -1,0 +1,29 @@
+src/fluidity/viscosity/velocity_solve.h
+  s_3c9d154010e85d::t_feb1cbecfad860 10,38-39,52,75-101,108-112,129-130
+src/fluidity/viscosity/velocity_solve.solids.test.cc
+  s_3c9d154010e85d::t_9ad7c9422e17ea 30,705-984
+src/fluidity/viscosity/velocity_solve_cpu.cc
+  s_3c9d154010e85d::t_bb04bbf451c180 295-301,399-404,442-446,635-636,701,734-735,772-778,816,823
+src/fluidity/viscosity/velocity_solve_steps.h
+  s_3c9d154010e85d::t_a9ddaedcc19e8e 27-31,211-213
+src/fluidity/viscosity/viscosity_buffers.h
+  s_3c9d154010e85d::t_b2c90b01a0c542 279-280,283-296,365
+tests/viscosity/operator_with_solids.test.cc
+  s_3c9d154010e85d::t_844789f0342b9c 144,158-160,162
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c70e3af557f93f99d7cf3f1151d6ac880bab77ac",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
