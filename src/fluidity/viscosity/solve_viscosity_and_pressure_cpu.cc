@@ -73,7 +73,9 @@ struct SolveContext {
   // call), and the number of free solids. Each near face points at one blocking face or at none.
   std::span<const ViscousMaterialFace> near_faces;
   std::span<const pressure::BlockingMaterialFace> blocking_faces;
-  // Told after each inner solve that finished (the private form's callback); null for the public call.
+  // Told before each inner solve that starts and after each that finished (the private form's callbacks); null for the
+  // public call.
+  const OnInnerSolveStarting* on_inner_solve_starting = nullptr;
   const OnInnerSolveFinished* on_inner_solve_finished = nullptr;
   std::uint32_t free_solid_count = 0;
   std::uint32_t block_count = 0;
@@ -634,7 +636,8 @@ struct SolveCounts {
 
 // Solves the velocity of the momentum in the buffers' momentum array into candidate_velocity (and the near faces' and
 // free solids' momentum into their velocities, when the rate points hold some), gathers the velocity of each blocking
-// face from the near face that points at it, and counts the solve. Reads the cancel flag first.
+// face from the near face that points at it, and counts the solve. Reads the cancel flag first, then tells the starting
+// callback (when the call has one) the number of this solve, just before the solve runs.
 std::expected<VelocitySolveReport, ViscosityFailure> ApplyInnerSolve(
     const SolveContext& context,
     const ViscositySettings& settings,
@@ -643,6 +646,9 @@ std::expected<VelocitySolveReport, ViscosityFailure> ApplyInnerSolve(
 ) {
   if (cancel_requested != nullptr && cancel_requested->load()) {
     return std::unexpected(BuildFailure(ViscosityError::kCancelled));
+  }
+  if (context.on_inner_solve_starting != nullptr && *context.on_inner_solve_starting) {
+    (*context.on_inner_solve_starting)(counts.velocity_solve_count + 1);
   }
   ViscosityArrays& arrays = context.buffers->arrays();
   const bool has_near_faces = !context.near_faces.empty();
@@ -1062,6 +1068,7 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
     pressure::SolvedArrays& outputs,
     ViscousCouplingArrays extra,
     const OnOutputArrayWritten& on_output_array_written,
+    const OnInnerSolveStarting& on_inner_solve_starting,
     const OnInnerSolveFinished& on_inner_solve_finished
 ) {
   // Step 1: the mark is 0 from the start, then the checks in the order of Fails.
@@ -1077,6 +1084,7 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
   context.grid = inputs.rate_point_inputs.grid;
   context.near_faces = inputs.rate_point_inputs.material_faces;
   context.blocking_faces = inputs.blocking_material_faces;
+  context.on_inner_solve_starting = &on_inner_solve_starting;
   context.on_inner_solve_finished = &on_inner_solve_finished;
   context.free_solid_count = static_cast<std::uint32_t>(inputs.rate_point_inputs.free_solids.size());
   context.block_count = context.grid->counts().cell_blocks;
@@ -1225,7 +1233,17 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
     ViscousCouplingArrays extra,
     const OnOutputArrayWritten& on_output_array_written
 ) {
-  return SolveWithCallbacks(inputs, settings, cancel_requested, buffers, outputs, extra, on_output_array_written, {});
+  return SolveWithCallbacks(
+      inputs,
+      settings,
+      cancel_requested,
+      buffers,
+      outputs,
+      extra,
+      on_output_array_written,
+      {},
+      {}
+  );
 }
 
 std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReportingSolves(
@@ -1235,9 +1253,20 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
     ViscosityBuffers& buffers,
     pressure::SolvedArrays& outputs,
     ViscousCouplingArrays extra,
+    const OnInnerSolveStarting& on_inner_solve_starting,
     const OnInnerSolveFinished& on_inner_solve_finished
 ) {
-  return SolveWithCallbacks(inputs, settings, cancel_requested, buffers, outputs, extra, {}, on_inner_solve_finished);
+  return SolveWithCallbacks(
+      inputs,
+      settings,
+      cancel_requested,
+      buffers,
+      outputs,
+      extra,
+      {},
+      on_inner_solve_starting,
+      on_inner_solve_finished
+  );
 }
 
 std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressure(
@@ -1248,7 +1277,7 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressure(
     pressure::SolvedArrays& outputs,
     ViscousCouplingArrays extra
 ) {
-  return SolveWithCallbacks(inputs, settings, cancel_requested, buffers, outputs, extra, {}, {});
+  return SolveWithCallbacks(inputs, settings, cancel_requested, buffers, outputs, extra, {}, {}, {});
 }
 
 }  // namespace fluidity::viscosity

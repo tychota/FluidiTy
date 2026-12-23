@@ -60,7 +60,7 @@
 //   response          the flow imbalance that a direction gives, with the given terms left out
 // Owns:    ViscositySettings, ViscosityInputs, ViscousCouplingArrays, ViscosityResult, SolveViscosityAndPressure,
 //          SolveViscosityAndPressureReportingWrites, OnOutputArrayWritten, SolveViscosityAndPressureReportingSolves,
-//          OnInnerSolveFinished
+//          OnInnerSolveStarting, OnInnerSolveFinished
 // Uses:    CPU-only guard (base/cpu_only.h), RatePointInputs (viscosity/rate_points.h), VelocitySolveSettings
 //          (viscosity/velocity_solve.h), ViscosityBuffers (viscosity/viscosity_buffers.h), ViscosityFailure
 //          (viscosity/viscosity_error.h), PressureEquations (pressure/pressure_equations.h), PressureBuffers
@@ -291,15 +291,21 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
     const OnOutputArrayWritten& on_output_array_written
 );
 
+// Called by the private form before each inner solve that starts, after the call has read the cancel flag and found it
+// clear, with the number of this solve (1 the candidate velocity of outer iteration 0, and so on, as for
+// OnInnerSolveFinished). A solve that the flag stopped is never told.
+using OnInnerSolveStarting = std::function<void(int inner_solve_number)>;
+
 // Called by the private form after each inner solve that finished, with the number of inner solves finished in the call
 // so far: 1 the candidate velocity of outer iteration 0, 2 the solve for that iteration's direction, 3 the candidate
 // of outer iteration 1, and so on. The callback may set the cancel flag of the call.
 using OnInnerSolveFinished = std::function<void(int inner_solve_count)>;
 
-// The private form of SolveViscosityAndPressure that tells `on_inner_solve_finished` after each inner solve, so a test
-// can set the cancel flag between two inner solves of one outer iteration, or inside the first outer iteration, and
-// see that the next inner solve does not start: the flag is read before every inner solve, not once for each outer
-// iteration.
+// The private form of SolveViscosityAndPressure that tells `on_inner_solve_starting` before each inner solve and
+// `on_inner_solve_finished` after it (either may be empty), so a test can set the cancel flag between two inner solves
+// of one outer iteration, or inside the first outer iteration, and see that the next inner solve does not start: the
+// flag is read before every inner solve, not once for each outer iteration, and a solve that started is told to
+// `on_inner_solve_starting` even when it is later thrown away.
 //
 // Method, Requires, Fails and Order: as SolveViscosityAndPressure.
 std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReportingSolves(
@@ -309,6 +315,7 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressureReport
     ViscosityBuffers& buffers,
     pressure::SolvedArrays& outputs,
     ViscousCouplingArrays extra,
+    const OnInnerSolveStarting& on_inner_solve_starting,
     const OnInnerSolveFinished& on_inner_solve_finished
 );
 

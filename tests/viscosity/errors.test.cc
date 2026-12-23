@@ -8,7 +8,8 @@
 // buffer build, a pass called alone) checks what that call writes instead, and says so.
 //
 // The scenes are the shear channel with n 16 (2 x 2 x 16 cells) and the coupled terms scene (8 cells: the sealed gas
-// blob, the near material face, the free plate), the viscosity module's form of pressure's BuildCoupledScenes() scenes.
+// blob, the near material face, the free plate): viscosity's own scene with every coupled term, not the scenes of
+// pressure's BuildCoupledScenes().
 
 #include <gtest/gtest.h>
 
@@ -109,6 +110,14 @@ std::unique_ptr<ErrorRun> BuildCoupledRun() {
     testing::ApplyLiquidViscosity(*fixture, kCoupledViscosity);
   }
   return BuildRunOfFixture(std::move(fixture));
+}
+
+// Expects the four coupled output arrays of the run to hold values, so that "untouched" says something about them.
+void CheckCoupledSpansHoldValues(const ErrorRun& run) {
+  EXPECT_GT(run.solved->arrays.sealed_gas_pressure.size(), 0U);
+  EXPECT_GT(run.solved->arrays.blocking_material_velocity_after_pressure.size(), 0U);
+  EXPECT_GT(run.solved->extra.material_face_velocity_after_solve.size(), 0U);
+  EXPECT_GT(run.solved->extra.free_solid_motion.size(), 0U);
 }
 
 // Calls `visit` with every value of every output array of the run, in a fixed order: the pressure, the velocity after
@@ -539,6 +548,26 @@ std::vector<CallCase> BuildCoupledBadInputCases() {
           }
       ),
       BuildCase(
+          "blocking face on another piece than its near face",
+          [](ErrorRun& run, CallParts& parts, OutputPattern&) {
+            std::vector<pressure::BlockingMaterialFace>& blocking_faces = run.fixture->scene->blocking_faces;
+            blocking_faces[0].face_piece_index.value = run.fixture->scene->material_faces[0].face_piece_index.value + 1;
+            parts.ApplyInputsOf(run);
+          }
+      ),
+      BuildCase(
+          "blocking face that no near face points at",
+          [](ErrorRun& run, CallParts& parts, OutputPattern& pattern) {
+            std::vector<pressure::BlockingMaterialFace>& blocking_faces = run.fixture->scene->blocking_faces;
+            blocking_faces.push_back(blocking_faces[0]);
+            blocking_faces[1].material_set = 1;
+            parts.ApplyInputsOf(run);
+            parts.equations.blocking_material_face_count = 2;
+            parts.inputs.pressure_equations = &parts.equations;
+            parts.outputs.blocking_material_velocity_after_pressure = pattern.FindStray(2);
+          }
+      ),
+      BuildCase(
           "free solid with a slip length",
           [](ErrorRun& run, CallParts& parts, OutputPattern&) {
             run.fixture->scene->solid_slip_length[run.fixture->scene->free_solids[0].solid_entry] = 0.5;
@@ -927,6 +956,29 @@ TEST(ViscosityErrors, OuterLoopWithOneIteration_IsPressureSolveDidNotConverge) {
   EXPECT_GT(failure.magnitude, failure.limit);
 }
 
+// The same two failures on the coupled scene, whose four coupled spans are not empty: the outer loop ends without the
+// coupled outputs written, so the blocking faces' velocities, the near faces' w and the free solids' motion stay too.
+TEST(ViscosityErrors, CoupledSceneInnerSolveWithOneIteration_IsVelocitySolveDidNotConverge) {
+  const std::unique_ptr<ErrorRun> run = BuildCoupledRun();
+  ASSERT_NE(run, nullptr);
+  CheckCoupledSpansHoldValues(*run);
+  const std::unique_ptr<CallParts> parts = BuildCallParts(*run);
+  parts->settings.velocity_solve.max_iterations = 1;
+  const ViscosityFailure failure = SolveExpectingFailure(*run, *parts, ViscosityError::kVelocitySolveDidNotConverge);
+  EXPECT_GT(failure.magnitude, failure.limit);
+}
+
+TEST(ViscosityErrors, CoupledSceneOuterLoopWithOneIteration_IsPressureSolveDidNotConverge) {
+  const std::unique_ptr<ErrorRun> run = BuildCoupledRun();
+  ASSERT_NE(run, nullptr);
+  CheckCoupledSpansHoldValues(*run);
+  const std::unique_ptr<CallParts> parts = BuildCallParts(*run);
+  parts->settings.max_pressure_iterations = 1;
+  const ViscosityFailure failure = SolveExpectingFailure(*run, *parts, ViscosityError::kPressureSolveDidNotConverge);
+  EXPECT_NE(failure.cell_index.value, grid::kNoIndex);
+  EXPECT_GT(failure.magnitude, failure.limit);
+}
+
 // ---- kBuffersTooSmall ----
 
 // Replaces the viscosity buffers of the run with buffers built for the grid of `grid_run` and the room `limits` give
@@ -1071,17 +1123,22 @@ TEST(ViscosityErrors, FlagSetBeforeTheCall_IsCancelled) {
 
 // What one call with a callback saw of its inner solves.
 struct CancelAfterSolveReport {
-  int solves_finished = 0;  // The last number the callback was told.
+  int solves_started = 0;  // The last number the starting callback was told: the last inner solve that began.
+  int solves_finished = 0;  // The last number the finished callback was told.
   bool is_flag_set = false;
 };
 
 // Calls the joint solve on `run` and sets the cancel flag right after inner solve number `solve_to_cancel_after` has
-// finished (0: never). Gives the result and what the callback saw.
+// finished (0: never). Gives the result and what the callbacks saw: a solve that began is counted even when the call
+// throws its result away, so a flag read after a solve instead of before it shows as one more started solve.
 std::pair<std::expected<ViscosityResult, ViscosityFailure>, CancelAfterSolveReport>
 SolveCancellingAfterSolve(ErrorRun& run, CallParts& parts, int solve_to_cancel_after) {
   CancelAfterSolveReport report;
   parts.is_cancel_given = true;
   parts.cancel_requested.store(false);
+  const OnInnerSolveStarting on_inner_solve_starting = [&](int inner_solve_number) {
+    report.solves_started = inner_solve_number;
+  };
   const OnInnerSolveFinished on_inner_solve_finished = [&](int inner_solve_count) {
     report.solves_finished = inner_solve_count;
     if (inner_solve_count == solve_to_cancel_after) {
@@ -1097,13 +1154,15 @@ SolveCancellingAfterSolve(ErrorRun& run, CallParts& parts, int solve_to_cancel_a
       run.fixture->buffers(),
       parts.outputs,
       parts.extra,
+      on_inner_solve_starting,
       on_inner_solve_finished
   );
   return {std::move(result), report};
 }
 
 // The flag is read before every inner solve of the outer loop, not once for each outer iteration: set after inner solve
-// k has finished, it stops the call before solve k + 1 whatever k is. Each outer iteration has two inner solves, the
+// k has finished, it stops the call before solve k + 1 starts (the starting callback is never told k + 1), whatever k
+// is. Each outer iteration has two inner solves, the
 // candidate's (odd k) and the direction's (even k); a read only at the top of an outer iteration would let the
 // direction's solve run after the candidate's (k odd) and stop one solve late.
 TEST(ViscosityErrors, FlagSetDuringTheOuterLoop_StopsBeforeTheNextInnerSolve) {
@@ -1115,6 +1174,7 @@ TEST(ViscosityErrors, FlagSetDuringTheOuterLoop_StopsBeforeTheNextInnerSolve) {
   ASSERT_TRUE(whole.has_value());
   const int inner_solve_count = whole->velocity_solve_count;
   ASSERT_EQ(whole_record.solves_finished, inner_solve_count);
+  ASSERT_EQ(whole_record.solves_started, inner_solve_count);
   ASSERT_GE(whole->pressure_iteration_count, 3) << "the channel needs at least 3 outer iterations for this test";
   std::cout << "channel n 16: " << whole->pressure_iteration_count << " outer, " << inner_solve_count
             << " inner solves, " << whole->velocity_iteration_count << " inner iterations\n";
@@ -1124,6 +1184,7 @@ TEST(ViscosityErrors, FlagSetDuringTheOuterLoop_StopsBeforeTheNextInnerSolve) {
     auto [result, report] = SolveCancellingAfterSolve(*run, *parts, solve_to_cancel_after);
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error().error, ViscosityError::kCancelled);
+    EXPECT_EQ(report.solves_started, solve_to_cancel_after) << "an inner solve started after the flag was set";
     EXPECT_EQ(report.solves_finished, solve_to_cancel_after) << "an inner solve ran after the flag was set";
     EXPECT_EQ(parts->outputs.step_try, 0U);
     pattern.ExpectUntouched();
@@ -1140,13 +1201,15 @@ TEST(ViscosityErrors, FlagSetInTheThirdOuterIteration_StopsItsDirectionSolve) {
   auto [result, report] = SolveCancellingAfterSolve(*run, *parts, 5);
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().error, ViscosityError::kCancelled);
+  EXPECT_EQ(report.solves_started, 5) << "the direction solve started after the flag was set";
   EXPECT_EQ(report.solves_finished, 5);
   EXPECT_EQ(parts->outputs.step_try, 0U);
   pattern.ExpectUntouched();
 }
 
-// The flag set between two inner solves of the coupled scene: the four coupled outputs (the blocking faces' velocities,
-// the sealed gas pressure, the near faces' w, the free solids' motion) stay as they were too.
+// The flag set between two inner solves of the coupled scene, at the first solve, the second and the last direction
+// solve but one: no later inner solve starts, and the four coupled outputs (the blocking faces' velocities, the sealed
+// gas pressure, the near faces' w, the free solids' motion) stay as they were too.
 TEST(ViscosityErrors, CancelWithCoupling_BetweenInnerSolves_AllOutputsUntouched) {
   const std::unique_ptr<ErrorRun> run = BuildCoupledRun();
   ASSERT_NE(run, nullptr);
@@ -1155,18 +1218,21 @@ TEST(ViscosityErrors, CancelWithCoupling_BetweenInnerSolves_AllOutputsUntouched)
   ASSERT_TRUE(whole.has_value()) << static_cast<int>(whole.error().error);
   std::cout << "coupled scene: " << whole->pressure_iteration_count << " outer, " << whole->velocity_solve_count
             << " inner solves, " << whole->velocity_iteration_count << " inner iterations\n";
-  ASSERT_GE(whole->velocity_solve_count, 2);
-  EXPECT_GT(run->solved->arrays.sealed_gas_pressure.size(), 0U);
-  EXPECT_GT(run->solved->arrays.blocking_material_velocity_after_pressure.size(), 0U);
-  EXPECT_GT(run->solved->extra.material_face_velocity_after_solve.size(), 0U);
-  EXPECT_GT(run->solved->extra.free_solid_motion.size(), 0U);
-  OutputPattern pattern(*run);
-  auto [result, report] = SolveCancellingAfterSolve(*run, *parts, 1);
-  ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(result.error().error, ViscosityError::kCancelled);
-  EXPECT_EQ(report.solves_finished, 1);
-  EXPECT_EQ(parts->outputs.step_try, 0U);
-  pattern.ExpectUntouched();
+  const int inner_solve_count = whole->velocity_solve_count;
+  ASSERT_GE(inner_solve_count, 3);
+  ASSERT_EQ(whole_record.solves_started, inner_solve_count);
+  CheckCoupledSpansHoldValues(*run);
+  for (const int solve_to_cancel_after : {1, 2, inner_solve_count - 1}) {
+    SCOPED_TRACE(solve_to_cancel_after);
+    OutputPattern pattern(*run);
+    auto [result, report] = SolveCancellingAfterSolve(*run, *parts, solve_to_cancel_after);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().error, ViscosityError::kCancelled);
+    EXPECT_EQ(report.solves_started, solve_to_cancel_after) << "an inner solve started after the flag was set";
+    EXPECT_EQ(report.solves_finished, solve_to_cancel_after);
+    EXPECT_EQ(parts->outputs.step_try, 0U);
+    pattern.ExpectUntouched();
+  }
 }
 
 // ---- The four exclusions ----
@@ -1261,22 +1327,29 @@ TEST(ViscosityErrors, OrderBuffersTooSmallForTheCoefficients_AreInternalFaultInT
 
 // The power lost is the last computation before the outputs: a fault there comes after the whole solve, and the
 // outputs are still as they were.
+// Each runs on the channel and on the coupled scene: on the coupled scene the coupled outputs (the blocking faces'
+// velocities, the near faces' w, the free solids' motion) are written after the power lost would fail, so a write
+// moved before it shows.
 TEST(ViscosityErrors, BuffersWithNoSumBuffers_AreInternalFaultAfterTheWholeSolve) {
-  const std::unique_ptr<ErrorRun> run = BuildChannelRun();
-  ASSERT_NE(run, nullptr);
-  run->fixture->buffers().arrays().sum_buffers.reset();
-  const std::unique_ptr<CallParts> parts = BuildCallParts(*run);
-  SolveExpectingFailure(*run, *parts, ViscosityError::kInternalFault);
+  for (const auto build_run : {BuildChannelRun, BuildCoupledRun}) {
+    const std::unique_ptr<ErrorRun> run = build_run();
+    ASSERT_NE(run, nullptr);
+    run->fixture->buffers().arrays().sum_buffers.reset();
+    const std::unique_ptr<CallParts> parts = BuildCallParts(*run);
+    SolveExpectingFailure(*run, *parts, ViscosityError::kInternalFault);
+  }
 }
 
 TEST(ViscosityErrors, SumBuffersTooSmallForTheBlocks_AreInternalFaultAfterTheWholeSolve) {
-  const std::unique_ptr<ErrorRun> run = BuildChannelRun();
-  ASSERT_NE(run, nullptr);
-  std::expected<SumBuffers, BufferError> too_small = BuildSumBuffers(RunOn::kCpu, 0);
-  ASSERT_TRUE(too_small.has_value());
-  run->fixture->buffers().arrays().sum_buffers = std::move(*too_small);
-  const std::unique_ptr<CallParts> parts = BuildCallParts(*run);
-  SolveExpectingFailure(*run, *parts, ViscosityError::kInternalFault);
+  for (const auto build_run : {BuildChannelRun, BuildCoupledRun}) {
+    const std::unique_ptr<ErrorRun> run = build_run();
+    ASSERT_NE(run, nullptr);
+    std::expected<SumBuffers, BufferError> too_small = BuildSumBuffers(RunOn::kCpu, 0);
+    ASSERT_TRUE(too_small.has_value());
+    run->fixture->buffers().arrays().sum_buffers = std::move(*too_small);
+    const std::unique_ptr<CallParts> parts = BuildCallParts(*run);
+    SolveExpectingFailure(*run, *parts, ViscosityError::kInternalFault);
+  }
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
