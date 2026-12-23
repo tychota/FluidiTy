@@ -228,17 +228,19 @@ void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity);
 // .. 6 s + 5]` (the motion the step before solved) plus gravity x step duration along -z on its velocity (empty: the
 // scene's own motion, unchanged). The near material faces are carried: for near face f,
 // `last_material_face_velocity[f]` is the w the step before solved (empty: the face keeps the velocity the scene gave
-// it). A face with a spring (ViscousScene::material_face_spring_stiffness above 0) first moves its extension by step
-// duration x w, and then its velocity before pressure is w + step duration x (-stiffness x extension / face mass -
-// gravity) on a z face, w on an x or y face. The velocity of the near face and of the blocking-material face behind it
-// (the one-source rule of ViscousMaterialFace) get the same bits.
+// it). A face with a spring (ViscousScene::material_face_spring_stiffness above 0), of any axis, first moves its
+// extension by step duration x w, and then its velocity before pressure is w - step duration x stiffness x extension /
+// face mass, less gravity x step duration on a z face only; a face with no spring is w, less that gravity term on a z
+// face. The velocity of the near face and of the blocking-material face behind it (the one-source rule of
+// ViscousMaterialFace) get the same bits.
 //
 // Requires: `last_velocity`, when given, is bound to the fixture's grid.
 // Fails: kBadInput when `last_sealed_gas_pressure` is not empty and does not hold one value for each sealed gas blob of
-//   the scene, `last_free_solid_motion` is not empty and does not hold six values for each free solid, or
-//   `last_material_face_velocity` is not empty and does not hold one value for each near face (nothing is changed);
-//   else the failure of BuildPressureEquations, as a ViscosityFailure. A blocking-material face's coverage volume rate
-//   stays as the scene gave it: the held geometry does not move.
+//   the scene, `last_free_solid_motion` is not empty and does not hold six values for each free solid,
+//   `last_material_face_velocity` is not empty and does not hold one value for each near face, or the scene's spring
+//   stiffness is above 0 and `material_face_extension` does not hold one value for each near face (nothing is
+//   changed); else the failure of BuildPressureEquations, as a ViscosityFailure. A blocking-material face's coverage
+//   volume rate stays as the scene gave it: the held geometry does not move.
 std::expected<void, ViscosityFailure> ApplyStepStart(
     RatePointFixture& fixture,
     const grid::FaceValues<double>* last_velocity,

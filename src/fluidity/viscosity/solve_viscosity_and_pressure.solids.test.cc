@@ -775,6 +775,55 @@ TEST(RunViscousSceneSteps, NearFaceVelocity_IsLastSolvedPlusSpringDt) {
   EXPECT_FALSE(testing::ApplyStepStart(*free_run, nullptr, {}, {}, short_carry).has_value());
 }
 
+// Gravity enters the carry of a near face on a z face only. The dragged layer's near faces are X faces: with gravity
+// set on the scene, each still starts the step at the w the step before solved, bit for bit. The springy layer's near
+// faces are Z faces: each starts at w - g dt (the springy layer's spring is set off, so only gravity acts).
+TEST(RunViscousSceneSteps, NearFaceCarry_AppliesGravityOnAZFaceOnly) {
+  constexpr double kGravity = 9.81;  // m/s2, along -z.
+  constexpr double kSolvedVelocity = 3e-4;  // m/s.
+  const std::unique_ptr<RatePointFixture> dragged_run = BuildRatePointFixture(testing::DraggedLayerSettings{});
+  const std::unique_ptr<RatePointFixture> springy_run = BuildRatePointFixture(testing::SpringyLayerSettings{});
+  ASSERT_NE(dragged_run, nullptr);
+  ASSERT_NE(springy_run, nullptr);
+  for (RatePointFixture* run : {dragged_run.get(), springy_run.get()}) {
+    testing::ViscousScene& scene = *run->scene;
+    ASSERT_FALSE(scene.material_faces.empty());
+    scene.gravity = kGravity;
+    scene.material_face_spring_stiffness = 0;  // The springy layer's own spring would add its force.
+    const std::vector<double> solved_velocity(scene.material_faces.size(), kSolvedVelocity);
+    ASSERT_TRUE(testing::ApplyStepStart(*run, nullptr, {}, {}, solved_velocity).has_value());
+    const double gravity_change = -kGravity * scene.step_duration;
+    const bool is_z_run = run == springy_run.get();
+    for (std::size_t face = 0; face < scene.material_faces.size(); ++face) {
+      const ViscousMaterialFace& near_face = scene.material_faces[face];
+      EXPECT_EQ(grid::ToAxis(near_face.face_piece_index) == Axis::kZ, is_z_run) << "face " << face;
+      const double expected = is_z_run ? kSolvedVelocity + gravity_change : kSolvedVelocity;
+      EXPECT_EQ(ToBits(near_face.velocity_before_pressure), ToBits(expected)) << "face " << face;
+    }
+  }
+}
+
+// A spring with a stiffness above 0 needs one extension for each near face: a shorter array is kBadInput and changes
+// nothing, where the carry used to skip the spring of the faces past its end.
+TEST(RunViscousSceneSteps, SpringWithAShortExtension_IsBadInput) {
+  std::unique_ptr<RatePointFixture> run = BuildRatePointFixture(testing::DraggedLayerSettings{});
+  ASSERT_NE(run, nullptr);
+  testing::ViscousScene& scene = *run->scene;
+  ASSERT_GT(scene.material_faces.size(), 1U);
+  scene.material_face_spring_stiffness = 4.0;
+  scene.material_face_extension.assign(scene.material_faces.size() - 1, 2e-4);
+  const std::vector<double> solved_velocity(scene.material_faces.size(), 1e-4);
+  const double velocity_before = scene.material_faces[0].velocity_before_pressure;
+  const std::expected<void, ViscosityFailure> started = testing::ApplyStepStart(*run, nullptr, {}, {}, solved_velocity);
+  ASSERT_FALSE(started.has_value());
+  EXPECT_EQ(started.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(ToBits(scene.material_faces[0].velocity_before_pressure), ToBits(velocity_before));
+  EXPECT_EQ(scene.material_face_extension.size(), scene.material_faces.size() - 1);
+  // With one extension for each face it carries.
+  scene.material_face_extension.assign(scene.material_faces.size(), 2e-4);
+  EXPECT_TRUE(testing::ApplyStepStart(*run, nullptr, {}, {}, solved_velocity).has_value());
+}
+
 // The base momentum of the free solid holds the point part: the stretch terms that known flows fix. The domain box's
 // closed faces next to the plate are given a flow (the piece's solid volume rate, 0.3 m/s over its area), so the rate
 // points that store the plate have a nonzero rate_from_solids. Matrix row r of the base momentum is then the matrix row

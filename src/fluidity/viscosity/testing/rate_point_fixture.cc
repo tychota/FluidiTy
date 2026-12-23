@@ -183,8 +183,8 @@ void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity) {
 namespace {
 
 // Carries each near face: its extension moves with the w the step before solved (`last_material_face_velocity[f]`), and
-// its velocity before pressure is that w plus the step's change from the spring and gravity (a z face only). The
-// blocking-material face behind a near face gets the same bits.
+// its velocity before pressure is that w plus the step's change from the spring (any axis) and gravity (a z face only).
+// The blocking-material face behind a near face gets the same bits.
 void ApplyNearFaceCarry(ViscousScene& scene, std::span<const double> last_material_face_velocity) {
   const double gravity_change = -scene.gravity * scene.step_duration;
   for (std::size_t face = 0; face < last_material_face_velocity.size(); ++face) {
@@ -192,7 +192,7 @@ void ApplyNearFaceCarry(ViscousScene& scene, std::span<const double> last_materi
     const double solved_velocity = last_material_face_velocity[face];
     const bool is_z_face = grid::ToAxis(near_face.face_piece_index) == Axis::kZ;
     double velocity_change = is_z_face ? gravity_change : 0.0;
-    if (scene.material_face_spring_stiffness > 0.0 && face < scene.material_face_extension.size()) {
+    if (scene.material_face_spring_stiffness > 0.0) {
       scene.material_face_extension[face] += scene.step_duration * solved_velocity;
       velocity_change -= scene.step_duration * scene.material_face_spring_stiffness
           * scene.material_face_extension[face] / near_face.face_mass;
@@ -219,7 +219,9 @@ std::expected<void, ViscosityFailure> ApplyStepStart(
       || (!last_free_solid_motion.empty()
           && last_free_solid_motion.size() != scene.free_solid_motion_before_pressure.size())
       || (!last_material_face_velocity.empty() && last_material_face_velocity.size() != scene.material_faces.size());
-  if (is_carry_the_wrong_size) {
+  const bool is_spring_the_wrong_size =
+      scene.material_face_spring_stiffness > 0.0 && scene.material_face_extension.size() != scene.material_faces.size();
+  if (is_carry_the_wrong_size || is_spring_the_wrong_size) {
     return std::unexpected(ViscosityFailure{.error = ViscosityError::kBadInput});
   }
   grid::FaceValues<double>& velocity_before_pressure = fixture.velocity_before_pressure();

@@ -464,9 +464,18 @@ FloatingRun SolveBathSteps(const BathRunSettings& settings) {
       ADD_FAILURE() << "no cell holds the layer's bottom";
       return run;
     }
+    // ApplyStepStart reads the last velocity by face place, so it must be bound to this fixture's grid. The scene is
+    // rebuilt with only its heights changed, so every step's grid has the same cells and the same face places; the
+    // block counts are checked here.
     std::span<const double> last_w;
     const grid::FaceValues<double>* last_velocity = nullptr;
     if (previous.solved != nullptr) {
+      const bool is_same_layout =
+          previous.fixture->staggered_grid().counts().cell_blocks == staggered_grid.counts().cell_blocks;
+      EXPECT_TRUE(is_same_layout);
+      if (!is_same_layout) {
+        return run;
+      }
       last_w = previous.solved->extra.material_face_velocity_after_solve;
       last_velocity = previous.solved->arrays.velocity_after_pressure;
     }
@@ -585,9 +594,9 @@ TEST(CoupledScenes, LightLayerInViscousLiquid_FloatsAtDisplacedDepth) {
 // The same layer, started 0.2 w low (the free surface 0.2 w high), swings about z_b* and its swing does not grow: the
 // swing of each window of 100 steps is at most the inviscid liquid's (1e-12 Pa s) plus 1e-6 w, since the liquid's
 // viscosity takes energy out of the motion and adds none, and in the last window it is within 2 % of the start's, as in
-// pressure's bath. The viscous liquid's mean z_b over steps 200 to 500 is within 0.03 w of z_b*.
-// It runs at the default stop rules: the swings are 1e-3 w and more, far above what the tight rules of the rest-height
-// test change, and the tight rules would take over 20 s.
+// pressure's bath. The viscous liquid's mean z_b over steps 200 to 500 is within 0.03 w of z_b*. It runs at the
+// default stop rules: the viscous swings are 1e-4 w and more (the last window's is 2.9e-7 m, 1.2e-4 w), about 40 times
+// the 7e-9 m that the default rules leave in z_b, and the tight rules of the rest-height test would take it over 20 s.
 TEST(CoupledScenes, LightLayerInViscousLiquid_DecaysAtLeastAsFastAsInviscid) {
   const BathSetup setup = ComputeBathSetup();
   const double start_offset = 0.2 * kBathCellWidth;  // m.
@@ -866,10 +875,14 @@ std::vector<double> FindLargestVelocityOfEachPeriod(const std::vector<double>& v
 // drag of the column is c u with c = 128 mu w = 0.32 N s/m. One coupled step is the implicit Euler of u' = -omega^2 y -
 // c u / m, whose recurrence (BuildColumnModel) has c dt / m = 9.31e-4, D = 1.01093, a determinant factor 1 / sqrt(D) =
 // 0.994579 (0.995037 without the viscosity) and a period of 0.091720 s against the spring's 0.091373 s.
-// Checks: every step's u and omega y against the recurrence, to 2e-5 of the start velocity, 2e-9 m/s (the gas update
-// linearizes the adiabat about each step's pressure; pressure's test finds 5.8e-10 m/s left by it in 500 steps, and the
-// stop rule 2e-13 m/s; this run measures 1.1e-9); the mean period of the first 5 against the recurrence's, to 0.05 %;
-// the largest |u| of each period never above that of the period before nor above the inviscid column's.
+// Checks: every step's u and omega y against the recurrence, to 2e-5 of the start velocity, 2e-9 m/s. The gas update
+// linearizes the adiabat about each step's pressure, which leaves an error in the trajectory: pressure's own test finds
+// 5.8e-10 m/s in 500 steps, and this run measures 1.1e-9 m/s, the viscous and the inviscid column alike (8.7e-10 and
+// 8.8e-10 m/s in u), so it is that linearization and not the drag. The tolerance is about twice what is measured: room
+// over the linearization, not a derived bound. The drag changes the trajectory by about 2e-5 m/s (the amplitude after
+// 500 steps is 0.795 of the inviscid one), 10^4 times the tolerance, so a wrong c fails it. The stop rule leaves 2e-13
+// m/s. Also: the mean period of the first 5 against the recurrence's, to 0.05 %; the largest |u| of each period never
+// above that of the period before nor above the inviscid column's.
 TEST(CoupledScenes, SealedGasAboveViscousColumn_PeriodAndDamping) {
   ColumnSetup setup;
   ColumnSetup inviscid_setup;
@@ -906,7 +919,7 @@ TEST(CoupledScenes, SealedGasAboveViscousColumn_PeriodAndDamping) {
   std::cout << "column: omega " << setup.angular_frequency << " 1/s, c " << setup.damping << " N s/m, c dt / m "
             << model.damping_ratio << ", 1 / sqrt(D) " << model.determinant_factor << ", model period " << model.period
             << " s" << '\n';
-  const double trajectory_tolerance = 2e-5 * kStartVelocity;  // m/s, and omega y for y: twice pressure's 5.8e-10.
+  const double trajectory_tolerance = 2e-5 * kStartVelocity;  // m/s, and omega y for y: twice the measured 1.1e-9.
   double largest_velocity_error = 0;
   double largest_displacement_error = 0;
   double largest_inviscid_velocity_error = 0;
@@ -960,10 +973,14 @@ TEST(CoupledScenes, SealedGasAboveViscousColumn_PeriodAndDamping) {
 
 // The same column with a step of omega dt = 4: the coupled scheme is stable where the lagged spring grows. Each step
 // is the recurrence of BuildColumnModel with c dt / m = 0.0372 and D = 17.0372, a determinant factor of 0.24227
-// (0.24254 without the viscosity). |u| never grows, until it is below what the stop rule leaves: the volume error limit
-// on each of the 8 water cells of the column, all of it reaching the interface, is 8 x 1e-12 1/s x w = 2e-13 m/s. The
-// sizes of steps 1 and 2 against the recurrence's, to 1e-4: as in pressure's test, those steps are far above the stop
-// rule; later steps are not checked.
+// (0.24254 without the viscosity). The size of the oscillation, sqrt(u^2 + omega^2 y^2), does not grow from one step to
+// the next while the recurrence's size is above 10 times what the stop rule can leave: the volume error limit on each
+// of the 8 water cells of the column, all of it reaching the interface, is 8 x 1e-12 1/s x w = 2e-13 m/s, so 2e-12 m/s
+// (|u| alone can rise between two steps near a zero of the velocity, so it is not what is compared). That is steps 1
+// to 5 of the start 1e-9 m/s. Below that the size is the stop rule's residue, and omega y integrates it (the run
+// measures it near 4e-12 m/s at step 79): there the size only stays below the start's, which a growing lag would
+// exceed. The sizes of steps 1 and 2 against the recurrence's, to 1e-4: as in pressure's test, those steps are far
+// above the stop rule.
 TEST(CoupledScenes, SealedGasAboveViscousColumn_StableWhereLagGrows) {
   ColumnSetup setup;
   const double angular_frequency =
@@ -990,9 +1007,13 @@ TEST(CoupledScenes, SealedGasAboveViscousColumn_StableWhereLagGrows) {
   std::cout << "stable column: omega dt " << setup.angular_frequency * step_duration << ", c dt / m "
             << model.damping_ratio << ", 1 / sqrt(D) " << model.determinant_factor << '\n';
   const double velocity_bound = 8.0 * 1e-12 * kColumnCellWidth;  // m/s.
+  const double size_floor = 10.0 * velocity_bound;  // m/s.
+  const double start_size = ComputeOscillatorSize(run, 0);
   for (std::size_t step = 0; step + 1 < run.velocity.size(); ++step) {
-    EXPECT_LE(std::abs(run.velocity[step + 1]), std::max(std::abs(run.velocity[step]), velocity_bound))
-        << "step " << step + 1;
+    if (ComputeOscillatorSize(model, step) > size_floor) {
+      EXPECT_LE(ComputeOscillatorSize(run, step + 1), ComputeOscillatorSize(run, step)) << "step " << step + 1;
+    }
+    EXPECT_LE(ComputeOscillatorSize(run, step + 1), start_size) << "step " << step + 1;
   }
   for (std::size_t step = 0; step < 2; ++step) {
     const double ratio = ComputeOscillatorSize(run, step + 1) / ComputeOscillatorSize(run, step);
@@ -1280,8 +1301,8 @@ DraggedRun SolveDraggedLayerSteps(const testing::DraggedLayerSettings& settings,
 // An implicit step multiplies U - V by 1 / (1 + dt / T) = 0.96266, and V(T) = U (1 - 0.96266^26) at step 26 (0.26 s).
 // The test also solves the column of the layer and the two layers of liquid, in one dimension, by implicit steps, and
 // every layer face at least 3 cells from an x end follows it within 2 % each step, and those faces stay within 2 % of
-// their mean. A layer whose near faces keep the velocity the scene gave them (0) at
-// each step stays at rest, so the test needs the faces' solved velocity carried from step to step.
+// their mean. A layer whose near faces keep the velocity the scene gave them (0) at each step stays at rest, so the
+// test needs the faces' solved velocity carried from step to step.
 //
 // The scene is 16 cells along x, not the design's 4 x 2 x 3. The 4 x 2 x 3 scene misses the 2 % (4.47 % against the
 // column, the faces next to the ends 8.3 % low at step 26): the ends are free slip with given velocities, and an edge
