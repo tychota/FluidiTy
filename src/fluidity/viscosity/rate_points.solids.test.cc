@@ -668,7 +668,10 @@ TEST(BuildRatePoints, PartlyBlockingNearFace_CrossesItsCellsAndMakesNoEdgePointT
 
 // The same scene, built to the end. A fitted cell that owns a near material face, blocking or not, is at the material,
 // so the fits of the crossed cells and of the neighbours whose quarters join them read the unknown w of their own near
-// faces, and the build succeeds. The cells have no covered surface of a solid and no solid in reach.
+// faces, and the build succeeds. The cells have no covered surface of a solid and no solid in reach. A material pick
+// keeps its entry when its coefficient is exactly 0, as a face pick does, so the coefficient count of a point does not
+// hang on the bits of a computed value: some material entry is exactly 0, and every fitted point that stores no solid
+// holds the four picks of each of its two fits, 8 entries.
 TEST(BuildRatePoints, PartlyBlockingNearFace_FittedCellsReadTheirOwnNearFaces) {
   std::optional<SolidsScene> scene = BuildSolidsScene(ComputeTranslation, {.x = 0.0, .y = 0.0, .z = 0.0}, true);
   ASSERT_TRUE(scene.has_value());
@@ -713,11 +716,17 @@ TEST(BuildRatePoints, PartlyBlockingNearFace_FittedCellsReadTheirOwnNearFaces) {
   };
   std::vector<std::uint32_t> cells_with_material_term;
   int fitted_point_count = 0;
-  for (const DeformationRatePoint& point : snapshot.points) {
+  int zero_material_entry_count = 0;
+  const std::int32_t* solid_index_of_point = fixture.buffers().arrays().solid_index_of_point.data();
+  for (std::size_t point_index = 0; point_index < snapshot.points.size(); ++point_index) {
+    const DeformationRatePoint& point = snapshot.points[point_index];
     if (point.kind != RatePointKind::kFittedShear) {
       continue;
     }
     ++fitted_point_count;
+    if (solid_index_of_point[point_index] < 0) {
+      EXPECT_EQ(point.coefficient_count, kMaxFittedShearCoefficients) << "rate point " << point_index;
+    }
     const grid::CellPlaceIndex cell = find_cell_place(point.cell);
     ASSERT_NE(cell.value, grid::kNoIndex);
     for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
@@ -732,10 +741,13 @@ TEST(BuildRatePoints, PartlyBlockingNearFace_FittedCellsReadTheirOwnNearFaces) {
       EXPECT_TRUE(is_own_face(cell, scene->layer_faces[material_entry].value));
       if (stored.coefficient != 0.0) {
         cells_with_material_term.push_back(cell.value);
+      } else {
+        ++zero_material_entry_count;
       }
     }
   }
   EXPECT_GT(fitted_point_count, 0);
+  EXPECT_GT(zero_material_entry_count, 0);
   // Each of the two crossed cells, the cells that own the half-blocked face, has a nonzero material term.
   int crossed_cell_count = 0;
   for (std::uint32_t place = 0; place < cell_places; ++place) {
