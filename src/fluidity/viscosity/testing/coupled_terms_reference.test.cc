@@ -114,16 +114,20 @@ TEST(CoupledTermsReference, VelocityOperator_HasTheHandEntriesOfTheNearFace) {
   };
   // The near face: its mass 0.12 kg plus the two shear points that read it, each with the coefficient 10 on it (the
   // stick at h / 2): the xy point at the corner of cells 0 to 3 (weight 0.15) and the yz point between cells 1, 3, 5
-  // and 7 (weight 0.2): 0.12 + 0.01 x 0.15 x 100 + 0.01 x 0.2 x 100.
-  EXPECT_NEAR(entry(kUnknownNearFace, kUnknownNearFace), 0.47, 1e-15);
+  // and 7 (weight 0.2), 0.12 + 0.01 x 0.15 x 100 + 0.01 x 0.2 x 100 = 0.47, plus the stretch y points of cells 1 and 3
+  // (weight 0.1 each), which read its blocked part on w with +/- A_k / V = +/- 0.004 / 0.001 = +/- 4: 2 x 0.01 x 0.1 x
+  // 16 = 0.032.
+  EXPECT_NEAR(entry(kUnknownNearFace, kUnknownNearFace), 0.502, 1e-15);
   // Its coupling to the read face of each point: 0.01 x 0.15 x (10)(-10) and 0.01 x 0.2 x (-10)(10).
   EXPECT_NEAR(entry(kUnknownNearFace, kUnknownFace02), -0.15, 1e-15);
   EXPECT_NEAR(entry(kUnknownNearFace, kUnknownFace57), -0.2, 1e-15);
   // The other pair of the xy point, the faces 01 and 23 of the x velocity: 0.01 x 0.15 x (+-5)(10).
   EXPECT_NEAR(entry(kUnknownNearFace, kUnknownFace01), -0.075, 1e-15);
   EXPECT_NEAR(entry(kUnknownNearFace, kUnknownFace23), 0.075, 1e-15);
-  // The piece is closed, so the stretch points y of cells 1 and 3 read the blocked part at w_before in g only, and the
-  // near face has no coefficient in them: g = -/+ 0.004 x 0.06 / 0.001 = -/+ 0.24 for each.
+  // The stretch points y of cells 1 and 3 read the blocked part on w: +4 in cell 1, whose high y side the face is, and
+  // -4 in cell 3, whose low y side it is. Their other y side is the domain's wall, so w is their only unknown, and the
+  // piece's flow at w_before, A_k w_before, is all the material's, so g is 0 (it was +/- 0.004 x 0.06 / 0.001 =
+  // +/- 0.24 with the blocked part read at w_before).
   int near_face_stretch_count = 0;
   for (std::size_t point = 0; point < reference.rate_points.size(); ++point) {
     const ReferenceRatePoint& rate_point = reference.rate_points[point];
@@ -131,9 +135,13 @@ TEST(CoupledTermsReference, VelocityOperator_HasTheHandEntriesOfTheNearFace) {
         && (rate_point.cell_number == 1 || rate_point.cell_number == 3);
     if (is_y_stretch_beside_near_face) {
       ++near_face_stretch_count;
-      const double expected_g = rate_point.cell_number == 1 ? 0.24 : -0.24;
-      EXPECT_NEAR(rate_point.rate_from_solids, expected_g, 1e-15) << rate_point.name;
-      EXPECT_EQ(reference.rate_coefficients.At(static_cast<int>(point), kUnknownNearFace), 0) << rate_point.name;
+      const double expected_coefficient = rate_point.cell_number == 1 ? 4.0 : -4.0;
+      EXPECT_EQ(rate_point.rate_from_solids, 0.0) << rate_point.name;
+      EXPECT_NEAR(
+          reference.rate_coefficients.At(static_cast<int>(point), kUnknownNearFace),
+          expected_coefficient,
+          1e-15
+      ) << rate_point.name;
     }
   }
   EXPECT_EQ(near_face_stretch_count, 2);
@@ -533,8 +541,8 @@ TEST(CoupledTermsReference, DenseStep_BalancesEachCoupledTerm) {
   const std::vector<double>& velocity = result->velocity;
   const std::vector<double>& pressure = result->pressure;
   const std::vector<double> rates = ComputeRatesAt(reference, velocity);
-  // The near face: m (w - w_before) = dt A_k (p_1 - p_3) - the viscous momentum change of the shear points that read
-  // it.
+  // The near face: m (w - w_before) = dt A_k (p_1 - p_3) - the viscous momentum change of the rate points that read
+  // it (two shear points and two stretch points).
   const double near_face_momentum_change =
       0.12 * (velocity[ToIndex(kUnknownNearFace)] - reference.velocity_before[ToIndex(kUnknownNearFace)]);
   const double near_face_momentum_applied =

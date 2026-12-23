@@ -28,6 +28,8 @@
 #include "fluidity/base/run_on.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
@@ -199,8 +201,8 @@ BaseSources TakeBaseSources(CoupledRun& run) {
 }
 
 // Scales every source of the run to `factor` x its base value and starts the step on them: the liquid velocities, each
-// blocking face (velocity and coverage flow) and near face, the free solid's motion, each blob's carried pressure and
-// heat. The blob's background pressure stays: it is a coefficient of the solve and not a source.
+// blocking face (velocity and coverage flow) and near face (the same two), the free solid's motion, each blob's
+// carried pressure and heat. The blob's background pressure stays: it is a coefficient of the solve and not a source.
 bool ApplyScaledSources(CoupledRun& run, const BaseSources& base, double factor) {
   RatePointFixture& fixture = *run.fixture;
   for (std::size_t place = 0; place < base.face_velocity.size(); ++place) {
@@ -215,6 +217,7 @@ bool ApplyScaledSources(CoupledRun& run, const BaseSources& base, double factor)
         factor * base.blocking_faces[index].coverage_volume_rate;
     fixture.scene->material_faces[index].velocity_before_pressure =
         factor * base.near_faces[index].velocity_before_pressure;
+    fixture.scene->material_faces[index].coverage_volume_rate = factor * base.near_faces[index].coverage_volume_rate;
   }
   for (std::size_t index = 0; index < base.free_solid_motion.size(); ++index) {
     fixture.scene->free_solid_motion_before_pressure[index] = factor * base.free_solid_motion[index];
@@ -438,6 +441,64 @@ TEST(SolveViscosityAndPressure, FreeCubeInClosedBox_ShareLeftAfterAStepFallsAsOn
   const double share_at_thousand = SolveCubeShareLeftAfterAStep(1e3);
   const double share_at_million = SolveCubeShareLeftAfterAStep(1e6);
   std::cout << "share of the cube's velocity left after a step: " << share_at_thousand << " at 1e3 Pa s, "
+            << share_at_million << " at 1e6 Pa s, ratio " << share_at_million / share_at_thousand << "\n";
+  EXPECT_GT(share_at_thousand, 0.0);
+  EXPECT_GT(share_at_million, 0.0);
+  EXPECT_LE(share_at_million, 2.0 * 1e-3 * share_at_thousand);
+}
+
+constexpr double kNearFaceVelocityBefore = -0.05;  // m/s, along z: every near face's velocity before pressure.
+
+// The mean share of the near faces' velocity left after one step from kNearFaceVelocityBefore, in the springy layer of
+// cells of 0.05 m (128 cells) with a liquid of `viscosity` (Pa s), no gravity and no spring. Each top face of the layer
+// moves down with its blocking face, and the geometry carries that motion's flow: the piece's solid_volume_rate and the
+// blocking face's coverage are blocked_area x w_before. NaN with a failed check when the scene or the solve fails.
+double SolveNearFaceShareLeftAfterAStep(double viscosity) {
+  std::unique_ptr<CoupledRun> run =
+      BuildCoupledRun(testing::SpringyLayerSettings{.viscosity = viscosity, .gravity = 0.0});
+  if (run == nullptr) {
+    return std::nan("");
+  }
+  testing::ApplyLiquidViscosity(*run->fixture, viscosity);
+  testing::ViscousScene& scene = *run->fixture->scene;
+  scene.material_face_spring_stiffness = 0.0;
+  pressure::FacePieceGeometry* pieces =
+      pressure::ToPressureArrays(*scene.pressure_scene->held.buffers).face_piece_geometry.data();
+  for (ViscousMaterialFace& near_face : scene.material_faces) {
+    pressure::BlockingMaterialFace& blocking_face = scene.blocking_faces[near_face.blocking_face_index];
+    blocking_face.velocity_before_pressure = kNearFaceVelocityBefore;
+    blocking_face.coverage_volume_rate = blocking_face.blocked_area * kNearFaceVelocityBefore;
+    pieces[blocking_face.face_piece_index.value].solid_volume_rate = blocking_face.coverage_volume_rate;
+    near_face.velocity_before_pressure = blocking_face.velocity_before_pressure;
+    near_face.coverage_volume_rate = blocking_face.coverage_volume_rate;
+  }
+  const std::expected<std::vector<ViscosityResult>, ViscosityFailure> results =
+      testing::RunViscousSceneSteps(*run->fixture, *run->solved, 1, ViscositySettings{});
+  if (!results.has_value()) {
+    ADD_FAILURE() << "the step failed, error " << static_cast<int>(results.error().error);
+    return std::nan("");
+  }
+  std::cout << "layer without gravity, " << viscosity << " Pa s: " << results->front().pressure_iteration_count
+            << " outer iterations, " << results->front().velocity_solve_count << " inner solves, "
+            << results->front().velocity_iteration_count << " inner iterations\n";
+  const std::span<const double> velocity_after = run->solved->extra.material_face_velocity_after_solve;
+  double velocity_sum = 0.0;
+  for (const double velocity : velocity_after) {
+    velocity_sum += velocity;
+  }
+  return velocity_sum / static_cast<double>(velocity_after.size()) / kNearFaceVelocityBefore;
+}
+
+// The layer's top faces move down into a box of liquid whose sides and floor stick, with no gravity: the liquid that
+// follows them shears along the four sides, so the drag on the faces grows with the viscosity and the share of their
+// velocity left after a step falls as 1 / viscosity, as for the free cube. A stretch point that read the blocked part
+// of a near face at w_before, in rate_from_solids, would pin the liquid above it to that velocity (measured with that
+// reading: 0.248 at 1e3 Pa s and 0.273 at 1e6 Pa s, a ratio of 1.10; with the part read on w: 0.0120 and 1.58e-5, a
+// ratio of 0.0013).
+TEST(SolveViscosityAndPressure, LayerTopFacesWithoutGravity_ShareLeftAfterAStepFallsAsOneOverViscosity) {
+  const double share_at_thousand = SolveNearFaceShareLeftAfterAStep(1e3);
+  const double share_at_million = SolveNearFaceShareLeftAfterAStep(1e6);
+  std::cout << "share of the near faces' velocity left after a step: " << share_at_thousand << " at 1e3 Pa s, "
             << share_at_million << " at 1e6 Pa s, ratio " << share_at_million / share_at_thousand << "\n";
   EXPECT_GT(share_at_thousand, 0.0);
   EXPECT_GT(share_at_million, 0.0);

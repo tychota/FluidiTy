@@ -214,7 +214,7 @@ ApplyPointCountsOfCellAt(const RatePointBuildCall& call, std::uint32_t item) {
   std::int32_t coefficient_count = shear_points.coefficient_count + fitted_points.coefficient_count;
   if (call.inputs.geometry.cells[place].filled_volume > 0.0) {
     point_count += 3;
-    coefficient_count += ComputeStretchCoefficientCount(call.inputs.tables, call.inputs.geometry.face_pieces, cell);
+    coefficient_count += ComputeStretchCoefficientCount(call.inputs, cell);
   }
   call.first_point_of_cell[item] = static_cast<std::uint32_t>(point_count);
   call.first_coefficient_of_cell[item] = static_cast<std::uint32_t>(coefficient_count);
@@ -344,7 +344,7 @@ FLUIDITY_CPU_AND_GPU inline CellPointsResult WritePointsOfCellAt(const RatePoint
       }
     }
     next_point += 3;
-    next_coefficient += ComputeStretchCoefficientCount(call.inputs.tables, call.inputs.geometry.face_pieces, cell);
+    next_coefficient += ComputeStretchCoefficientCount(call.inputs, cell);
   }
   // Step 4: the edge shear points, then the fitted points.
   WriteBuiltPoints(

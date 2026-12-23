@@ -512,7 +512,6 @@ void ApplyStretchPointsOfCell(
   if (!(weight > 0) || !ComputeIsLiquidCell(cell_number)) {
     return;
   }
-  const double near_face_before = reference.velocity_before[ToIndex(kUnknownNearFace)];
   const Coordinates cell = ToCoordinates(cell_number);
   for (int axis = 0; axis < 3; ++axis) {
     ReferenceRatePoint point;
@@ -532,9 +531,11 @@ void ApplyStretchPointsOfCell(
       if (face.kind == FaceKind::kLiquid) {
         ApplyEntry(point.entries, face.unknown_index, sign * kFaceArea / kCellVolume);
       } else if (face.kind == FaceKind::kNearMaterialFace) {
-        // The piece is closed, so it has no coefficient; its blocked part is read at w_before.
-        point.rate_from_solids += sign * kBlockedArea * near_face_before / kCellVolume;
-        point.source += "; the blocked part of the near face at w_before in g";
+        // The piece is closed, and its blocked part moves with the material's unknown w: sign x A_k / open_volume on w,
+        // as pressure's flow holds it. The piece's solid volume rate, A_k w_before, is all the material's coverage,
+        // which pressure replaces with A_k w, so nothing of it stays in g.
+        ApplyEntry(point.entries, kUnknownNearFace, sign * kBlockedArea / kCellVolume);
+        point.source += "; the blocked part of the near face on its unknown w";
       } else if (face.kind == FaceKind::kInFreeSolid) {
         // The piece moves with the free solid, so its flow is the solid's velocity along the axis at the piece's
         // centre, R xi: sign x area / open_volume on the six numbers ("Coupled terms", E = [E_u E_w E_s R]).

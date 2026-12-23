@@ -503,6 +503,19 @@ SwappableFacesRun BuildSwappableFacesRun(bool is_listed_reversed) {
   return swappable;
 }
 
+// Gives each near face of `run` that points at a blocking face that face's blocked_area and coverage_volume_rate, the
+// values the one-source rule asks it to repeat.
+void ApplyBlockedParts(SwappableFacesRun& run) {
+  const std::vector<pressure::BlockingMaterialFace>& blocking_faces = run.two.run->fixture->scene->blocking_faces;
+  for (ViscousMaterialFace& near_face : run.two.near_faces) {
+    if (near_face.blocking_face_index == kNoBlockingFace) {
+      continue;
+    }
+    near_face.blocked_area = blocking_faces[near_face.blocking_face_index].blocked_area;
+    near_face.coverage_volume_rate = blocking_faces[near_face.blocking_face_index].coverage_volume_rate;
+  }
+}
+
 // Entry k of the blocking faces' velocity is the w of the near face whose blocking_face_index is k, and not the w of
 // the near face with the same index in the list: with the first near face pointing at blocking face 1 and the second
 // at blocking face 0, the entries are the other way round from the order of the near faces. The two near faces solve
@@ -515,6 +528,7 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
     ASSERT_NE(swappable.two.run, nullptr);
     swappable.two.near_faces[0].blocking_face_index = first_points_at;
     swappable.two.near_faces[1].blocking_face_index = 1U - first_points_at;
+    ApplyBlockedParts(swappable);
     ViscosityInputs inputs = swappable.two.run->fixture->ToViscosityInputs();
     inputs.rate_point_inputs.material_faces = swappable.two.near_faces;
     ApplySentinels(*swappable.two.run);
@@ -541,11 +555,12 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
   // the second near face the 0.002 m2 area, now listed first. Each near face's push follows the blocking face it
   // points at, so each w is the one of the first case. The pressure sums of the two listings add the same numbers in
   // another order, (s + a) + b against (s + b) + a, so the match is to rounding: within 4 units in the last place
-  // (measured: 1 unit for near face 0, 0 for near face 1, in the debug build).
+  // (measured: 0 units for near face 0, 2 for near face 1, in the debug build).
   SwappableFacesRun reversed = BuildSwappableFacesRun(true);
   ASSERT_NE(reversed.two.run, nullptr);
   reversed.two.near_faces[0].blocking_face_index = 1;
   reversed.two.near_faces[1].blocking_face_index = 0;
+  ApplyBlockedParts(reversed);
   ViscosityInputs reversed_inputs = reversed.two.run->fixture->ToViscosityInputs();
   reversed_inputs.rate_point_inputs.material_faces = reversed.two.near_faces;
   ApplySentinels(*reversed.two.run);

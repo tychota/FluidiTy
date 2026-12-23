@@ -46,7 +46,9 @@
 //   their weight: four between cells 1, 3, 5 and 7, three at the corner of cells 0 to 3, beside the blob. A stretch
 //   point reads the piece that the free solid closes at the solid's motion, R xi, in E: the four stretch z points of
 //   cells 4 to 7 have +area / volume = 10 1/m on the solid's velocity along z at the centre of their top piece, and no
-//   part of the solid in g. The near face's blocked part is still read at w_before, in g. Example: the velocity
+//   part of the solid in g. The stretch y points of cells 1 and 3 read the near face's blocked part on its unknown w:
+//   +4 1/m in cell 1, whose high y side the face is, and -4 in cell 3 (A_k / volume = 0.004 / 0.001), and nothing of
+//   it in g. Example: the velocity
 //   operator's entry for the near face with itself is the face mass 0.12 plus the sum over the rate points of dt x
 //   weight x coefficient^2 (see the test).
 //

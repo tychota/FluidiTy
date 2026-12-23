@@ -661,10 +661,24 @@ TEST(BuildRatePoints, MaterialFaceOfBadValue_IsBadInput) {
   one_face[0].face_mass = 1.0;
   one_face[0].velocity_before_pressure = std::numeric_limits<double>::infinity();
   EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
-  // A blocking face index that no list of one entry holds (the list has entry 0 only).
+  // A blocking near face needs a blocked area above 0 and a finite coverage, the values its stretch points read; a
+  // near face with no blocking face reads neither.
   one_face[0] = BuildMaterialFace(7, 0);
-  one_face[0].blocking_face_index = 0;
+  one_face[0].blocked_area = not_a_number;
   EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
+  one_face[0].blocking_face_index = 0;
+  built = BuildRatePoints(inputs, fixture->buffers());
+  ASSERT_FALSE(built.has_value());
+  EXPECT_EQ(built.error().error, ViscosityError::kBadInput);
+  EXPECT_TRUE(std::isnan(built.error().magnitude));
+  one_face[0].blocked_area = 0.0;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  one_face[0].blocked_area = 1e-4;
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
+  one_face[0].coverage_volume_rate = std::numeric_limits<double>::infinity();
+  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  one_face[0].coverage_volume_rate = 0.0;
+  // A blocking face index that no list of one entry holds (the list has entry 0 only).
   one_face[0].blocking_face_index = 1;
   built = BuildRatePoints(inputs, fixture->buffers());
   ASSERT_FALSE(built.has_value());

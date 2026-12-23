@@ -311,7 +311,14 @@ TEST(CoupledScenes, ViscousLiquidOnSpringyLayer_InterfaceHoldsAndCarriesTheWeigh
   EXPECT_LE(largest_extension_error, 1.3e-7);
   EXPECT_LE(FindLargest(run.face_spread), 1.3e-7);
   EXPECT_LE(largest_layer_top_error, 2.0 * pressure_bound);
-  EXPECT_LE(FindLargest(run.push_relative_error), 1e-9);
+  // The push leaves out the viscous force on the face. The stretch z point of the cell above reads the face's w with
+  // the coefficient -A / V and the weight 2 mu V, so it adds 2 mu r per area to the face's push, r its rate: at rest r
+  // is the volume error that the stop rule leaves, at most max_volume_error_rate, so the push is within 2 mu x that
+  // rate of minus the pressure (2e-7 of the 1962 Pa; measured 2.3e-9, against 1e-9 when the stretch points read the
+  // face's blocked part at its velocity before pressure).
+  const double viscous_push_bound =
+      2.0 * settings.scene.viscosity * settings.solver.pressure_acceptance.max_volume_error_rate / layer_top_pressure;
+  EXPECT_LE(FindLargest(run.push_relative_error), 1e-9 + viscous_push_bound);
   EXPECT_LE(FindLargest(run.push_error), pressure_bound);
   EXPECT_TRUE(run.is_one_source);
 }
@@ -365,12 +372,14 @@ double ComputeVolumeLimitHeight(double volume_error_rate) {
   return volume_error_rate * water_volume * kBathStepDuration / side_area;
 }
 
-constexpr double kBathAcceptanceRate = 2e-6;  // 1/s.
+constexpr double kBathAcceptanceRate = 1e-6;  // 1/s.
 constexpr double kBathInnerTolerance = 1e-10;  // Of the largest momentum entry.
 
 // The stop rules of the bath scenes. The default acceptance (2e-5 1/s) lets the joint solve's outer loop stop at a
-// point that leaves the layer's rest height 2.8e-6 w off, even in a liquid of 1e-12 Pa s; a tenth of it, with the
-// inner solve tight enough for it, leaves well under the design's 1e-6 w.
+// point that leaves the layer's rest height 2.8e-6 w off, even in a liquid of 1e-12 Pa s; a twentieth of it, with the
+// inner solve tight enough for it, leaves it under the design's 1e-6 w (0.73e-6 w at 1 Pa s). A tenth left 1.008e-6 w
+// once the stretch points read the layer's top faces on their unknown w: the normal stress of the volume error that the
+// stop rule leaves in the cells above now reaches the faces.
 ViscositySettings BuildBathSettings() {
   ViscositySettings settings;
   settings.pressure_acceptance.max_volume_error_rate = kBathAcceptanceRate;
@@ -541,7 +550,7 @@ FloatingRun SolveBathSteps(const BathRunSettings& settings) {
 // The bounds are pressure's: the layer's rest height z_b and the depth are within 1e-6 w (2.5e-8 m) each step and the
 // faces of the layer stay within 1e-6 m of one another. The pressure error is within what a solve stopped at the
 // acceptance limit can leave in the cell, and the depth sum within the volume that limit allows. The scene runs at
-// acceptance 2e-6 1/s with an inner tolerance of 1e-10 (BuildBathSettings): at the default 2e-5 1/s the outer loop can
+// acceptance 1e-6 1/s with an inner tolerance of 1e-10 (BuildBathSettings): at the default 2e-5 1/s the outer loop can
 // stop where z_b is off by 2.8e-6 w whatever the viscosity, so the limit, not the liquid, sets the error.
 TEST(CoupledScenes, LightLayerInViscousLiquid_FloatsAtDisplacedDepth) {
   const BathSetup setup = ComputeBathSetup();

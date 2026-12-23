@@ -716,6 +716,14 @@ TEST(ComputeMomentumFromVelocity, UnitNearFaceVelocity_GivesMassPlusSquaredCoeff
   EXPECT_EQ(wrong.error().error, ViscosityError::kBadInput);
 }
 
+// Makes `near_face` a blocking one, pointing at blocking face 0, that blocks `blocked_area` m2 of its piece (the area
+// its stretch points read) with no coverage in the piece's solid volume rate.
+void ApplyHalfBlockingFace(ViscousMaterialFace& near_face, double blocked_area) {
+  near_face.blocking_face_index = 0;
+  near_face.blocked_area = blocked_area;
+  near_face.coverage_volume_rate = 0.0;
+}
+
 // A near material face that blocks only part of its piece makes the cells it joins crossed, because
 // ComputeIsEdgeCellCrossed reads only the pressure geometry: the open area share of the piece lies between 0 and 1. The
 // edge points at those cells are then fitted points, and no edge point applies (m2) at such a face (the builder's
@@ -746,7 +754,7 @@ TEST(BuildRatePoints, PartlyBlockingNearFace_CrossesItsCellsAndMakesNoEdgePointT
         pressure::ToPressureArrays(fixture.pressure_buffers()).face_piece_geometry.data()[face.value];
     if (piece.open_area > 0.0 && piece.ends == pressure::FacePieceEnds::kLiquidToLiquid) {
       piece.open_area = 0.5 * grid::ComputeFaceArea(tables, face);
-      fixture.scene->material_faces[entry].blocking_face_index = 0;
+      ApplyHalfBlockingFace(fixture.scene->material_faces[entry], 0.5 * grid::ComputeFaceArea(tables, face));
       blocked_face = face;
       break;
     }
@@ -802,7 +810,7 @@ TEST(BuildRatePoints, PartlyBlockingNearFace_FittedCellsReadTheirOwnNearFaces) {
         pressure::ToPressureArrays(fixture.pressure_buffers()).face_piece_geometry.data()[face.value];
     if (piece.open_area > 0.0 && piece.ends == pressure::FacePieceEnds::kLiquidToLiquid) {
       piece.open_area = 0.5 * grid::ComputeFaceArea(tables, face);
-      fixture.scene->material_faces[entry].blocking_face_index = 0;
+      ApplyHalfBlockingFace(fixture.scene->material_faces[entry], 0.5 * grid::ComputeFaceArea(tables, face));
       blocked_face = face;
       break;
     }
@@ -895,7 +903,7 @@ TEST(FindFittedSolidPoint, AtAMaterial_TakesTheOwnNearFaceOfEachAxisWithTheLowes
         pressure::ToPressureArrays(fixture.pressure_buffers()).face_piece_geometry.data()[face.value];
     if (piece.open_area > 0.0 && piece.ends == pressure::FacePieceEnds::kLiquidToLiquid) {
       piece.open_area = 0.5 * grid::ComputeFaceArea(tables, face);
-      fixture.scene->material_faces[entry].blocking_face_index = 0;
+      ApplyHalfBlockingFace(fixture.scene->material_faces[entry], 0.5 * grid::ComputeFaceArea(tables, face));
       is_blocked = true;
     }
   }

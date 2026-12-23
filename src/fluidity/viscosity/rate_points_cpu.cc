@@ -97,19 +97,21 @@ bool AreSlipLengthsUsable(const RatePointInputs& inputs) {
 
 // The first problem with the material faces, else kNone: a face place outside the grid, a face mass that is not
 // finite and above 0, a velocity that is not finite, a blocking_face_index that is neither kNoBlockingFace nor below
-// the number of faces, or a face that does not come strictly after the one before it by (face place, material_set). The
-// blocking faces of the equations are at most as many as the material faces that point at them, so an index at or above
-// the number of faces points at none: this is the weak bound, and the joint solve holds the index to the number of
-// blocking faces of its own list (CheckBlockingFacesHaveOneSource). The failure names the face place and, as the
-// magnitude, the offending value.
+// the number of faces, a face with a blocking_face_index whose blocked_area is not finite and above 0 or whose
+// coverage_volume_rate is not finite (the stretch points read both), or a face that does not come strictly after the
+// one before it by (face place, material_set). The blocking faces of the equations are at most as many as the material
+// faces that point at them, so an index at or above the number of faces points at none: this is the weak bound, and
+// the joint solve holds the index to the number of blocking faces of its own list (CheckBlockingFacesHaveOneSource).
+// The failure names the face place and, as the magnitude, the offending value.
 ViscosityFailure CheckMaterialFaces(const RatePointInputs& inputs) {
   const std::uint64_t face_place_count =
       std::uint64_t{inputs.grid->counts().cell_blocks} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock);
   const std::span<const ViscousMaterialFace> faces = inputs.material_faces;
   for (std::size_t index = 0; index < faces.size(); ++index) {
     const ViscousMaterialFace& face = faces[index];
-    const bool is_blocking_face_listed =
-        face.blocking_face_index == kNoBlockingFace || face.blocking_face_index < faces.size();
+    const bool has_blocking_face = face.blocking_face_index != kNoBlockingFace;
+    const bool is_blocking_face_listed = !has_blocking_face || face.blocking_face_index < faces.size();
+    const bool is_blocked_area_usable = std::isfinite(face.blocked_area) && face.blocked_area > 0.0;
     double offending_value = 0.0;
     bool is_bad = true;
     if (face.face_piece_index.value >= face_place_count) {
@@ -120,6 +122,10 @@ ViscosityFailure CheckMaterialFaces(const RatePointInputs& inputs) {
       offending_value = face.velocity_before_pressure;
     } else if (!is_blocking_face_listed) {
       offending_value = static_cast<double>(face.blocking_face_index);
+    } else if (has_blocking_face && !is_blocked_area_usable) {
+      offending_value = face.blocked_area;
+    } else if (has_blocking_face && !std::isfinite(face.coverage_volume_rate)) {
+      offending_value = face.coverage_volume_rate;
     } else {
       is_bad = false;
     }
@@ -584,8 +590,7 @@ ViscosityFailure ApplyStretchPointsOfCell(
     }
   }
   written.point_count += 3;
-  written.coefficient_count +=
-      ComputeStretchCoefficientCount(step_inputs.tables, step_inputs.geometry.face_pieces, cell);
+  written.coefficient_count += ComputeStretchCoefficientCount(step_inputs, cell);
   return {};
 }
 
@@ -636,10 +641,7 @@ ViscosityFailure ApplyPoints(
             + static_cast<std::uint64_t>(cell_shear_points.point_count)
             + static_cast<std::uint64_t>(cell_fitted_points.point_count),
         .coefficient_count =
-            static_cast<std::uint64_t>(
-                has_liquid ? ComputeStretchCoefficientCount(step_inputs.tables, step_inputs.geometry.face_pieces, cell)
-                           : 0
-            )
+            static_cast<std::uint64_t>(has_liquid ? ComputeStretchCoefficientCount(step_inputs, cell) : 0)
             + static_cast<std::uint64_t>(cell_shear_points.coefficient_count)
             + static_cast<std::uint64_t>(cell_fitted_points.coefficient_count),
     };

@@ -18,7 +18,6 @@ namespace {
 // `output`.
 __global__ void ComputeWithEverySharedRatePointStep(
     grid::GridTables tables,
-    const pressure::FacePieceGeometry* face_pieces,
     const CellAmountsOnProcessor amounts,
     const EdgeShearInputs shear_inputs,
     DeformationRatePoint* points,
@@ -27,7 +26,7 @@ __global__ void ComputeWithEverySharedRatePointStep(
 ) {
   const grid::CellPlaceIndex cell{.value = 0};
   const CellViscosityResult cell_viscosity = ComputeCellViscosity(tables, cell, amounts);
-  const std::int32_t coefficient_count = ComputeStretchCoefficientCount(tables, face_pieces, cell);
+  const std::int32_t coefficient_count = ComputeStretchCoefficientCount(shear_inputs, cell);
   PointSolid solids[3] = {};  // NOLINT(modernize-avoid-c-arrays)
   const StretchPointOutputs outputs = {
       .points = points,

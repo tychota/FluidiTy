@@ -204,6 +204,7 @@ TEST(RatePointsSolids, FittedPointsBesideAMaterial_ReadTheLowestOwnNearFaceOfEac
     if (piece.open_area > 0.0 && piece.ends == pressure::FacePieceEnds::kLiquidToLiquid) {
       piece.open_area = 0.5 * grid::ComputeFaceArea(tables, layer_faces[entry]);
       fixture->scene->material_faces[entry].blocking_face_index = 0;
+      fixture->scene->material_faces[entry].blocked_area = 0.5 * grid::ComputeFaceArea(tables, layer_faces[entry]);
       is_blocked = true;
     }
   }

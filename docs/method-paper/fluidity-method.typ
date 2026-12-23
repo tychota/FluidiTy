@@ -5838,9 +5838,9 @@ tension and jumps.
 equation of the face is $m_k w_k = m_k w_(k,"before") + Delta t thin A_k (p_a - p_b)$ plus the viscous terms of the
 rate points that read it. A near material face that a rate point misses takes the stick of the missing-face rule (m2)
 of @sec-viscosity-solids at $d = h \/ 2$, with $minus.plus 1 \/ h$ on the point and $plus.minus 1 \/ h$ on $w_k$. The
-stretch points read the blocked part of the face at $w_(k,"before")$ through `solid_volume_rate`, as for a driven
-solid. The viscous normal stress of the material's own change of velocity in the step is left out and not
-given to the material; it is 0 at rest and as the viscosity goes to 0.
+stretch points of the two cells read the blocked part of the face on $w_k$, with $plus.minus A_k \/ V_"open"$, and keep
+in $bold(g)$ only the rest of the piece's `solid_volume_rate`, less the material's `coverage_volume_rate`, so the
+viscous normal stress of the material's change of velocity in the step is given to the liquid and to the material.
 
 *Sticking to a free solid or a material.* A free solid and a blocking material always stick, with the surface on the
 face plane at $d = h \/ 2$ (a slip length of 0 in the sense of Navier [45]). A missing face of kind (m3) takes
@@ -5914,13 +5914,15 @@ $c = -1 \/ h$: the momentum equation of the face gets its viscous term from the 
 that stands for the liquid volume $V = A d$ between $P$ and the surface, the force is the stress $mu (u_P - w_k) \/ d$
 times the area $A$, since $W c^2 = 4 mu A d dot 1 \/ (4 d^2) = mu A \/ d$. Had the point been written with the face
 one whole width away and the coefficient $0.5 \/ h$, the force would be four times smaller for the same weight. The
-stretch points do not read $w_k$ as an unknown. They read the blocked part of the face at $w_(k,"before")$ through
-`solid_volume_rate`, so the viscous normal stress of the change $w_k - w_(k,"before")$ in the step is left out of the
-liquid and is not given to the material. This lag moves a term from $E$ to $bold(g)$. Had the blocked part been read at
-$w_k$, the stretch points of the two cells would put $plus.minus A_k \/ V$ on $w_k$, which adds $Delta t thin W c^2$ to
-the entry of $w_k$ with itself and couples $w_k$ to the other faces of those cells. The operator is symmetric and
-positive with either $E$, whatever the rate points read (see why the dense reference is symmetric and positive,
-below). The term is 0 at rest and as the viscosity goes to 0. The slide of the earlier text, a missing
+stretch points read $w_k$ as an unknown too: the stretch points of the two cells put $plus.minus A_k \/ V$ on $w_k$,
+which adds $Delta t thin W c^2$ to the entry of $w_k$ with itself and couples $w_k$ to the other faces of those cells.
+Pressure holds the flow of the piece at $w_k$ (it replaces the material's `coverage_volume_rate` in `solid_volume_rate`
+with $A_k w_k$), so the stretch rates of a cell still add up to minus its flow imbalance over its open volume. Read
+at $w_(k,"before")$ through `solid_volume_rate` instead, the blocked part would pin the liquid beside the material to
+its velocity before pressure with a weight that grows with $mu$: the top faces of a layer that sink into a closed box
+of liquid with no gravity keep 24.8 % of their velocity after a step at $mu = 10^3$ Pa s and 27.3 % at $10^6$ Pa s,
+and 1.2 % and 0.0016 % read on $w_k$. The operator is symmetric and positive with either $E$, whatever the rate
+points read (see why the dense reference is symmetric and positive, below). The slide of the earlier text, a missing
 face replaced by the rule of the free surface, does not survive: the material sticks.
 
 *A free solid.* The solid has the mass $m$, the inertia tensor $I_"start"$ about its origin, which is its centre of
@@ -5940,7 +5942,7 @@ require it: `origin_at_start` is the centre of mass, $I_"start"$ is in world axe
 the contact code, the velocity of the centre of the solid's pose, is $V + Omega times ("centre" - "origin")$.) The
 push of the pressures $-Delta t thin D_xi^T bold(z)$ plus the viscous push $-Delta t thin R^T E_s^T W (E bold(x) +
 bold(g))$ is $M_"solid" (bold(xi) - bold(xi)_"before")$: the identity of the paragraph on the force on every solid.
-Unlike a material, the solid is read at its unknown motion in the stretch points too. A stretch point of a cell whose
+As a material is, the solid is read at its unknown motion in the stretch points too. A stretch point of a cell whose
 face piece of area $A$ the solid closes puts $plus.minus A \/ V_"open"$ times $R(y) bold(xi)$ into its rate, with $y$
 the centre of the piece, and nothing of that piece into $bold(g)$, so $E = [E_u thin E_w thin E_s R]$. Pressure holds
 the flow of the piece at $bold(xi)$ as well (the `solid_volume_rate` at $bold(xi)_"before"$ plus the push times the

@@ -266,13 +266,13 @@ ViscosityFailure BuildFaceInputFailure(grid::FacePlaceIndex face_piece_index, co
 // The one-source rule of the near faces (viscous_solid_types.h), against ViscosityInputs::blocking_material_faces:
 // every blocking_face_index that is not kNoBlockingFace is below the number of blocking faces; no two near faces point
 // at one blocking face; each near face that points at one is on the blocking face's face piece and repeats its
-// face_mass and velocity_before_pressure to the bit; and every blocking face has a near face. Each failure is
-// kBadInput. The first five name the near face's face piece: magnitude the index it points at and limit the number of
-// blocking faces for the first; the same index and limit 0 for the second; the place number of the near face's piece
-// and that of the blocking face's for the third; the value of the near face and that of the blocking face for the
-// fourth and fifth. The last names the blocking face's piece (magnitude its index). The buffers'
-// blocking_material_velocity serves as the mark of the blocking faces already pointed at: it is
-// overwritten by the next inner solve.
+// face_mass, velocity_before_pressure, blocked_area and coverage_volume_rate to the bit; and every blocking face has a
+// near face. Each failure is kBadInput. The first seven name the near face's face piece: magnitude the index it points
+// at and limit the number of blocking faces for the first; the same index and limit 0 for the second; the place number
+// of the near face's piece and that of the blocking face's for the third; the value of the near face and that of the
+// blocking face for the fourth to the seventh. The last names the blocking face's piece (magnitude its index). The
+// buffers' blocking_material_velocity serves as the mark of the blocking faces already pointed at: it is overwritten by
+// the next inner solve.
 //
 // Requires: BuildRatePoints succeeded for these near faces, so the near faces fit the buffers and each index below
 // kNoBlockingFace is below their number.
@@ -322,6 +322,18 @@ std::expected<void, ViscosityFailure> CheckBlockingFacesHaveOneSource(const Solv
       return std::unexpected(BuildFaceInputFailure(
           near_face.face_piece_index,
           {.magnitude = near_face.velocity_before_pressure, .limit = blocking_face.velocity_before_pressure}
+      ));
+    }
+    if (!AreBitsEqual(near_face.blocked_area, blocking_face.blocked_area)) {
+      return std::unexpected(BuildFaceInputFailure(
+          near_face.face_piece_index,
+          {.magnitude = near_face.blocked_area, .limit = blocking_face.blocked_area}
+      ));
+    }
+    if (!AreBitsEqual(near_face.coverage_volume_rate, blocking_face.coverage_volume_rate)) {
+      return std::unexpected(BuildFaceInputFailure(
+          near_face.face_piece_index,
+          {.magnitude = near_face.coverage_volume_rate, .limit = blocking_face.coverage_volume_rate}
       ));
     }
   }

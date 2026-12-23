@@ -122,8 +122,9 @@ struct ViscosityInputs {
   pressure::PressureBuffers* pressure_buffers = nullptr;
   // CPU memory: the span given to pressure::EquationInputs::blocking_material_faces for these equations. A size other
   // than the equations' blocking_material_face_count is kBadInput. The one source of each blocking face's values: a
-  // near face points at one entry (blocking_face_index) and repeats its face_mass and velocity_before_pressure bit for
-  // bit; no two near faces point at one entry, and every entry has a near face (kBadInput otherwise).
+  // near face points at one entry (blocking_face_index) and repeats its face_mass, velocity_before_pressure,
+  // blocked_area and coverage_volume_rate bit for bit; no two near faces point at one entry, and every entry has a near
+  // face (kBadInput otherwise).
   std::span<const pressure::BlockingMaterialFace> blocking_material_faces;
 };
 
@@ -161,11 +162,11 @@ struct ViscosityResult {
 //   builds the rate points with it (BuildRatePoints).
 //   Right after BuildRatePoints, the near faces are checked against ViscosityInputs::blocking_material_faces (the
 //   one-source rule of viscosity/viscous_solid_types.h): an index below the number of blocking faces, no two near
-//   faces at one blocking face, equal face_mass and velocity_before_pressure bits, and a near face for every blocking
-//   face. Step 3 writes the velocity diagonal (ComputeVelocityDiagonal, the near faces' and the free solids' factors
-//   included) and the pressure diagonal: pressure::ComputeOwnWeight with connection_scale = face inertia / velocity
-//   diagonal at each solved face, the one use of a connection scale, and with material_face_scale = face mass over the
-//   diagonal of the near face at each blocking face.
+//   faces at one blocking face, equal face_mass, velocity_before_pressure, blocked_area and coverage_volume_rate bits,
+//   and a near face for every blocking face. Step 3 writes the velocity diagonal (ComputeVelocityDiagonal, the near
+//   faces' and the free solids' factors included) and the pressure diagonal: pressure::ComputeOwnWeight with
+//   connection_scale = face inertia / velocity diagonal at each solved face, the one use of a connection scale, and
+//   with material_face_scale = face mass over the diagonal of the near face at each blocking face.
 //   The same call gives each sealed gas blob its diagonal, S_j + the sum over its connections of g_c x connection
 //   scale. Step 4 writes the base momentum of each solved face: face inertia x velocity before pressure, plus the push
 //   of zero pressure with the given terms included (reference pressures, jumps), less, for each rate point of the face
@@ -250,9 +251,9 @@ struct ViscosityResult {
 //                           faces (face_piece_index the near face's, magnitude the index, limit the number of blocking
 //                           faces); two near faces point at one blocking face (the second one's piece, magnitude the
 //                           index); its face_piece_index is not the blocking face's (the near face's piece, magnitude
-//                           its place number, limit the blocking face's); its face_mass or velocity_before_pressure
-//                           differs from the blocking face's in a bit (the near face's piece, magnitude the near
-//                           face's value, limit the blocking face's);
+//                           its place number, limit the blocking face's); its face_mass, velocity_before_pressure,
+//                           blocked_area or coverage_volume_rate differs from the blocking face's in a bit (the near
+//                           face's piece, magnitude the near face's value, limit the blocking face's);
 //                           a blocking face has no near face (its piece, magnitude its index)
 //        (the failures of BuildRatePoints, ComputeVelocityDiagonal, ComputeViscousPushOnSolidsOnValues and of the
 //        pressure pieces, as ToViscosityFailure maps them), kVelocitySolveDidNotConverge (an inner solve used its

@@ -7,11 +7,12 @@
 // Idea: the viscous force on the liquid comes from how fast it deforms, measured at rate points
 //   (viscosity/deformation_rate.h). BuildRatePoints gives every cell that holds liquid a viscosity, the mixture of
 //   its ingredients, and three stretch points, one per axis. A stretch point reads the face pieces of its cell with
-//   the coefficient `sign x open_area / open_volume`, and the known flow that fixed or driven solids and materials
-//   push through blocked pieces goes into its `rate_from_solids`. A piece closed by a free solid moves with the
-//   solid's unknown motion, so the point stores `sign x area / open_volume` times the solid's velocity there, R,
-//   beside it. Pressure's flow imbalance counts the same pieces, so in a cell with an equation the three stretch rates
-//   add up to minus the flow imbalance over the open volume. The stretch points
+//   the coefficient `sign x open_area / open_volume`, and the known flow that fixed or driven solids push through
+//   blocked pieces goes into its `rate_from_solids`. A piece closed by a free solid moves with the solid's unknown
+//   motion, so the point stores `sign x area / open_volume` times the solid's velocity there, R, beside it; the blocked
+//   part of a blocking near material face moves with the face's unknown w, `sign x blocked_area / open_volume` on w.
+//   Pressure's flow imbalance counts the same pieces, so in a cell with an equation the three stretch rates add up to
+//   minus the flow imbalance over the open volume. The stretch points
 //   are read from the geometry alone, not from the equations, so a surface cell whose centre is in air but that
 //   holds liquid keeps its stretch points and its drag. An edge shear point is the half sum of two derivatives, each
 //   read from a pair of face pieces a cell width apart: a face that is missing sticks to the solid whose face lies on
@@ -97,7 +98,8 @@ struct RatePointInputs {
   // then material_set, each pair once. May be empty. An edge shear point that
   // reads a near face as a missing face of its pair (rule M, (m2)) sticks to the material at half a cell width and
   // holds a coefficient on the face's unknown w (the entry kFirstMaterialUnknown + the index in this list). A blocking
-  // material face joins the wet quarters of an edge (ComputeIsOpenConnection), although its open area is 0.
+  // material face joins the wet quarters of an edge (ComputeIsOpenConnection), although its open area is 0, and the
+  // stretch points of its two cells read its blocked_area on w (its coverage_volume_rate left out of rate_from_solids).
   // NOLINTNEXTLINE(readability-redundant-member-init): the empty default lets a designated initializer leave it out.
   std::span<const ViscousMaterialFace> material_faces{};
   // One for each free solid of the try, in pressure::FreeSolidPush::solid_index order. May be empty. Each one's slip
@@ -138,9 +140,12 @@ struct RatePointInputs {
 //   and its rate_from_solids is the sum of `sign x solid_volume_rate / open_volume` over its pieces but those closed
 //   by a free solid (open area 0, centre in or on the solid by rule M's (m3) test). Such a piece adds
 //   `sign x area / open_volume` x R(piece centre) to the point's stored solid coefficients: the solid's flow through
-//   it at the unknown motion. The weight is 2 x viscosity x filled_volume. Points are written compactly from index 0.
-//   first_point_of_block is written for every block of the grid: 0 up to the first block of the range, the index of
-//   the block's first point for each block of the range, and the number of points from the end of the range on.
+//   it at the unknown motion. A piece that is a blocking near material face adds `sign x blocked_area / open_volume` on
+//   the face's unknown w (after the point's face places) and takes the blocking face's share, `sign x
+//   coverage_volume_rate / open_volume`, out of the piece's part of rate_from_solids, as pressure replaces it. The
+//   weight is 2 x viscosity x filled_volume. Points are written compactly from index 0. first_point_of_block is
+//   written for every block of the grid: 0 up to the first block of the range, the index of the block's first point
+//   for each block of the range, and the number of points from the end of the range on.
 //   Step 4 also writes the edge shear points. Each same-size edge is built once, by the lowest CellId among its cells
 //   (liquid or not), as the half sum of the derivatives along its two axes with coefficients -/+ 0.5 / h on a face
 //   pair. The weight is the shear weight of the four quarters (ComputeShearWeight), and no point is made at zero
@@ -214,8 +219,10 @@ struct RatePointInputs {
 //                            above 0, a velocity before pressure that is not finite, or a blocking_face_index that is
 //                            neither kNoBlockingFace nor below material_faces.size() (a BlockingMaterialFace has
 //                            an entry pointing at it, so the list is no longer than that; the joint solve checks the
-//                            index against the equations' list), or the list is not strictly ascending by (face place,
-//                            material_set) (the failure names the face place and the value of a material face);
+//                            index against the equations' list), a face with a blocking_face_index whose blocked_area
+//                            is not finite and above 0 or whose coverage_volume_rate is not finite, or the list is
+//                            not strictly ascending by (face place, material_set) (the failure names the face place
+//                            and the value of a material face);
 //                            velocity_before_pressure is null
 //        kRunOnCallFailed    an input array (the face inertia and the velocity before pressure included) is not on the
 //                            buffers' processor, or the buffers' processor is the GPU and none is available (the
