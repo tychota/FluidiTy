@@ -1254,6 +1254,10 @@ struct PointSolid {
 struct SolidTermSet {
   PointSolid terms[2]{};  // NOLINT(modernize-avoid-c-arrays)
   int count = 0;
+  // True when a term for a third distinct solid came: a point stores two at most, so the third is lost and the point
+  // is not to be made (the caller fails with kInternalFault). Nothing in the geometry gives it today: two derivatives
+  // read two solids at most, and a fitted point has one solid point.
+  bool is_over_full = false;
 };
 
 // The origin (m, world) the solid `solid_index` of the inputs turns about: the centre of mass at the start of the
@@ -1293,6 +1297,7 @@ FLUIDITY_CPU_AND_GPU inline void ApplySolidTerm(
   }
   if (unknown < 0) {
     if (terms.count >= 2) {
+      terms.is_over_full = true;
       return;
     }
     unknown = terms.count;
@@ -1455,6 +1460,7 @@ FLUIDITY_CPU_AND_GPU inline void ApplyDerivativeTerms(
 //        kBadInput, kNotFinite      the viscosity of a border cell fails (FindEdgeCellViscosity; item.cell_place the
 //                                   border cell)
 //        kNotFinite                 the weight, a coefficient or rate_from_solids is not finite
+//        kInternalFault             the derivatives read three distinct solids (SolidTermSet::is_over_full)
 FLUIDITY_CPU_AND_GPU inline EdgeShearPoint BuildEdgeShearPoint(
     const EdgeShearInputs& inputs,
     grid::CellPlaceIndex cell,
@@ -1483,6 +1489,10 @@ FLUIDITY_CPU_AND_GPU inline EdgeShearPoint BuildEdgeShearPoint(
   EdgeShearTerms terms;
   ApplyDerivativeTerms(inputs, frame.cell_width, first_axis, first_result, terms);
   ApplyDerivativeTerms(inputs, frame.cell_width, second_axis, second_result, terms);
+  if (terms.solids.is_over_full) {
+    result.item.error = ViscosityError::kInternalFault;
+    return result;
+  }
   const PointSolid point_solid = ApplyFinalSolidTerms(inputs, terms.solids, terms.rate_from_solids);
   double nonfinite_value = frame.weight;
   bool is_every_value_finite = math::IsFinite(frame.weight) && math::IsFinite(terms.rate_from_solids);
@@ -1974,6 +1984,7 @@ FLUIDITY_CPU_AND_GPU inline RatePointItemResult CheckAndSortFittedTerms(FittedSh
 //   The entries are by ascending face place; a zero coefficient of the fit keeps its entry.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, the weight in kg m2/s.
 // Fails: kTooFewNearbyFaces, kInternalFault  from the fit (points holds the points made before)
+//        kInternalFault                      a point reads three distinct solids (SolidTermSet::is_over_full)
 //        kNotFinite                          the weight, a coefficient or rate_from_solids is not finite
 // Requires: `cell` is an active place of the range (its cell_viscosity is written).
 FLUIDITY_CPU_AND_GPU inline RatePointItemResult
@@ -2018,6 +2029,9 @@ BuildFittedPointsOfCell(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell
         solid_point,
         terms
     );
+    if (terms.solids.is_over_full) {
+      return {.error = ViscosityError::kInternalFault};
+    }
     const PointSolid point_solid = ApplyFinalSolidTerms(inputs, terms.solids, terms.rate_from_solids);
     const RatePointItemResult terms_item = CheckAndSortFittedTerms(terms);
     if (terms_item.error != ViscosityError::kNone) {

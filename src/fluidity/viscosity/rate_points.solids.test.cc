@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +43,7 @@
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_passes.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -69,12 +71,22 @@ Vec3 ComputeRotation(Vec3 position) {
   return math::Cross(kTurn, position);
 }
 
-// The free box at rest: 0.125 m wide.
-contact::Box BuildFreeBox() {
+// The free box of the scene: one cell wide, above the layer, or two cells wide, in the middle of the liquid.
+enum class BoxKind : std::uint8_t {
+  kOneCell,  // 0.125 m wide at (0.4375, 0.4375, 0.5625). Every point that stores it is at a box edge, where the two
+             // derivatives stick to the box and the Omega parts of R cancel.
+  kTwoCells,  // 0.25 m wide at (0.5, 0.5, 0.5), planes at 0.375 and 0.625. The face of the box is wider than a cell, so
+              // the point Q of a stick is off the centre of the face and R has Omega parts.
+};
+
+// The free box at rest.
+contact::Box BuildFreeBox(BoxKind kind) {
+  const bool is_wide = kind == BoxKind::kTwoCells;
+  const double half_width = is_wide ? 0.125 : 0.0625;
   return {
-      .center = {.x = 0.4375, .y = 0.4375, .z = 0.5625},
+      .center = is_wide ? Vec3{.x = 0.5, .y = 0.5, .z = 0.5} : Vec3{.x = 0.4375, .y = 0.4375, .z = 0.5625},
       .axes = {.xx = 1.0, .xy = 0.0, .xz = 0.0, .yx = 0.0, .yy = 1.0, .yz = 0.0, .zx = 0.0, .zy = 0.0, .zz = 1.0},
-      .half_size = {.x = 0.0625, .y = 0.0625, .z = 0.0625},
+      .half_size = {.x = half_width, .y = half_width, .z = half_width},
   };
 }
 
@@ -122,12 +134,18 @@ struct SolidsScene {
   std::vector<double> free_solid_motion;  // V, Omega of the box.
 };
 
-// Builds the scene, with the springy layer when `has_layer`, and gives it the rigid field `field` with rotation
-// `angular_velocity` (rad/s) about the origin. A box of origin o moves at V = Omega x o with the turn Omega.
-std::optional<SolidsScene> BuildSolidsScene(VelocityFunction field, Vec3 angular_velocity, bool has_layer) {
+// Builds the scene, with the springy layer when `has_layer` and the free box `box_kind`, and gives it the rigid field
+// `field` with rotation `angular_velocity` (rad/s) about the origin. A box of origin o moves at V = Omega x o with the
+// turn Omega.
+std::optional<SolidsScene>
+BuildSolidsScene(VelocityFunction field, Vec3 angular_velocity, bool has_layer, BoxKind box_kind = BoxKind::kOneCell) {
   SolidsScene scene;
   scene.fixture = testing::BuildRatePointFixture(
-      testing::LiquidBlockInAirSettings{.layout = testing::SceneLayout::kSameSize, .n = 8, .solids = {BuildFreeBox()}}
+      testing::LiquidBlockInAirSettings{
+          .layout = testing::SceneLayout::kSameSize,
+          .n = 8,
+          .solids = {BuildFreeBox(box_kind)},
+      }
   );
   if (scene.fixture == nullptr) {
     return std::nullopt;
@@ -137,7 +155,7 @@ std::optional<SolidsScene> BuildSolidsScene(VelocityFunction field, Vec3 angular
   if (has_layer) {
     scene.layer_faces = FindLayerFaces(fixture);
   }
-  const Vec3 box_origin = BuildFreeBox().center;
+  const Vec3 box_origin = BuildFreeBox(box_kind).center;
   const Vec3 box_linear_velocity = field(box_origin);
   testing::ViscousScene& viscous = *fixture.scene;
   viscous.free_solids = {
@@ -275,70 +293,185 @@ TEST(BuildRatePoints, RigidTranslationWithLayerAndBox_EveryRateZero) {
   EXPECT_TRUE(has_box_point);
 }
 
-TEST(BuildRatePoints, RigidRotationWithBox_EveryRateZero) {
-  std::optional<SolidsScene> scene = BuildSolidsScene(ComputeRotation, kTurn, false);
+// A rigid turn with a box two cells wide gives every rate point the rate 0 only when the torque arm of R runs from the
+// box's origin to the point Q of the stick: the box's points then have Omega parts of R (Q is off the centre of the
+// face), and an arm to the centre of the face or to the liquid face breaks the zero.
+TEST(BuildRatePoints, RigidRotationWithWideBox_EveryRateZero) {
+  std::optional<SolidsScene> scene = BuildSolidsScene(ComputeRotation, kTurn, false, BoxKind::kTwoCells);
   ASSERT_TRUE(scene.has_value());
   EXPECT_LT(FindLargestRate(*scene), 1e-12);
   int box_point_count = 0;
+  int turning_point_count = 0;
   const ViscosityArrays& arrays = scene->fixture->buffers().arrays();
   for (std::int32_t point = 0; point < scene->fixture->buffers().rate_point_count(); ++point) {
-    box_point_count += arrays.solid_index_of_point.data()[point] == kBoxSolidIndex ? 1 : 0;
-  }
-  EXPECT_GT(box_point_count, 0);
-}
-
-// The torque arm of a free solid's coefficient runs from its origin to the point Q of the stick, not to the centre of
-// the face. Every edge point that stores the box has R . xi equal to the sum, over its derivatives that stick to the
-// box, of minus the stick coefficient times the box's velocity along the derivative's axis at Q (ComputeSolidVelocity
-// at the result's Q, which the steps give).
-TEST(BuildRatePoints, TorqueArmOfTheBox_RunsFromTheOriginToTheStickPoint) {
-  std::optional<SolidsScene> scene = BuildSolidsScene(ComputeRotation, kTurn, false);
-  ASSERT_TRUE(scene.has_value());
-  RatePointFixture& fixture = *scene->fixture;
-  // The contact solid moves as the free solid does, so that ComputeSolidVelocity at Q is R . xi.
-  contact::Solid& box_solid = fixture.scene->solids[kBoxSolidEntry];
-  box_solid.motion = {
-      .linear_velocity =
-          {.x = scene->free_solid_motion[0], .y = scene->free_solid_motion[1], .z = scene->free_solid_motion[2]},
-      .angular_velocity =
-          {.x = scene->free_solid_motion[3], .y = scene->free_solid_motion[4], .z = scene->free_solid_motion[5]},
-  };
-  std::vector<double> cell_viscosity;
-  const EdgeShearInputs inputs = fixture.ToStepInputs(cell_viscosity);
-  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
-  const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  int checked_point_count = 0;
-  for (std::uint32_t place = 0; place < cell_places; ++place) {
-    const grid::CellPlaceIndex cell{.value = place};
-    if (!grid::ComputeIsActiveCellPlace(tables, cell) || !(fixture.geometry.cells->data()[place].filled_volume > 0.0)) {
+    if (arrays.solid_index_of_point.data()[point] != kBoxSolidIndex) {
       continue;
     }
-    for (int pair_number = 0; pair_number < 3; ++pair_number) {
-      const Axis first_axis = pair_number == 2 ? Axis::kY : Axis::kX;
-      const Axis second_axis = pair_number == 0 ? Axis::kY : Axis::kZ;
-      for (int corner = 0; corner < 4; ++corner) {
-        const EdgeShearPoint built = BuildEdgeShearPoint(inputs, cell, first_axis, second_axis, corner);
-        if (!built.is_made || built.solid.solid_index != kBoxSolidIndex) {
-          continue;
-        }
-        const EdgeFrame frame = FindEdgeFrame(inputs, cell, first_axis, second_axis, corner);
-        double expected = 0.0;
-        for (const Axis axis : {first_axis, second_axis}) {
-          const EdgeDerivativeResult result = ComputeEdgeDerivative(inputs, frame, axis);
-          if (result.solid_index == kBoxSolidIndex) {
-            expected += -result.coefficient * math::ComputeAlongAxis(result.velocity, axis);
-          }
-        }
-        double actual = 0.0;
-        for (int value = 0; value < kSolidCoefficientCount; ++value) {
-          actual += built.solid.coefficients[value] * scene->free_solid_motion[static_cast<std::size_t>(value)];
-        }
-        EXPECT_NEAR(actual, expected, 1e-12);
-        ++checked_point_count;
+    ++box_point_count;
+    const double* stored = arrays.solid_point_coefficients.data() + (std::size_t{6} * static_cast<std::size_t>(point));
+    turning_point_count += (stored[3] != 0.0 || stored[4] != 0.0 || stored[5] != 0.0) ? 1 : 0;
+  }
+  EXPECT_GT(box_point_count, 0);
+  EXPECT_GT(turning_point_count, 0);
+}
+
+// The free solid's momentum with the box moving and the liquid at rest: its mass block times its motion plus, for each
+// matrix row, the stored coefficient R of the row times the scaled rate of every point that stores the box. The scaled
+// rates are not 0 (the box moves against the liquid), so a missing R^T term or a factor on the mass block shows. The
+// expectation is added by hand from the stored arrays, in an order of its own, so it is close to the pass within
+// rounding, not equal.
+TEST(ComputeMomentumFromVelocity, MovingBox_IsMassTimesMotionPlusRTimesScaledRates) {
+  std::optional<SolidsScene> scene = BuildSolidsScene(ComputeRotation, kTurn, false, BoxKind::kTwoCells);
+  ASSERT_TRUE(scene.has_value());
+  RatePointFixture& fixture = *scene->fixture;
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(fixture).has_value());
+  std::expected<Buffer<double>, BufferError> motion = BuildBuffer<double>(RunOn::kCpu, 6);
+  std::expected<Buffer<double>, BufferError> solid_momentum = BuildBuffer<double>(RunOn::kCpu, 6);
+  ASSERT_TRUE(motion.has_value() && solid_momentum.has_value());
+  std::ranges::copy(scene->free_solid_motion, motion->data());
+  std::optional<pressure::HeldFaceValues<double>> at_rest =
+      pressure::BuildHeldFaceValues<double>(fixture.staggered_grid(), 0.0);
+  std::optional<pressure::HeldFaceValues<double>> momentum =
+      pressure::BuildHeldFaceValues<double>(fixture.staggered_grid(), 0.0);
+  ASSERT_TRUE(at_rest.has_value() && momentum.has_value());
+  const std::expected<void, ViscosityFailure> applied = ComputeMomentumFromVelocity(
+      fixture.buffers(),
+      at_rest->values,
+      nullptr,
+      &*motion,
+      momentum->values,
+      nullptr,
+      &*solid_momentum
+  );
+  ASSERT_TRUE(applied.has_value());
+  const ViscosityArrays& arrays = fixture.buffers().arrays();
+  // The scene's mass block is the identity: a mass of 1 kg and an inertia of 1 kg m2.
+  for (std::size_t matrix_row = 0; matrix_row < 6; ++matrix_row) {
+    double expected = scene->free_solid_motion[matrix_row];
+    double largest_term = std::abs(expected);
+    for (std::int32_t point = 0; point < fixture.buffers().rate_point_count(); ++point) {
+      if (arrays.solid_index_of_point.data()[point] == kBoxSolidIndex) {
+        const double term = arrays.solid_point_coefficients.data()[(6 * static_cast<std::size_t>(point)) + matrix_row]
+            * arrays.point_rate.data()[point];
+        expected += term;
+        largest_term = std::max(largest_term, std::abs(term));
       }
     }
+    EXPECT_NEAR(solid_momentum->data()[matrix_row], expected, 1e-12 * (1.0 + largest_term))
+        << "matrix row " << matrix_row;
+    // The R terms are a real part of the momentum, not rounding.
+    EXPECT_GT(std::abs(expected - scene->free_solid_motion[matrix_row]), 1e-6) << "matrix row " << matrix_row;
   }
-  EXPECT_GT(checked_point_count, 0);
+}
+
+// The solid terms of a step on hand numbers. Three solids with origins at 0, (1, 0, 0) and (0, 1, 0); solids 1 and 2
+// are free with the motions below, solid 0 is fixed.
+struct HandSolidTerms {
+  std::array<contact::Solid, 3> solids{};
+  std::array<FreeSolidForViscousSolve, 2> free_solids{};
+  std::array<double, 12> free_solid_motion = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  EdgeShearInputs inputs{};
+
+  HandSolidTerms() {
+    solids[1].pose_at_step_start.origin = {.x = 1.0, .y = 0.0, .z = 0.0};
+    solids[2].pose_at_step_start.origin = {.x = 0.0, .y = 1.0, .z = 0.0};
+    free_solids[0] = {.mass = 1.0, .origin_at_start = {.x = 1.0, .y = 0.0, .z = 0.0}, .solid_entry = 1};
+    free_solids[1] = {.mass = 1.0, .origin_at_start = {.x = 0.0, .y = 1.0, .z = 0.0}, .solid_entry = 2};
+    inputs.solids = solids.data();
+    inputs.solid_count = 3;
+    inputs.records = {
+        .free_solids = free_solids.data(),
+        .free_solid_count = 2,
+        .free_solid_motion_before_pressure = free_solid_motion.data(),
+    };
+  }
+};
+
+// The arm of a free solid's term runs from its origin to the point Q: with the origin (1, 0, 0), Q = (3, 2, 1), axis y,
+// coefficient 2 the arm is (2, 2, 1), arm x e_y = (-1, 0, 2), and R = (0, 2, 0, -2, 0, 4). A fixed solid adds its known
+// velocity to rate_from_solids and a free one does not.
+TEST(ApplySolidTerm, FreeSolid_ArmRunsFromTheOriginToQ) {
+  const HandSolidTerms hand;
+  SolidTermSet terms;
+  double rate_from_solids = 0.5;
+  ApplySolidTerm(hand.inputs, 1, 2.0, Axis::kY, {.x = 3.0, .y = 2.0, .z = 1.0}, 7.0, terms, rate_from_solids);
+  ASSERT_EQ(terms.count, 1);
+  EXPECT_EQ(terms.terms[0].solid_index, 1);
+  const std::array<double, 6> expected = {0.0, 2.0, 0.0, -2.0, 0.0, 4.0};
+  for (std::size_t value = 0; value < 6; ++value) {
+    EXPECT_EQ(terms.terms[0].coefficients[value], expected[value]) << "value " << value;
+  }
+  EXPECT_EQ(rate_from_solids, 0.5);
+  // The same on a fixed solid with the origin at 0: arm (3, 2, 1), arm x e_y = (-1, 0, 3), and its velocity 7 counts.
+  ApplySolidTerm(hand.inputs, 0, 2.0, Axis::kY, {.x = 3.0, .y = 2.0, .z = 1.0}, 7.0, terms, rate_from_solids);
+  ASSERT_EQ(terms.count, 2);
+  const std::array<double, 6> fixed_expected = {0.0, 2.0, 0.0, -2.0, 0.0, 6.0};
+  for (std::size_t value = 0; value < 6; ++value) {
+    EXPECT_EQ(terms.terms[1].coefficients[value], fixed_expected[value]) << "value " << value;
+  }
+  EXPECT_EQ(rate_from_solids, 0.5 + 14.0);
+}
+
+// A point that reads two solids stores the lower solid index, in either order of arrival, and the other free solid's
+// term joins rate_from_solids at its motion before pressure, R . xi; another solid that is not free adds nothing.
+TEST(ApplyFinalSolidTerms, TwoFreeSolids_StoreTheLowerAndFoldTheOtherAtItsMotion) {
+  const HandSolidTerms hand;
+  for (const bool is_higher_first : {false, true}) {
+    SolidTermSet terms;
+    double rate_from_solids = 0.25;
+    const std::array<int, 2> order = is_higher_first ? std::array<int, 2>{2, 1} : std::array<int, 2>{1, 2};
+    for (const int solid_index : order) {
+      ApplySolidTerm(
+          hand.inputs,
+          solid_index,
+          1.0,
+          Axis::kX,
+          {.x = 1.0, .y = 1.0, .z = 1.0},
+          0.0,
+          terms,
+          rate_from_solids
+      );
+    }
+    ASSERT_EQ(terms.count, 2);
+    ASSERT_FALSE(terms.is_over_full);
+    EXPECT_EQ(rate_from_solids, 0.25);
+    const PointSolid stored = ApplyFinalSolidTerms(hand.inputs, terms, rate_from_solids);
+    EXPECT_EQ(stored.solid_index, 1);
+    // Solid 2 (origin (0, 1, 0), Q = (1, 1, 1), axis x): arm (1, 0, 1), arm x e_x = (0, 1, 0), so R = (1, 0, 0, 0, 1,
+    // 0) and R . xi = 7 + 11 = 18.
+    EXPECT_EQ(rate_from_solids, 0.25 + 18.0);
+    EXPECT_EQ(stored.coefficients[0], 1.0);
+  }
+  // The other solid is fixed: nothing is added by the fold.
+  SolidTermSet terms;
+  double rate_from_solids = 0.25;
+  ApplySolidTerm(hand.inputs, 0, 1.0, Axis::kX, {.x = 1.0, .y = 1.0, .z = 1.0}, 0.0, terms, rate_from_solids);
+  ApplySolidTerm(hand.inputs, 1, 1.0, Axis::kX, {.x = 1.0, .y = 1.0, .z = 1.0}, 0.0, terms, rate_from_solids);
+  EXPECT_EQ(ApplyFinalSolidTerms(hand.inputs, terms, rate_from_solids).solid_index, 0);
+  // Solid 1 (origin (1, 0, 0)) is free and not stored: arm (0, 1, 1), arm x e_x = (0, 1, -1), R = (1, 0, 0, 0, 1, -1),
+  // R . xi = 1 + 5 - 6 = 0.
+  EXPECT_EQ(rate_from_solids, 0.25);
+  SolidTermSet fixed_other;
+  rate_from_solids = 0.25;
+  ApplySolidTerm(hand.inputs, 1, 1.0, Axis::kX, {.x = 1.0, .y = 1.0, .z = 1.0}, 0.0, fixed_other, rate_from_solids);
+  ApplySolidTerm(hand.inputs, 0, 1.0, Axis::kX, {.x = 1.0, .y = 1.0, .z = 1.0}, 0.0, fixed_other, rate_from_solids);
+  const PointSolid stored_fixed = ApplyFinalSolidTerms(hand.inputs, fixed_other, rate_from_solids);
+  EXPECT_EQ(stored_fixed.solid_index, 0);
+}
+
+// A third distinct solid would be lost: the set says so, and a repeat of a held solid is not a third.
+TEST(ApplySolidTerm, ThirdDistinctSolid_MakesTheSetOverFull) {
+  const HandSolidTerms hand;
+  SolidTermSet terms;
+  double rate_from_solids = 0.0;
+  const Vec3 point = {.x = 1.0, .y = 1.0, .z = 1.0};
+  ApplySolidTerm(hand.inputs, 0, 1.0, Axis::kX, point, 0.0, terms, rate_from_solids);
+  ApplySolidTerm(hand.inputs, 1, 1.0, Axis::kY, point, 0.0, terms, rate_from_solids);
+  ApplySolidTerm(hand.inputs, 1, 1.0, Axis::kZ, point, 0.0, terms, rate_from_solids);
+  EXPECT_FALSE(terms.is_over_full);
+  ApplySolidTerm(hand.inputs, 2, 1.0, Axis::kX, point, 0.0, terms, rate_from_solids);
+  EXPECT_TRUE(terms.is_over_full);
+  EXPECT_EQ(terms.count, 2);
 }
 
 TEST(BuildRatePoints, LayerInterface_StickAtHalfWidth) {

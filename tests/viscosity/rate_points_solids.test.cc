@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -282,6 +283,92 @@ TEST(RatePointsSolids, FittedPointAtAMaterial_TakesTheNearestNearFaceOfEachAxis)
     EXPECT_NEAR(rate, 0.0, 1e-12);
   }
   EXPECT_GT(material_entry_count, 0);
+}
+
+// The torque arm of a free solid's coefficient runs from its origin to the point Q of the stick, not to the centre of
+// the face and not to the liquid face. The box is two cells wide, so Q is off the centre of its face and R has Omega
+// parts. Every edge point that stores the box has R . xi equal to the sum, over its derivatives that stick to the box,
+// of minus the stick coefficient times the box's velocity along the derivative's axis at Q (the contact solid's
+// ComputeSolidVelocity at the result's Q); the box turns about its own origin, so the arm is the only thing that gives
+// that velocity its turning part. At least one such point must have a nonzero Omega part.
+TEST(RatePointsSolids, TorqueArmOfTheWideBox_RunsFromTheOriginToTheStickPoint) {
+  const contact::Box box = {
+      .center = {.x = 0.5, .y = 0.5, .z = 0.5},
+      .axes = {.xx = 1.0, .xy = 0.0, .xz = 0.0, .yx = 0.0, .yy = 1.0, .yz = 0.0, .zx = 0.0, .zy = 0.0, .zz = 1.0},
+      .half_size = {.x = 0.125, .y = 0.125, .z = 0.125},
+  };
+  constexpr int kBoxSolidIndex = 1;  // The domain box is solid 0.
+  const Vec3 linear_velocity = {.x = 0.3, .y = -0.2, .z = 0.1};
+  const Vec3 angular_velocity = {.x = 0.3, .y = 0.5, .z = 0.8};
+  const std::array<double, 6> motion = {
+      linear_velocity.x,
+      linear_velocity.y,
+      linear_velocity.z,
+      angular_velocity.x,
+      angular_velocity.y,
+      angular_velocity.z,
+  };
+  std::unique_ptr<testing::RatePointFixture> fixture = testing::BuildRatePointFixture(
+      testing::LiquidBlockInAirSettings{.layout = testing::SceneLayout::kSameSize, .n = 8, .solids = {box}}
+  );
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_EQ(fixture->scene->solids.size(), 2U);
+  fixture->scene->free_solids = {
+      {
+          .mass = 1.0,
+          .inertia_at_start =
+              {.xx = 1.0, .xy = 0.0, .xz = 0.0, .yx = 0.0, .yy = 1.0, .yz = 0.0, .zx = 0.0, .zy = 0.0, .zz = 1.0},
+          .origin_at_start = box.center,
+          .solid_entry = static_cast<std::uint32_t>(kBoxSolidIndex),
+      },
+  };
+  fixture->scene->free_solid_motion_before_pressure.assign(motion.begin(), motion.end());
+  // The contact solid moves as the free solid does, so that ComputeSolidVelocity at Q is R . xi.
+  fixture->scene->solids[kBoxSolidIndex].motion = {
+      .linear_velocity = linear_velocity,
+      .angular_velocity = angular_velocity,
+  };
+  std::vector<double> cell_viscosity;
+  const EdgeShearInputs inputs = fixture->ToStepInputs(cell_viscosity);
+  const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
+  const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  int checked_point_count = 0;
+  int turning_point_count = 0;
+  for (std::uint32_t place = 0; place < cell_places; ++place) {
+    const grid::CellPlaceIndex cell{.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)
+        || !(fixture->geometry.cells->data()[place].filled_volume > 0.0)) {
+      continue;
+    }
+    for (int pair_number = 0; pair_number < 3; ++pair_number) {
+      const Axis first_axis = pair_number == 2 ? Axis::kY : Axis::kX;
+      const Axis second_axis = pair_number == 0 ? Axis::kY : Axis::kZ;
+      for (int corner = 0; corner < 4; ++corner) {
+        const EdgeShearPoint built = BuildEdgeShearPoint(inputs, cell, first_axis, second_axis, corner);
+        if (!built.is_made || built.solid.solid_index != kBoxSolidIndex) {
+          continue;
+        }
+        const EdgeFrame frame = FindEdgeFrame(inputs, cell, first_axis, second_axis, corner);
+        double expected = 0.0;
+        for (const Axis axis : {first_axis, second_axis}) {
+          const EdgeDerivativeResult result = ComputeEdgeDerivative(inputs, frame, axis);
+          if (result.solid_index == kBoxSolidIndex) {
+            expected += -result.coefficient * math::ComputeAlongAxis(result.velocity, axis);
+          }
+        }
+        double actual = 0.0;
+        for (int value = 0; value < kSolidCoefficientCount; ++value) {
+          actual += built.solid.coefficients[value] * motion[static_cast<std::size_t>(value)];
+        }
+        EXPECT_NEAR(actual, expected, 1e-12);
+        ++checked_point_count;
+        const double* stored = built.solid.coefficients;
+        turning_point_count += (stored[3] != 0.0 || stored[4] != 0.0 || stored[5] != 0.0) ? 1 : 0;
+      }
+    }
+  }
+  EXPECT_GT(checked_point_count, 0);
+  EXPECT_GT(turning_point_count, 0);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
