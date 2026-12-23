@@ -1,0 +1,23 @@
+docs/method-paper/fluidity-method.typ
+  s_3c9d154010e85d::t_8895b78701a565 5851-5852
+src/fluidity/viscosity/viscous_push.h
+  s_3c9d154010e85d::t_d13bb10d3f57d4 14-17
+tests/viscosity/solve_viscosity_and_pressure.push.test.cc
+  s_3c9d154010e85d::t_4f00829f747901 27,184-221,224-230,272-291
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "99552c475be036ba0cf72de9186268d1a71067f3",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
