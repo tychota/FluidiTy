@@ -266,8 +266,10 @@ TEST(RatePointsSolids, MaterialLayerOnTheFineSideOfASizeChange_FailsTooFewNearby
     if (centre_z == 0.625) {
       ++coarse_cell_count;
       EXPECT_LT(solid_point.material_points[0].entry, 0);
+      EXPECT_LT(solid_point.material_points[1].entry, 0);
       EXPECT_GE(solid_point.material_points[2].entry, 0);
       EXPECT_EQ(fit_errors[0], ViscosityError::kTooFewNearbyFaces);
+      EXPECT_EQ(fit_errors[1], ViscosityError::kTooFewNearbyFaces);
     } else {
       ++fine_cell_count;
       EXPECT_EQ(centre_z, 0.4375);

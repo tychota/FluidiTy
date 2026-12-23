@@ -443,21 +443,32 @@ TEST(ApplyFinalSolidTerms, TwoFreeSolids_StoreTheLowerAndFoldTheOtherAtItsMotion
     EXPECT_EQ(rate_from_solids, 0.25 + 18.0);
     EXPECT_EQ(stored.coefficients[0], 1.0);
   }
-  // The other solid is fixed: nothing is added by the fold.
-  SolidTermSet terms;
-  double rate_from_solids = 0.25;
-  ApplySolidTerm(hand.inputs, 0, 1.0, Axis::kX, {.x = 1.0, .y = 1.0, .z = 1.0}, 0.0, terms, rate_from_solids);
-  ApplySolidTerm(hand.inputs, 1, 1.0, Axis::kX, {.x = 1.0, .y = 1.0, .z = 1.0}, 0.0, terms, rate_from_solids);
-  EXPECT_EQ(ApplyFinalSolidTerms(hand.inputs, terms, rate_from_solids).solid_index, 0);
-  // Solid 1 (origin (1, 0, 0)) is free and not stored: arm (0, 1, 1), arm x e_x = (0, 1, -1), R = (1, 0, 0, 0, 1, -1),
-  // R . xi = 1 + 5 - 6 = 0.
-  EXPECT_EQ(rate_from_solids, 0.25);
-  SolidTermSet fixed_other;
-  rate_from_solids = 0.25;
-  ApplySolidTerm(hand.inputs, 1, 1.0, Axis::kX, {.x = 1.0, .y = 1.0, .z = 1.0}, 0.0, fixed_other, rate_from_solids);
-  ApplySolidTerm(hand.inputs, 0, 1.0, Axis::kX, {.x = 1.0, .y = 1.0, .z = 1.0}, 0.0, fixed_other, rate_from_solids);
-  const PointSolid stored_fixed = ApplyFinalSolidTerms(hand.inputs, fixed_other, rate_from_solids);
-  EXPECT_EQ(stored_fixed.solid_index, 0);
+  // The stored solid is the fixed solid 0, the lowest index, and the free solid 1 is the one the fold adds, in either
+  // order of arrival. Solid 1 (origin (1, 0, 0)), Q = (1, 2, 1), axis x: arm (0, 2, 1), arm x e_x = (0, 1, -2), so R =
+  // (1, 0, 0, 0, 1, -2) and R . xi = 1 + 5 - 12 = -6, which is not 0: a fold that ran only for a free stored solid
+  // would leave rate_from_solids at 0.25.
+  for (const bool is_fixed_first : {true, false}) {
+    SolidTermSet fixed_stored;
+    double rate_from_solids_beside_fixed = 0.25;
+    const std::array<int, 2> order = is_fixed_first ? std::array<int, 2>{0, 1} : std::array<int, 2>{1, 0};
+    for (const int solid_index : order) {
+      ApplySolidTerm(
+          hand.inputs,
+          solid_index,
+          1.0,
+          Axis::kX,
+          {.x = 1.0, .y = 2.0, .z = 1.0},
+          0.0,
+          fixed_stored,
+          rate_from_solids_beside_fixed
+      );
+    }
+    ASSERT_EQ(fixed_stored.count, 2);
+    EXPECT_EQ(rate_from_solids_beside_fixed, 0.25);
+    const PointSolid stored_fixed = ApplyFinalSolidTerms(hand.inputs, fixed_stored, rate_from_solids_beside_fixed);
+    EXPECT_EQ(stored_fixed.solid_index, 0);
+    EXPECT_EQ(rate_from_solids_beside_fixed, 0.25 - 6.0);
+  }
 }
 
 // A third distinct solid would be lost: the set says so, and a repeat of a held solid is not a third.
