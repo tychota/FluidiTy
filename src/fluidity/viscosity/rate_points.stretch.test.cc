@@ -587,6 +587,14 @@ FreeSolidForViscousSolve BuildFreeSolid(std::uint32_t solid_entry) {
   };
 }
 
+// Builds the rate points of `fixture` for `inputs` and gives the failure of the call: kBadInput's magnitude is the
+// offending number the failure carries. Expects the call to fail.
+ViscosityFailure FindBuildFailure(const Fixture& fixture, const RatePointInputs& inputs) {
+  const std::expected<void, ViscosityFailure> built = BuildRatePoints(inputs, fixture.buffers());
+  EXPECT_FALSE(built.has_value());
+  return built.has_value() ? ViscosityFailure{} : built.error();
+}
+
 // Builds the rate points of `fixture` for `inputs` and gives the error of the call, kNone when it succeeds.
 ViscosityError FindBuildError(const Fixture& fixture, const RatePointInputs& inputs) {
   const std::expected<void, ViscosityFailure> built = BuildRatePoints(inputs, fixture.buffers());
@@ -671,20 +679,31 @@ TEST(BuildRatePoints, FreeSolidMotionWrongSize_IsBadInput) {
   inputs.free_solids = free_solids;
   inputs.free_solid_motion_before_pressure = std::span<const double>(motion).first(6);
   EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kNone);
+  // The failure's magnitude is the size of the motion that was given.
   inputs.free_solid_motion_before_pressure = std::span<const double>(motion).first(5);
-  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  ViscosityFailure failure = FindBuildFailure(*fixture, inputs);
+  EXPECT_EQ(failure.error, ViscosityError::kBadInput);
+  EXPECT_EQ(failure.magnitude, 5.0);
   inputs.free_solid_motion_before_pressure = motion;
-  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  failure = FindBuildFailure(*fixture, inputs);
+  EXPECT_EQ(failure.error, ViscosityError::kBadInput);
+  EXPECT_EQ(failure.magnitude, 7.0);
   inputs.free_solid_motion_before_pressure = {};
-  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  failure = FindBuildFailure(*fixture, inputs);
+  EXPECT_EQ(failure.error, ViscosityError::kBadInput);
+  EXPECT_EQ(failure.magnitude, 0.0);
   // Motion without a free solid.
   inputs.free_solids = {};
   inputs.free_solid_motion_before_pressure = std::span<const double>(motion).first(6);
-  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
-  // A motion that is not finite.
+  failure = FindBuildFailure(*fixture, inputs);
+  EXPECT_EQ(failure.error, ViscosityError::kBadInput);
+  EXPECT_EQ(failure.magnitude, 6.0);
+  // A motion that is not finite: the magnitude is that value.
   inputs.free_solids = free_solids;
-  motion[3] = std::numeric_limits<double>::quiet_NaN();
-  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  motion[3] = std::numeric_limits<double>::infinity();
+  failure = FindBuildFailure(*fixture, inputs);
+  EXPECT_EQ(failure.error, ViscosityError::kBadInput);
+  EXPECT_EQ(failure.magnitude, std::numeric_limits<double>::infinity());
   EXPECT_EQ(fixture->buffers().rate_point_step_try(), 0U);
 }
 
@@ -742,14 +761,19 @@ TEST(BuildRatePoints, FreeSolidOfBadValues_IsBadInput) {
   RatePointInputs inputs = fixture->inputs();
   inputs.free_solid_motion_before_pressure = still;
   // A solid_entry that is no solid.
-  const std::array<FreeSolidForViscousSolve, 1> beyond_solids = {BuildFreeSolid(1)};
+  // The failure's magnitude is the solid_entry.
+  const std::array<FreeSolidForViscousSolve, 1> beyond_solids = {BuildFreeSolid(5)};
   inputs.free_solids = beyond_solids;
-  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
-  // A mass that is not above 0.
+  ViscosityFailure failure = FindBuildFailure(*fixture, inputs);
+  EXPECT_EQ(failure.error, ViscosityError::kBadInput);
+  EXPECT_EQ(failure.magnitude, 5.0);
+  // A mass that is not above 0: the magnitude is the mass.
   std::array<FreeSolidForViscousSolve, 1> massless = {BuildFreeSolid(0)};
-  massless[0].mass = 0.0;
+  massless[0].mass = -2.0;
   inputs.free_solids = massless;
-  EXPECT_EQ(FindBuildError(*fixture, inputs), ViscosityError::kBadInput);
+  failure = FindBuildFailure(*fixture, inputs);
+  EXPECT_EQ(failure.error, ViscosityError::kBadInput);
+  EXPECT_EQ(failure.magnitude, -2.0);
   // The same solid with a valid mass is accepted.
   const std::array<FreeSolidForViscousSolve, 1> valid = {BuildFreeSolid(0)};
   inputs.free_solids = valid;

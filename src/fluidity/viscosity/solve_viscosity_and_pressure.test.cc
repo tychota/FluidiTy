@@ -265,21 +265,30 @@ TEST(SolveViscosityAndPressure, SolidRecordsInTheRatePointInputs_AreBadInput) {
       .velocity_before_pressure = 0.0,
       .blocking_face_index = kNoBlockingFace,
   };
+  // The channel's solid at entry 1 sticks (slip length 0), as a free solid must; entry 0 slips freely.
   const FreeSolidForViscousSolve free_solid = {
       .mass = 1.0,
       .inertia_at_start = {.xx = 1, .xy = 0, .xz = 0, .yx = 0, .yy = 1, .yz = 0, .zx = 0, .zy = 0, .zz = 1},
       .origin_at_start = {.x = 0, .y = 0, .z = 0},
-      .solid_entry = 0,
+      .solid_entry = 1,
   };
   const std::array<ViscousMaterialFace, 1> one_material_face = {material_face};
   const std::array<FreeSolidForViscousSolve, 1> one_free_solid = {free_solid};
   const std::array<double, 6> one_motion{};
-  // Each of the three spans alone is enough.
-  for (int held = 0; held < 3; ++held) {
+  // Case 0: material faces, which BuildRatePoints accepts alone. Case 1: one free solid with its 6 motion values and
+  // no material face, which BuildRatePoints accepts, so only the joint solve's own check rejects it. The motion's size
+  // is tied to the free solid count (BuildRatePoints rejects a free solid without its motion and motion without a free
+  // solid), so no input BuildRatePoints accepts holds one of those two terms without the other: dropping either term
+  // alone cannot be told from the full check, and case 1 fails only when both are dropped. Cases 2 and 3 are the
+  // halves of the pair, which stay kBadInput whichever check fires.
+  for (int held = 0; held < 4; ++held) {
     ViscosityInputs inputs = run->fixture->ToViscosityInputs();
     if (held == 0) {
       inputs.rate_point_inputs.material_faces = one_material_face;
     } else if (held == 1) {
+      inputs.rate_point_inputs.free_solids = one_free_solid;
+      inputs.rate_point_inputs.free_solid_motion_before_pressure = one_motion;
+    } else if (held == 2) {
       inputs.rate_point_inputs.free_solids = one_free_solid;
     } else {
       inputs.rate_point_inputs.free_solid_motion_before_pressure = one_motion;
