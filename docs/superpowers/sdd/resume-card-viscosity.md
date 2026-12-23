@@ -63,6 +63,11 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
 - N4 (Task 27): a material surface on a size change from the fine side fails kTooFewNearbyFaces (pinned as an
   unsupported layout, rate_points.h). Options: wider fit window at a size change, a neighbour's face, or the
   edge-style stick at h/2.
+- Task 31 (Ruling 112): the dragged-layer test's design size (4 cells along x) misses its 2% at the free-slip x
+  ends with half-weight edge points (4.47%, ends 8.3% low); it runs at 16 cells. The same end effect appears in
+  Tasks 23 and 30; Ruling 113 applies it to Task 32. Owner: accept the size, or change the scenes' ends.
+- Task 30 (C1): a rate point stores the lowest-index solid with a nonzero coefficient (a +infinity side is read
+  by no point); a Plan decision outside the touch list, in a shared header.
 
 ## Rules that are easy to get wrong
 
@@ -179,3 +184,8 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   (origin/rebuild c4f976ff). CUDA checks to 18 pass. Task 28 (velocity solve with solids) implementer running,
   BASE 0e10a1c8; first commit Task 27 N2 + N7. Fix agents must compile viscosity/ with clang -Wshadow-all (the
   container GCC fails lambda shadowing; check 16). Carry file: Tasks 29, 34, 35, 38. Rulings to 104.
+- 2026-12-23 (session 3, handover 13): Tasks 0-31 complete (28: 330ba262; 29: 23443120; 30: 99552c47 after 1
+  fix round; 31: 13b741af after 1 fix round). HEAD 13b741af, LOCAL, NOT PUSHED (origin/rebuild c4f976ff). CUDA
+  checks to 21 pass (21 is the group check of Tasks 26-30). Task 32 (solids in syrup, force on solids) implementer
+  running, BASE 13b741af; first commit Task 31 minors. Carry file: Tasks 34, 35, 38. As-built lines grow in the
+  ledger (C1 storing rule, M11 unpinnable, decay test stop rules). Rulings to 113.
