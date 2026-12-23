@@ -14,21 +14,30 @@
 //   (scaled rate + sqrt(step duration x weight) x rate_from_solids)^2 / step duration, which needs no division by a
 //   scale that can be 0. One cell block adds the powers of its points in the order of the points, one running sum, to
 //   one partial; math::TreeSum over the partials in block order gives the total.
-//   Example: a point with one stored coefficient 2 on a face of velocity 3 has scaled rate 6; with step duration 0.5
-//   and weight 8 its scale is 2, and with rate_from_solids 1 its power is (6 + 2)^2 / 0.5 = 128 = 8 x (3 + 1)^2.
-//   Precision: the products and sums are rounded one by one (no fused multiply-add), so the order is part of the
-//   result.
+//   The near material faces and the free solids are two more kinds of unknown. A near material face gets its face
+//   mass times its velocity, then the terms of its uses, as any face does. A free solid gets, for each matrix row of
+//   its momentum, its 6 x 6 mass block times its motion (one running sum over the columns), plus the terms of the
+//   rate points that store it: for each cell block the sum, over its members in ascending point order, of the stored
+//   coefficient of that matrix row times the point's scaled rate (one running sum from +0.0), then math::TreeSum over
+//   the blocks in block order, so a GPU thread for each block adds the same numbers as the CPU. Example: a point with
+//   one stored coefficient 2 on a face of velocity 3 has scaled rate 6; with step duration 0.5 and weight 8 its scale
+//   is 2, and with rate_from_solids 1 its power is (6 + 2)^2 / 0.5 = 128 = 8 x (3 + 1)^2. Precision: the products and
+//   sums are rounded one by one (no fused multiply-add), so the order is part of the result.
 //
 // Words:
 //   scaled rate   the sum of stored coefficient x face velocity of one rate point: sqrt(step duration x weight) times
 //                 the plain rate, without rate_from_solids
 //   given face    a face whose inertia is 0: it is not solved, and its momentum is 0
-// Owns:    kPassPointRates, kPassFaceMomentum, kPassPowerBlocks, ComputeScaledPointRate, ComputeMomentumOfFace,
+// Owns:    kPassPointRates, kPassFaceMomentum, kPassMaterialFaceMomentum, kPassFreeSolidMomentum,
+//          kPassPowerBlocks, ComputeFreeSolidBlockPartial, ComputeFreeSolidMomentum,
+//          ComputeMaterialFaceMomentumFailureKey, ComputeFreeSolidMomentumFailureKey,
+//          ComputeScaledPointRate, ComputeMomentumOfFace,
 //          ComputePowerOfPoint, ComputePowerOfBlock, FindBlockOfPoint, ViscosityPassCall, ApplyPointRateAt,
 //          ApplyFaceMomentumAt, ApplyPowerPartialAt, ComputePointRateFailureKey, ComputeFaceMomentumFailureKey,
 //          BuildPointNotFiniteFailure, BuildFaceNotFiniteFailure, FindPassFailureOfKey, PointSolidInputs,
 //          FindPointSolidInputs
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::Sqrt and math::IsFinite (base/scalar_math.h),
+//          math::TreeSumOf (base/tree_sum.h),
 //          ToCellCoord, ToCellPlaceIndex (grid/grid_ids.h), DeformationRatePoint, FaceCoefficient, RatePointUse
 //          (viscosity/deformation_rate.h), ViscosityFailure (viscosity/viscosity_error.h), ToViscosityFailureKey
 //          (viscosity/viscosity_status_record.h)
@@ -42,6 +51,7 @@
 
 #include "fluidity/base/cpu_and_gpu.h"
 #include "fluidity/base/scalar_math.h"
+#include "fluidity/base/tree_sum.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/viscosity_error.h"
@@ -49,11 +59,14 @@
 
 namespace fluidity::viscosity {
 
-// The pass numbers of the failure order: a failure of the point pass comes before one of the face pass, which comes
-// before one of the power lost.
+// The pass numbers of the failure order: a failure of the point pass comes before one of the face pass, then one of
+// the material face pass, one of the free solid pass and, in its own call, one of the power lost. A failure key is
+// (pass, item): the item of a material face is its index, the item of a free solid is its index and its matrix row.
 inline constexpr std::uint32_t kPassPointRates = 1;
 inline constexpr std::uint32_t kPassFaceMomentum = 2;
-inline constexpr std::uint32_t kPassPowerBlocks = 3;
+inline constexpr std::uint32_t kPassMaterialFaceMomentum = 3;
+inline constexpr std::uint32_t kPassFreeSolidMomentum = 4;
+inline constexpr std::uint32_t kPassPowerBlocks = 5;
 
 // What a rate point reads besides the velocity of the liquid faces: the velocities of the material faces its entries
 // of kFirstMaterialUnknown and above name, and the motion of the free solid it stores. The default value means none.
@@ -257,6 +270,61 @@ FLUIDITY_CPU_AND_GPU inline bool ApplyFaceMomentumAt(const ViscosityPassCall& ca
   return math::IsFinite(face_momentum);
 }
 
+// Computes the part of matrix row `matrix_row` of free solid `free_solid`'s momentum that the rate points of cell block
+// `block` give: the sum, over the points of the block that store the solid, in ascending point order, of the stored
+// coefficient of that matrix row times the point's scaled rate, one running sum from +0.0. A block with no such point
+// gives +0.0.
+//
+// Units: N s for matrix rows 0 to 2 and N m s for matrix rows 3 to 5, as the momentum of a free solid.
+// Requires: call.free_solid_entries, solid_index_of_point, solid_point_coefficients, point_rate and
+//   first_point_of_block are set, point_rate holds what the point pass wrote; `matrix_row` is below 6. Nothing is
+//   written.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the free solid and the block are different indexes that the call sites name.
+FLUIDITY_CPU_AND_GPU inline double ComputeFreeSolidBlockPartial(
+    const ViscosityPassCall& call,
+    std::uint32_t free_solid,
+    std::uint32_t block,
+    int matrix_row
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  const std::int32_t solid_entry = call.free_solid_entries[free_solid];
+  double block_partial = 0.0;
+  for (std::uint32_t point = call.first_point_of_block[block]; point < call.first_point_of_block[block + 1]; ++point) {
+    if (call.solid_index_of_point[point] == solid_entry) {
+      block_partial += call.solid_point_coefficients[(std::uint64_t{point} * 6U) + static_cast<unsigned>(matrix_row)]
+          * call.point_rate[point];
+    }
+  }
+  return block_partial;
+}
+
+// Computes matrix row `matrix_row` of the momentum of free solid `free_solid`: its 6 x 6 mass block's matrix row times
+// its motion (one running sum over the columns from +0.0), plus math::TreeSum over the cell blocks, in block order, of
+// ComputeFreeSolidBlockPartial.
+//
+// Example: a solid at rest with one point in each of four blocks that stores it, coefficient 1 on the matrix row, point
+// rates
+//   1e16, 1, -1e16 and 1: the partials are those four numbers and the tree gives 0.0, where a running sum in point
+//   order gives 1.0.
+// Requires: as ComputeFreeSolidBlockPartial, and call.free_solid_blocks and call.free_solid_motion set; `free_solid`
+//   is below call.free_solid_count. Nothing is written.
+FLUIDITY_CPU_AND_GPU inline double
+ComputeFreeSolidMomentum(const ViscosityPassCall& call, std::uint32_t free_solid, int matrix_row) {
+  const std::uint64_t mass_row_start =
+      (std::uint64_t{free_solid} * 36U) + (std::uint64_t{6} * static_cast<std::uint64_t>(matrix_row));
+  const double* mass_row = call.free_solid_blocks + mass_row_start;
+  const double* motion = call.free_solid_motion + (std::uint64_t{free_solid} * 6U);
+  double mass_part = 0.0;
+  for (int column = 0; column < 6; ++column) {
+    mass_part += mass_row[column] * motion[column];
+  }
+  const double point_part = math::TreeSumOf(call.block_count, [&call, free_solid, matrix_row](std::size_t block) {
+    return ComputeFreeSolidBlockPartial(call, free_solid, static_cast<std::uint32_t>(block), matrix_row);
+  });
+  return mass_part + point_part;
+}
+
 // Writes the power partial of cell block `block` to call.block_power: ComputePowerOfBlock over the block's points.
 FLUIDITY_CPU_AND_GPU inline void ApplyPowerPartialAt(const ViscosityPassCall& call, std::uint32_t block) {
   // The same sum as ComputePowerOfBlock, with the material face and free solid terms of each point.
@@ -277,6 +345,21 @@ FLUIDITY_CPU_AND_GPU inline std::uint64_t ComputePointRateFailureKey(std::uint32
 // The failure key of the momentum of face place `face_place`: the pass kPassFaceMomentum and the face place.
 FLUIDITY_CPU_AND_GPU inline std::uint64_t ComputeFaceMomentumFailureKey(std::uint32_t face_place) {
   return ToViscosityFailureKey(kPassFaceMomentum, face_place, 0, 1);
+}
+
+// The failure key of the momentum of material face `material_face`: the pass kPassMaterialFaceMomentum and its index.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ComputeMaterialFaceMomentumFailureKey(std::uint32_t material_face) {
+  return ToViscosityFailureKey(kPassMaterialFaceMomentum, material_face, 0, 1);
+}
+
+// The failure key of matrix row `matrix_row` (below 6) of the momentum of free solid `free_solid`: the pass
+// kPassFreeSolidMomentum, the free solid and the matrix row, so the smallest key is the first free solid, then its
+// first matrix row. NOLINTBEGIN(bugprone-easily-swappable-parameters) clang-tidy: the free solid and the matrix row are
+// different indexes that the call sites name.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t
+ComputeFreeSolidMomentumFailureKey(std::uint32_t free_solid, std::uint32_t matrix_row) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  return ToViscosityFailureKey(kPassFreeSolidMomentum, free_solid, matrix_row, 6);
 }
 
 // The failure of rate point `point_index` whose scaled rate `rate` is not finite: kNotFinite at the point's cell place,

@@ -11,7 +11,6 @@
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
-#include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/failure_mapping.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
@@ -303,9 +302,10 @@ std::expected<void, ViscosityFailure> ComputeScaledPointRates(
 
 namespace {
 
-// The face pass of the material faces (step 3 of ComputeMomentumFromVelocity): face mass x w plus, over the uses of the
-// face's unknown in the list by face in rate point order, the stored coefficient times the point's scaled rate, one
-// running sum. Gives the failure of the first momentum that is not finite, else none.
+// The face pass of the material faces (step 3 of ComputeMomentumFromVelocity): ComputeMomentumOfFace with the face's
+// mass over the uses of its unknown in the list by face, in rate point order, one running sum. Gives the failure of the
+// first momentum that is not finite (the smallest ComputeMaterialFaceMomentumFailureKey: the lowest face index), else
+// none.
 ViscosityFailure ApplyMaterialFaceMomentum(
     const ViscosityBuffers& buffers,
     const ViscosityPassCall& call,
@@ -318,11 +318,13 @@ ViscosityFailure ApplyMaterialFaceMomentum(
     const std::uint32_t unknown = call.face_place_count + static_cast<std::uint32_t>(face);
     const std::uint32_t first_use = call.first_use_of_face[unknown];
     const std::uint32_t use_count = call.first_use_of_face[unknown + 1] - first_use;
-    double momentum = face_mass * call.material_face_velocity[face];
-    for (std::uint32_t use = 0; use < use_count; ++use) {
-      const RatePointUse& point_use = call.point_uses[first_use + use];
-      momentum += point_use.coefficient * call.point_rate[point_use.point_index];
-    }
+    const double momentum = ComputeMomentumOfFace(
+        face_mass,
+        call.material_face_velocity[face],
+        call.point_uses + first_use,
+        use_count,
+        call.point_rate
+    );
     material_face_momentum.data()[face] = momentum;
     if (!math::IsFinite(momentum)) {
       ViscosityFailure failure = BuildFailure(ViscosityError::kNotFinite);
@@ -334,40 +336,18 @@ ViscosityFailure ApplyMaterialFaceMomentum(
   return {};
 }
 
-// The face pass of the free solids: for each, its 6 x 6 mass block by matrix row times its motion, then the stored R of
-// each rate point that stores it times that point's scaled rate, the points in point order, one running sum for each of
-// the six matrix rows. A point that stores a fixed or driven solid is not a term. Gives the failure of the first
-// momentum that is not finite, else none.
+// The face pass of the free solids: ComputeFreeSolidMomentum for each matrix row of each free solid, the free solids in
+// order and the matrix rows ascending (so the first momentum that is not finite is the one of the smallest
+// ComputeFreeSolidMomentumFailureKey). Gives that failure, its magnitude the momentum (a free solid has no place to
+// name), else none.
 ViscosityFailure ApplyFreeSolidMomentum(
     const ViscosityBuffers& buffers,
     const ViscosityPassCall& call,
     Buffer<double>& free_solid_momentum
 ) {
-  const ViscosityArrays& arrays = buffers.arrays();
   for (std::int32_t free_solid = 0; free_solid < buffers.free_solid_count(); ++free_solid) {
-    const double* block =
-        arrays.free_solid_blocks.data() + (static_cast<std::size_t>(free_solid) * kFreeSolidBlockLength);
-    const double* motion = call.free_solid_motion + (static_cast<std::size_t>(free_solid) * 6);
-    const std::int32_t solid_entry = call.free_solid_entries[free_solid];
-    std::array<double, 6> momentum{};
     for (int matrix_row = 0; matrix_row < 6; ++matrix_row) {
-      double sum = 0.0;
-      for (int column = 0; column < 6; ++column) {
-        sum += block[(6 * matrix_row) + column] * motion[column];
-      }
-      momentum[static_cast<std::size_t>(matrix_row)] = sum;
-    }
-    for (std::uint32_t point = 0; point < call.point_count; ++point) {
-      if (call.solid_index_of_point[point] != solid_entry) {
-        continue;
-      }
-      const double* solid_coefficients = call.solid_point_coefficients + (std::size_t{point} * 6);
-      for (int matrix_row = 0; matrix_row < 6; ++matrix_row) {
-        momentum[static_cast<std::size_t>(matrix_row)] += solid_coefficients[matrix_row] * call.point_rate[point];
-      }
-    }
-    for (int matrix_row = 0; matrix_row < 6; ++matrix_row) {
-      const double value = momentum[static_cast<std::size_t>(matrix_row)];
+      const double value = ComputeFreeSolidMomentum(call, static_cast<std::uint32_t>(free_solid), matrix_row);
       free_solid_momentum.data()[(static_cast<std::size_t>(free_solid) * 6) + static_cast<std::size_t>(matrix_row)] =
           value;
       if (!math::IsFinite(value)) {

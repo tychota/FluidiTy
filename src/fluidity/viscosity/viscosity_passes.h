@@ -21,8 +21,9 @@
 //   then the point pass adds, after the coefficients on the liquid faces, the coefficients on the near faces'
 //   velocities (the entries of kFirstMaterialUnknown and above) and, for a point that stores a free solid, the six
 //   stored coefficients R times that solid's motion; the face pass also gives each near face its face mass times its
-//   velocity plus its terms, and each free solid its 6 x 6 mass block times its motion plus the stored R of its points
-//   times their scaled rates, the points in point order.
+//   velocity plus its terms, and each free solid, for each matrix row, its 6 x 6 mass block row times its motion plus
+//   the stored R of its points times their scaled rates: one partial for each cell block (its members in point order),
+//   then math::TreeSum over the blocks in block order.
 //
 // Words:
 //   scaled rate   the sum of stored coefficient x face velocity of one rate point, sqrt(step duration x weight) times
@@ -94,7 +95,11 @@ std::expected<void, ViscosityFailure> ComputeScaledPointRates(
 //   rate point order, stored coefficient x the point's scaled rate, one running sum. A face place that is no face piece
 //   has face inertia 0 and so gets 0. A momentum that is not finite fails.
 // Units: kg m/s for a velocity in m/s and a face inertia in kg.
-// Order: one sum per face, in the order of the list by face. No sum across faces.
+// Order: one sum per face, in the order of the list by face. No sum across faces. A free solid's matrix row: the mass
+// block
+//   matrix row times the motion, one running sum over the columns, plus math::TreeSum over the cell blocks, in block
+//   order, of the block's partial (the stored coefficient of the matrix row times the scaled rate of each member point,
+//   ascending, one running sum from +0.0).
 // Requires: as ComputeScaledPointRates; `momentum` is on the buffers' processor, bound to the same grid, and is not
 //   `velocity`; the buffers' face_inertia is bound to that grid too and holds the inertia the rate points were built
 //   with (a face that BuildRatePoints solved must not read 0 there: its momentum would be 0 while its coefficients
@@ -111,7 +116,10 @@ std::expected<void, ViscosityFailure> ComputeScaledPointRates(
 //        kWrongGridVersion  `velocity`, `momentum` or the buffers' face_inertia is not bound to the grid version and
 //                           block count of the rate points
 //        kNotFinite         a rate (cell_index the point's cell, magnitude the rate) or a momentum (face_piece_index
-//                           the face, magnitude the momentum) is not finite; a rate comes first
+//                           the face, magnitude the momentum) is not finite; the first in this order: the rates, the
+//                           face places, the material faces (face_piece_index its place), then the free solids by
+//                           index and matrix row (a free solid's failure names no place: its magnitude is the
+//                           momentum)
 //        kInternalFault     on the GPU the status record holds a key that no item gives (a fault of FluidiTy)
 //        On failure `momentum` and point_rate hold unspecified values; nothing else changes. The failure is the one the
 //        CPU finds first: the first rate in point order, else the first momentum in face place order.

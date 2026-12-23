@@ -32,6 +32,7 @@
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_pass_steps.h"
+#include "fluidity/viscosity/viscosity_status_record.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -713,6 +714,113 @@ TEST(ComputePowerLostToViscosity, EmptySpansWithRecords_ReadTheValuesBeforePress
   ViscosityArrays& arrays = buffers_in_use.arrays();
   std::fill_n(arrays.free_solid_vectors.data(), arrays.free_solid_vectors.size(), 7.0);
   EXPECT_EQ(from_buffers, find_power({}, {}));
+}
+
+// The hand-made call of the two free solid tests: four cell blocks of one rate point each, point p in block p. Free
+// solid 0 is solid 9 and free solid 1 is solid 4; the points store 4, 9, 4 and 9, so free solid 0 owns points 1 and 3
+// and free solid 1 owns points 0 and 2. Every point's six stored coefficients R are 1, 2, ..., 6 plus its index. The
+// scaled rates are 1e16, 1, -1e16 and 1: a tree adds (1e16 + 1) + (-1e16 + 1) = 0, a running sum 1.
+struct FreeSolidCall {
+  std::array<std::uint32_t, 5> first_point_of_block = {0, 1, 2, 3, 4};
+  std::array<std::int32_t, 4> solid_index_of_point = {4, 9, 4, 9};
+  std::array<double, 24> solid_point_coefficients{};
+  std::array<double, 4> point_rate = {1.0e16, 1.0, -1.0e16, 1.0};
+  std::array<std::int32_t, 2> free_solid_entries = {9, 4};
+  std::array<double, 72> free_solid_blocks{};
+  std::array<double, 12> free_solid_motion{};
+
+  FreeSolidCall() {
+    for (std::size_t point = 0; point < 4; ++point) {
+      for (std::size_t value = 0; value < 6; ++value) {
+        solid_point_coefficients[(6 * point) + value] = static_cast<double>(value + 1 + point);
+      }
+    }
+    // Mass blocks that are not symmetric, so that a matrix row is not taken for a column: entry (r, c) of free solid s
+    // is 100 s + 10 r + c.
+    for (std::size_t solid = 0; solid < 2; ++solid) {
+      for (std::size_t block_row = 0; block_row < 6; ++block_row) {
+        for (std::size_t column = 0; column < 6; ++column) {
+          free_solid_blocks[(36 * solid) + (6 * block_row) + column] =
+              static_cast<double>((100 * solid) + (10 * block_row) + column);
+        }
+      }
+    }
+    for (std::size_t value = 0; value < 12; ++value) {
+      free_solid_motion[value] = 0.5 * static_cast<double>(value + 1);
+    }
+  }
+
+  [[nodiscard]] ViscosityPassCall ToCall() const {
+    ViscosityPassCall call;
+    call.first_point_of_block = first_point_of_block.data();
+    call.solid_index_of_point = solid_index_of_point.data();
+    call.solid_point_coefficients = solid_point_coefficients.data();
+    call.point_rate = const_cast<double*>(point_rate.data());  // NOLINT(cppcoreguidelines-pro-type-const-cast)
+    call.free_solid_entries = free_solid_entries.data();
+    call.free_solid_blocks = free_solid_blocks.data();
+    call.free_solid_motion = free_solid_motion.data();
+    call.free_solid_count = 2;
+    call.point_count = 4;
+    call.block_count = 4;
+    return call;
+  }
+};
+
+// The free solid's momentum is its mass block matrix row times its motion, plus one partial for each cell block, then
+// the tree over the blocks: not one running sum over the points. Each matrix row, each solid: the matrix rows of the
+// block are not the columns (the blocks are not symmetric), and the coefficients are those of the matrix row.
+TEST(ComputeFreeSolidMomentum, PartialsPerBlockThenTree_NotOneRunningSumOverThePoints) {
+  const FreeSolidCall hand;
+  const ViscosityPassCall call = hand.ToCall();
+  for (std::uint32_t free_solid = 0; free_solid < 2; ++free_solid) {
+    // The members of the solid, by block: free solid 0 owns points 1 and 3, free solid 1 owns 0 and 2.
+    const std::size_t solid_start = std::size_t{36} * free_solid;
+    const std::size_t motion_start = std::size_t{6} * free_solid;
+    const std::array<std::size_t, 2> members =
+        free_solid == 0 ? std::array<std::size_t, 2>{1, 3} : std::array<std::size_t, 2>{0, 2};
+    for (int matrix_row = 0; matrix_row < 6; ++matrix_row) {
+      double mass_part = 0.0;
+      for (int column = 0; column < 6; ++column) {
+        mass_part += hand.free_solid_blocks[solid_start + static_cast<std::size_t>((6 * matrix_row) + column)]
+            * hand.free_solid_motion[motion_start + static_cast<std::size_t>(column)];
+      }
+      // The four block partials (a block without a member gives +0.0), added in the tree's pairs.
+      std::array<double, 4> partials = {0.0, 0.0, 0.0, 0.0};
+      for (const std::size_t point : members) {
+        partials[point] =
+            hand.solid_point_coefficients[(6 * point) + static_cast<std::size_t>(matrix_row)] * hand.point_rate[point];
+      }
+      const double expected = mass_part + ((partials[0] + partials[1]) + (partials[2] + partials[3]));
+      EXPECT_EQ(ComputeFreeSolidMomentum(call, free_solid, matrix_row), expected)
+          << "free solid " << free_solid << " matrix row " << matrix_row;
+    }
+  }
+  // One solid that owns all four points, every coefficient 1 and a block of zeros: the tree adds (1e16 + 1) + (-1e16 +
+  // 1) = 0, where one running sum over the points in order gives 1.
+  FreeSolidCall all_four;
+  all_four.solid_index_of_point = {9, 9, 9, 9};
+  all_four.free_solid_blocks.fill(0.0);
+  all_four.solid_point_coefficients.fill(1.0);
+  const ViscosityPassCall all_call = all_four.ToCall();
+  EXPECT_EQ(ComputeFreeSolidMomentum(all_call, 0, 0), 0.0);
+  const double running = (((0.0 + 1.0e16) + 1.0) + -1.0e16) + 1.0;
+  EXPECT_EQ(running, 1.0);
+}
+
+// The failure keys order the passes, and inside the free solid pass by free solid, then matrix row.
+TEST(ViscosityPassKeys, PointFaceMaterialFaceFreeSolid_AreInThePassOrderAndTheItemOrder) {
+  const std::uint64_t last_point = ComputePointRateFailureKey(1000000);
+  const std::uint64_t first_face = ComputeFaceMomentumFailureKey(0);
+  const std::uint64_t last_face = ComputeFaceMomentumFailureKey(1000000);
+  const std::uint64_t first_material = ComputeMaterialFaceMomentumFailureKey(0);
+  const std::uint64_t last_material = ComputeMaterialFaceMomentumFailureKey(1000000);
+  const std::uint64_t first_free_solid = ComputeFreeSolidMomentumFailureKey(0, 0);
+  EXPECT_LT(last_point, first_face);
+  EXPECT_LT(last_face, first_material);
+  EXPECT_LT(last_material, first_free_solid);
+  EXPECT_LT(ComputeFreeSolidMomentumFailureKey(0, 5), ComputeFreeSolidMomentumFailureKey(1, 0));
+  EXPECT_LT(ComputeFreeSolidMomentumFailureKey(2, 0), ComputeFreeSolidMomentumFailureKey(2, 1));
+  EXPECT_LT(ComputeFreeSolidMomentumFailureKey(1000000, 5), ToViscosityFailureKey(kPassPowerBlocks, 0, 0, 1));
 }
 
 TEST(ViscosityPasses, MomentumThatIsTheVelocityOrTheFaceInertia_IsBadInput) {
