@@ -58,13 +58,6 @@ struct SolveArrays {
   std::uint32_t free_solid_count = 0;
 };
 
-// The unknowns of one vector of the solve, as plain pointers: the face places, the material faces, six per free solid.
-struct UnknownPointers {
-  const double* faces = nullptr;
-  const double* materials = nullptr;
-  const double* solids = nullptr;
-};
-
 // A failure of kind `error` with nothing to point at.
 ViscosityFailure BuildFailure(ViscosityError error) {
   return {.error = error};
@@ -299,14 +292,13 @@ UnknownPointers FindOperatorOutput(const SolveArrays& solve) {
   };
 }
 
-// Computes the dot product of two vectors of the solve over every unknown: the cell part (a partial for each cell
-// block, then math::TreeSum over the blocks), then the material face part (math::TreeSum over the faces), then the free
-// solid part (math::TreeSum over the solids), each added once to the running total in that order.
-double ComputeDotOfUnknowns(const SolveArrays& solve, const UnknownPointers& first, const UnknownPointers& second) {
-  double dot = ComputeDot(first.faces, second.faces, solve.block_count);
-  dot += ComputeMaterialFaceDot(first.materials, second.materials, solve.material_face_count);
-  dot += ComputeFreeSolidDot(first.solids, second.solids, solve.free_solid_count);
-  return dot;
+// The sizes of the unknowns of the solve: the cell blocks of the face places, the material faces and the free solids.
+UnknownCounts FindUnknownCounts(const SolveArrays& solve) {
+  return {
+      .block_count = solve.block_count,
+      .material_face_count = solve.material_face_count,
+      .free_solid_count = solve.free_solid_count,
+  };
 }
 
 // The face place of material face `face`, from the buffers' record of it.
@@ -404,11 +396,12 @@ std::expected<void, ViscosityFailure> ApplyFactorOfFreeSolid(ViscosityBuffers& b
   return {};
 }
 
-// Step 2, the first half: writes the diagonal of every unknown (the face places, the material faces and the factor of
-// each free solid), sets the velocity of every solved face, every material face and every free solid to 0, the error
-// to the momentum (at a solved face; 0 at a given one), and gives the largest magnitude of the momentum over all
-// unknowns. Fails kBadInput for a face inertia that is negative or NaN or a free solid mass block that is not
-// symmetric positive definite, kNotFinite for a momentum or a diagonal that is not finite.
+// Step 2, the first half: writes the diagonal of every unknown (the face places, the material faces and, unless
+// ComputeVelocityDiagonal wrote them for these rate points, the factor of each free solid), sets the velocity of every
+// solved face, every material face and every free solid to 0, the error to the momentum (at a solved face; 0 at a given
+// one), and gives the largest magnitude of the momentum over all unknowns. Fails kBadInput for a face inertia that is
+// negative or NaN or a free solid mass block that is not symmetric positive definite, kNotFinite for a momentum or a
+// diagonal that is not finite.
 std::expected<double, ViscosityFailure> ApplyStart(ViscosityBuffers& buffers, const SolveArrays& solve) {
   const ViscosityArrays& arrays = buffers.arrays();
   double largest_momentum_entry = 0.0;
@@ -446,9 +439,11 @@ std::expected<double, ViscosityFailure> ApplyStart(ViscosityBuffers& buffers, co
     largest_momentum_entry = std::max(largest_momentum_entry, std::abs(momentum_entry));
   }
   for (std::uint32_t free_solid = 0; free_solid < solve.free_solid_count; ++free_solid) {
-    const std::expected<void, ViscosityFailure> factor_written = ApplyFactorOfFreeSolid(buffers, free_solid);
-    if (!factor_written.has_value()) {
-      return std::unexpected(factor_written.error());
+    if (!buffers.are_free_solid_factors_current()) {
+      const std::expected<void, ViscosityFailure> factor_written = ApplyFactorOfFreeSolid(buffers, free_solid);
+      if (!factor_written.has_value()) {
+        return std::unexpected(factor_written.error());
+      }
     }
     for (std::uint32_t value = 6 * free_solid; value < 6 * (free_solid + 1); ++value) {
       const double momentum_entry = solve.solid_momentum[value];
@@ -637,7 +632,8 @@ std::expected<double, ViscosityFailure> ApplyIteration(
   if (!applied.has_value()) {
     return std::unexpected(applied.error());
   }
-  const double curvature = ComputeDotOfUnknowns(solve, FindDirection(solve), FindOperatorOutput(solve));
+  const double curvature =
+      ComputeDotOfUnknowns(FindDirection(solve), FindOperatorOutput(solve), FindUnknownCounts(solve));
   if (!math::IsFinite(curvature) || curvature <= 0.0) {
     return std::unexpected(BuildNotFiniteFailure(curvature));
   }
@@ -702,7 +698,7 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveWithOperator(
   // Step 3: the scaled error and the first direction, the scaled error itself.
   ApplyScaledError(solve);
   ApplyFreshDirection(solve);
-  double error_product = ComputeDotOfUnknowns(solve, FindError(solve), FindScaledError(solve));
+  double error_product = ComputeDotOfUnknowns(FindError(solve), FindScaledError(solve), FindUnknownCounts(solve));
 
   // Step 4: the iterations. The recurrence carries the error (error minus step x K direction); once it is at the limit,
   // or at the last iteration, the true error is computed from K x and decides.
@@ -735,7 +731,8 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveWithOperator(
       }
     }
     ApplyScaledError(solve);
-    const double next_error_product = ComputeDotOfUnknowns(solve, FindError(solve), FindScaledError(solve));
+    const double next_error_product =
+        ComputeDotOfUnknowns(FindError(solve), FindScaledError(solve), FindUnknownCounts(solve));
     if (is_true_error_wanted) {
       ApplyFreshDirection(solve);
     } else {
@@ -770,6 +767,13 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveVelocityWithOperator(
   };
   const RecordArrays no_records;
   return SolveWithOperator(buffers, settings, momentum, velocity, no_records, apply_to_faces);
+}
+
+double ComputeDotOfUnknowns(const UnknownPointers& first, const UnknownPointers& second, const UnknownCounts& counts) {
+  double dot = ComputeDot(first.faces, second.faces, counts.block_count);
+  dot += ComputeMaterialFaceDot(first.materials, second.materials, counts.material_face_count);
+  dot += ComputeFreeSolidDot(first.solids, second.solids, counts.free_solid_count);
+  return dot;
 }
 
 std::expected<void, ViscosityFailure> ComputeVelocityDiagonal(ViscosityBuffers& buffers) {
@@ -809,12 +813,14 @@ std::expected<void, ViscosityFailure> ComputeVelocityDiagonal(ViscosityBuffers& 
     }
   }
   const auto free_solid_count = static_cast<std::uint32_t>(buffers.free_solid_count());
+  buffers.clear_free_solid_factors_current();
   for (std::uint32_t free_solid = 0; free_solid < free_solid_count; ++free_solid) {
     const std::expected<void, ViscosityFailure> written = ApplyFactorOfFreeSolid(buffers, free_solid);
     if (!written.has_value()) {
       return std::unexpected(written.error());
     }
   }
+  buffers.mark_free_solid_factors_current();
   return {};
 }
 

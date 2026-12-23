@@ -7,7 +7,7 @@
 // Idea: the operator K = M + S^T S is symmetric and positive on the unknowns x = (u, w, xi): the velocities u of the
 //   solved faces, the velocities w of the near material faces and the six numbers xi (velocity and angular velocity) of
 //   each free solid (M the face inertias, the face masses and the solids' 6 x 6 mass blocks, S the stored coefficients
-//   of the rate points). The solve starts from u = 0, so the first error is the momentum, and runs the
+//   of the rate points). The solve starts from x = 0, so the first error is the momentum, and runs the
 //   conjugate gradient method scaled by the diagonal of K (viscosity/velocity_solve_steps.h). One use of K is the two
 //   passes of viscosity/viscosity_passes.h. Every dot product is one partial for each cell block and then math::TreeSum
 //   over the partials in block order. The solve stops when the running error, the largest entry of the momentum minus
@@ -35,8 +35,8 @@
 //   true error       momentum minus K u computed from one use of the operator; it differs from the running error by
 //                    the rounding of the iterations
 //   largest momentum entry   the largest magnitude of the momentum over the solved faces, in kg m/s
-// Owns:    VelocitySolveSettings, VelocitySolveReport, ComputeVelocityDiagonal, SolveVelocity, VelocityOperator,
-//          SolveVelocityWithOperator
+// Owns:    VelocitySolveSettings, VelocitySolveReport, UnknownPointers, UnknownCounts, ComputeDotOfUnknowns,
+//          ComputeVelocityDiagonal, SolveVelocity, VelocityOperator, SolveVelocityWithOperator
 // Uses:    CPU-only guard (base/cpu_only.h), Buffer (base/buffer.h), FaceValues (grid/grid_values.h),
 //          ViscosityBuffers (viscosity/viscosity_buffers.h), ViscosityFailure (viscosity/viscosity_error.h)
 // Implementation uses: the steps of viscosity/velocity_solve_steps.h (the dot product by blocks and the tree
@@ -49,6 +49,7 @@
 // The guard comes first, so GPU code that includes this file stops at the guard before any library header.
 #include "fluidity/base/cpu_only.h"
 
+#include <cstdint>
 #include <expected>
 #include <functional>
 
@@ -71,14 +72,44 @@ struct VelocitySolveReport {
   double largest_momentum_error = 0;  // kg m/s: the true error of the accepted velocity, from the operator.
 };
 
+// The unknowns of one vector of the solve as plain pointers: one value for each face place of the bound grid, one for
+// each material face, six for each free solid.
+struct UnknownPointers {
+  const double* faces = nullptr;
+  const double* materials = nullptr;
+  const double* solids = nullptr;
+};
+
+// How many cell blocks of face places, material faces and free solids the vectors of UnknownPointers hold.
+struct UnknownCounts {
+  std::uint32_t block_count = 0;
+  std::uint32_t material_face_count = 0;
+  std::uint32_t free_solid_count = 0;
+};
+
+// The dot product of two vectors over every unknown, as the solve takes it: the cell part (one partial for each cell
+// block, the face places of the block in place order from +0.0, then math::TreeSum over the blocks), then the
+// material face part (math::TreeSum over the faces), then the free solid part (math::TreeSum over the solids, each
+// solid's six products in one running sum from +0.0), each added once to the running total in that order. Declared so
+// that a test can pin the order of the three parts: a total of 1e16 from the cells, 1 from the material faces and 2
+// from the solids is (1e16 + 1) + 2 = 1e16 + 2, where the solid part before the material part gives 1e16 + 4.
+//
+// Requires: `faces` holds 240 places for each of counts.block_count blocks, `materials` one value for each material
+//   face and `solids` six for each free solid, or a pointer of an empty part is null. Nothing is written.
+// Fails: never.
+double ComputeDotOfUnknowns(const UnknownPointers& first, const UnknownPointers& second, const UnknownCounts& counts);
+
 // Writes the diagonal of the operator K = M + S^T S for every face place into the buffers' velocity_diagonal: 0 at a
 // given face, else the face inertia plus the square of the stored coefficient of each use of the face, in the order of
 // the list by face. It writes the same for each near material face (its face mass plus the squares of the uses of its
 // unknown) into the buffers' material_face_vectors at kMaterialDiagonalVector, and the Cholesky factor of the whole 6 x
 // 6 block of each free solid (its mass block plus the sum over the points that store it of R R^T) into the buffers'
 // free_solid_factors, by matrix row. The joint solve needs the diagonal before any velocity solve has run (for the
-// pressure diagonal), and SolveVelocity computes it again in its step 2 with the same functions, so there is one way
-// to find it.
+// pressure diagonal). SolveVelocity computes the diagonal of the faces again in its step 2 with the same functions, so
+// there is one way to find it, but it reuses the factors written here while the buffers say they are current
+// (ViscosityBuffers::are_free_solid_factors_current: set by a successful call, cleared by any change of the rate point
+// mark and at the start of the next call) and factors again when they are not, so a joint solve factors each block
+// once.
 //
 // Method: steps 1 and 2.
 //   Step 1 checks the processor, the rate point mark and the grid, in the order of Fails.
@@ -95,9 +126,8 @@ struct VelocitySolveReport {
 //        kWrongGridVersion  the face_inertia or the velocity_diagonal is not bound to the grid version and block
 //                           count of the rate points
 //        kBadInput          a face inertia is negative or NaN (face_piece_index the face; magnitude the inertia); the
-//        mass
-//                           block of a free solid is not symmetric to the bit or not positive definite (no place;
-//                           magnitude the free solid's index, in the order of RatePointInputs::free_solids)
+//                           mass block of a free solid is not symmetric to the bit or not positive definite (no
+//                           place; magnitude the free solid's index, in the order of RatePointInputs::free_solids)
 //        kNotFinite         a diagonal is not finite (face_piece_index the face, the near face's place for a near
 //                           material face; magnitude the diagonal); a number of a free solid's block of K is not
 //                           finite or the block has no positive pivot (no place; magnitude that number or pivot)

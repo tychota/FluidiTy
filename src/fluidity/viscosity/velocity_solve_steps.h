@@ -24,10 +24,11 @@
 //   of its uses), scaled like a face. A free solid is six unknowns whose block of the operator is a 6 x 6 matrix: its
 //   mass block plus, over the rate points that store it, the outer product of the stored R with itself. The solve
 //   scales the solid's error by the inverse of that whole block, not by its diagonal: the block is factored once (L
-//   L^T, Cholesky) and each scaled error is two substitutions, so the solid's six unknowns, which the torque arm
-//   couples strongly, are solved exactly by the scaling. Example: a block {2, 1; 1, 2} (2 x 2 for short) has the error
-//   {3, 0} scaled to {2, -1}, where its diagonal gives {1.5, 0}. A dot product adds, once and in this order, the
-//   cell part, the material face part and the free solid part, each by math::TreeSum.
+//   L^T, Cholesky) and each scaled error is two substitutions, so the solid's own block, which the torque arm couples
+//   strongly, is inverted exactly (its coupling to the face and near face unknowns is left to the iteration). Example:
+//   a block {2, 1; 1, 2} (2 x 2 for short) has the error {3, 0} scaled to {2, -1}, where its diagonal gives {1.5, 0}. A
+//   dot product adds, once and in this order, the cell part, the material face part and the free solid part, each by
+//   math::TreeSum.
 //
 // Words:
 //   diagonal      kg, the face inertia plus the sum of the squares of the stored coefficients of the face's uses; the
@@ -207,10 +208,9 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeIsBlockSymmetric(const double* block) {
 // Computes the lower Cholesky factor L of the symmetric 6 x 6 block `block` (L L^T = block) into `factor`, both by
 // matrix row, entries above the diagonal 0. Reads the lower triangle of the block only.
 //
-// Method: matrix row by matrix row, the entry (i, j) of L is (block(i, j) minus the sum over k below j of L(i, k) L(j,
-// k), the sum
-//   taken in ascending k from the block entry) over L(j, j); the diagonal entry is the square root of what is left.
-//   Each product and each difference is rounded one by one.
+// Method: matrix row by matrix row, the entry (i, j) of L is (block(i, j) minus the sum over k below j of L(i, k)
+//   L(j, k), the sum taken in ascending k from the block entry) over L(j, j); the diagonal entry is the square root of
+//   what is left. Each product and each difference is rounded one by one.
 // Example: {4, 2; 2, 5} (2 x 2 for short) has the factor {2, 0; 1, 2}.
 // Returns: -1 when every pivot, the number under a square root, is finite and above 0; else the matrix row of the first
 //   one that is not (the pivot is written to `failed_pivot`, which is left alone on success). The factor holds

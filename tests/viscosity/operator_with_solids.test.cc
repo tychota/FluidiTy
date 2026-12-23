@@ -141,7 +141,7 @@ TEST(ComputeMomentumFromVelocity, SymmetricWithMaterialAndSolids) {
   ASSERT_TRUE(first.has_value() && second.has_value() && first_response.has_value() && second_response.has_value());
 
   std::mt19937_64 random(28);  // NOLINT(bugprone-random-generator-seed): the fixed seed is the point.
-  double smallest_ratio_of_asymmetry = 0.0;
+  double largest_cross_term_ratio = 0.0;
   for (int pair = 0; pair < kPairCount; ++pair) {
     ApplyRandomValues(random, *first);
     ApplyRandomValues(random, *second);
@@ -155,10 +155,11 @@ TEST(ComputeMomentumFromVelocity, SymmetricWithMaterialAndSolids) {
     EXPECT_GT(second_energy, 0.0) << "pair " << pair;
     const double scale = std::sqrt(first_energy * second_energy);
     EXPECT_NEAR(first_with_second, second_with_first, 1e-12 * scale) << "pair " << pair;
-    // The cross term is not small against the energies: the test would pass trivially if it were 0.
-    smallest_ratio_of_asymmetry = std::max(smallest_ratio_of_asymmetry, std::abs(first_with_second) / scale);
+    // The cross term of at least one pair is not small against the energies: the test would pass trivially if every
+    // pair gave 0.
+    largest_cross_term_ratio = std::max(largest_cross_term_ratio, std::abs(first_with_second) / scale);
   }
-  EXPECT_GT(smallest_ratio_of_asymmetry, 1e-3);
+  EXPECT_GT(largest_cross_term_ratio, 1e-3);
 }
 
 // The solve finds x with K x = b for random b over every unknown: the true error is within the tolerance, and the count

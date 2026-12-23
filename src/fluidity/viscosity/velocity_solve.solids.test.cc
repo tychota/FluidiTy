@@ -27,6 +27,7 @@
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/testing/held_values.h"
+#include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/testing/coupled_terms_reference.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
@@ -699,6 +700,286 @@ TEST(SolveVelocity, RecordArraysThatAreNotRight_AreBadInput) {
   EXPECT_EQ(private_form.error().error, ViscosityError::kBadInput);
   // Right arrays solve.
   EXPECT_TRUE(solve(&scene->material_momentum, &scene->solid_momentum, &material_velocity, &solid_motion).has_value());
+}
+
+// ---- Two free solids, on hand numbers ----
+
+// Matrix rows of a second lower factor, with a nonzero diagonal: the block it gives differs from kHandBlock in every
+// matrix row.
+constexpr std::array<double, kBlockLength> kSecondFactor = {
+    3, 0, 0, 0, 0, 0,  //
+    1, 1, 0, 0, 0, 0,  //
+    0, 2, 2, 0, 0, 0,  //
+    1, 0, 1, 2, 0, 0,  //
+    0, 1, 0, 1, 1, 0,  //
+    2, 0, 1, 0, 1, 3,  //
+};
+
+// Three rate points in the one cell block of the scene, each storing a free solid and reading no face: the first the
+// solid of entry 1, the other two the solid of entry 2. Their six stored coefficients R, by point.
+constexpr std::array<double, 18> kPointCoefficients = {
+    1.0,
+    0.0,
+    2.0,
+    0.0,
+    1.0,
+    0.5,  //
+    0.5,
+    1.0,
+    0.0,
+    2.0,
+    0.0,
+    1.0,  //
+    0.0,
+    2.0,
+    1.0,
+    0.5,
+    1.0,
+    0.0,  //
+};
+constexpr std::array<std::int32_t, 3> kSolidOfPoint = {1, 2, 2};
+constexpr std::array<std::int32_t, 2> kSolidEntries = {1, 2};
+
+// A closed box of one cell block whose rate points are replaced by the three above and whose faces are all given, so
+// the only unknowns are the twelve numbers of two free solids.
+struct TwoSolidScene {
+  std::unique_ptr<testing::RatePointFixture> fixture;
+  std::unique_ptr<pressure::HeldFaceValues<double>> momentum;
+  std::unique_ptr<pressure::HeldFaceValues<double>> velocity;
+  Buffer<double> solid_momentum;
+  Buffer<double> solid_motion;
+};
+
+std::unique_ptr<TwoSolidScene> BuildTwoSolidScene() {
+  auto scene = std::make_unique<TwoSolidScene>();
+  scene->fixture = testing::BuildRatePointFixture(testing::ClosedBoxSettings{.n = 4, .w = 0.1});
+  if (scene->fixture == nullptr) {
+    return nullptr;
+  }
+  testing::RatePointFixture& fixture = *scene->fixture;
+  testing::HeldBufferLimits limits;
+  limits.max_solids = static_cast<std::uint32_t>(fixture.scene->solids.size());
+  limits.max_free_solids = 2;
+  std::optional<testing::HeldBuffers> held_buffers = testing::BuildHeldBuffers(fixture.staggered_grid(), limits);
+  if (!held_buffers.has_value()) {
+    return nullptr;
+  }
+  fixture.held_buffers.buffers.reset();
+  fixture.held_buffers.run_memory.reset();
+  fixture.held_buffers = std::move(*held_buffers);
+  if (!testing::ApplyRatePointsAndWorkArrays(fixture).has_value()) {
+    return nullptr;
+  }
+  ViscosityBuffers& buffers = fixture.buffers();
+  ViscosityArrays& arrays = buffers.arrays();
+  if (arrays.cell_viscosity.block_count() != 1) {
+    return nullptr;
+  }
+  const auto face_place_count = static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  for (std::uint32_t place = 0; place < face_place_count; ++place) {
+    arrays.face_inertia.data()[place] = 0.0;
+  }
+  for (std::uint32_t place = 0; place <= face_place_count; ++place) {
+    arrays.first_use_of_face.data()[place] = 0;
+  }
+  const DeformationRatePoint point = {.kind = RatePointKind::kStretch, .point_weight = 1.0};
+  for (std::size_t index = 0; index < kSolidOfPoint.size(); ++index) {
+    arrays.points.data()[index] = point;
+    arrays.solid_index_of_point.data()[index] = kSolidOfPoint[index];
+    for (std::size_t value = 0; value < 6; ++value) {
+      arrays.solid_point_coefficients.data()[(6 * index) + value] = kPointCoefficients[(6 * index) + value];
+    }
+  }
+  arrays.first_point_of_block.data()[0] = 0;
+  arrays.first_point_of_block.data()[1] = 3;
+  for (std::size_t free_solid = 0; free_solid < kSolidEntries.size(); ++free_solid) {
+    arrays.free_solid_entries.data()[free_solid] = kSolidEntries[free_solid];
+    const std::array<double, kBlockLength> block = free_solid == 0 ? kHandBlock : ComputeProductOfFactor(kSecondFactor);
+    for (std::size_t value = 0; value < kBlockLength; ++value) {
+      arrays.free_solid_blocks.data()[(free_solid * kBlockLength) + value] = block[value];
+    }
+  }
+  buffers.set_rate_point_counts(3, 0);
+  buffers.set_record_counts(0, 2);
+  scene->momentum = pressure::BuildHeldFaceValuesOnHeap<double>(fixture.staggered_grid(), 0.0);
+  scene->velocity = pressure::BuildHeldFaceValuesOnHeap<double>(fixture.staggered_grid(), 0.0);
+  std::expected<Buffer<double>, BufferError> solid_momentum = BuildBuffer<double>(RunOn::kCpu, 12);
+  std::expected<Buffer<double>, BufferError> solid_motion = BuildBuffer<double>(RunOn::kCpu, 12);
+  if (scene->momentum == nullptr || scene->velocity == nullptr || !solid_momentum.has_value()
+      || !solid_motion.has_value()) {
+    return nullptr;
+  }
+  scene->solid_momentum = std::move(*solid_momentum);
+  scene->solid_motion = std::move(*solid_motion);
+  for (int value = 0; value < 12; ++value) {
+    scene->solid_momentum.data()[value] = (value % 3 == 0 ? -1.0 : 1.0) * (1.0 + (0.5 * value));
+  }
+  return scene;
+}
+
+std::expected<VelocitySolveReport, ViscosityFailure> SolveTwoSolidScene(TwoSolidScene& scene) {
+  const VelocitySolveSettings settings;
+  return SolveVelocity(
+      scene.fixture->buffers(),
+      settings,
+      scene.momentum->values,
+      nullptr,
+      &scene.solid_momentum,
+      scene.velocity->values,
+      nullptr,
+      &scene.solid_motion
+  );
+}
+
+// The block of the operator for free solid `free_solid`: its mass block plus the sum of R R^T over the points that
+// store it, by matrix row, computed with plain sums.
+std::array<double, kBlockLength> ComputeBlockOfOperator(std::size_t free_solid) {
+  std::array<double, kBlockLength> block = free_solid == 0 ? kHandBlock : ComputeProductOfFactor(kSecondFactor);
+  for (std::size_t point = 0; point < kSolidOfPoint.size(); ++point) {
+    if (kSolidOfPoint[point] != kSolidEntries[free_solid]) {
+      continue;
+    }
+    for (std::size_t matrix_row = 0; matrix_row < 6; ++matrix_row) {
+      for (std::size_t column = 0; column < 6; ++column) {
+        block[(6 * matrix_row) + column] +=
+            kPointCoefficients[(6 * point) + matrix_row] * kPointCoefficients[(6 * point) + column];
+      }
+    }
+  }
+  return block;
+}
+
+// The factor of the second free solid is its own block's: L L^T is the block of the operator of solid 1 (the entry
+// of solid 1, not the first solid's, whose block is another), and the first solid's factor is its own.
+TEST(ComputeVelocityDiagonal, TwoFreeSolids_EachFactorIsItsOwnBlockOfTheOperator) {
+  const std::unique_ptr<TwoSolidScene> scene = BuildTwoSolidScene();
+  ASSERT_NE(scene, nullptr);
+  ASSERT_TRUE(ComputeVelocityDiagonal(scene->fixture->buffers()).has_value());
+  const double* factors = scene->fixture->buffers().arrays().free_solid_factors.data();
+  std::array<std::array<double, kBlockLength>, 2> blocks{};
+  for (std::size_t free_solid = 0; free_solid < 2; ++free_solid) {
+    blocks[free_solid] = ComputeBlockOfOperator(free_solid);
+    const double* factor = factors + (free_solid * kBlockLength);
+    for (std::size_t matrix_row = 0; matrix_row < 6; ++matrix_row) {
+      for (std::size_t column = 0; column < 6; ++column) {
+        double entry = 0.0;
+        for (std::size_t inner = 0; inner < 6; ++inner) {
+          entry += factor[(6 * matrix_row) + inner] * factor[(6 * column) + inner];
+        }
+        EXPECT_NEAR(entry, blocks[free_solid][(6 * matrix_row) + column], 1e-12 * 100.0)
+            << "solid " << free_solid << " matrix row " << matrix_row << " column " << column;
+      }
+    }
+  }
+  // The two blocks differ, so a factor of solid 0 used for solid 1 would show.
+  EXPECT_GT(std::abs(blocks[0][0] - blocks[1][0]), 1.0);
+}
+
+// With the whole block of each solid inverted exactly and no other unknown, the scaled iteration ends
+// in one iteration at the solution of K x = momentum. A solid scaled by another solid's block needs more.
+TEST(SolveVelocity, TwoFreeSolids_ScaledByTheirOwnBlocks_SolveInOneIteration) {
+  const std::unique_ptr<TwoSolidScene> scene = BuildTwoSolidScene();
+  ASSERT_NE(scene, nullptr);
+  const std::expected<VelocitySolveReport, ViscosityFailure> report = SolveTwoSolidScene(*scene);
+  ASSERT_TRUE(report.has_value()) << "error " << static_cast<int>(report.error().error);
+  EXPECT_EQ(report->iteration_count, 1);
+  for (std::size_t free_solid = 0; free_solid < 2; ++free_solid) {
+    const std::array<double, kBlockLength> block = ComputeBlockOfOperator(free_solid);
+    DenseMatrix matrix;
+    matrix.output_count = 6;
+    matrix.input_count = 6;
+    matrix.entries.assign(block.begin(), block.end());
+    const std::optional<DenseMatrix> factor = FindCholeskyFactor(matrix);
+    ASSERT_TRUE(factor.has_value());
+    const std::vector<double> momentum(
+        scene->solid_momentum.data() + (6 * free_solid),
+        scene->solid_momentum.data() + (6 * free_solid) + 6
+    );
+    const std::vector<double> expected = SolveWithDenseFactor(*factor, momentum);
+    for (std::size_t value = 0; value < 6; ++value) {
+      EXPECT_NEAR(scene->solid_motion.data()[(6 * free_solid) + value], expected[value], 1e-9 * 10.0)
+          << "solid " << free_solid << " value " << value;
+    }
+  }
+}
+
+// SolveVelocity uses the factors that ComputeVelocityDiagonal wrote while the buffers say they are current, and writes
+// them again when they are not: a stored factor of solid 1 scaled by 2 is a preconditioner that is no longer exact
+// (more than one iteration), unless a change of the rate point mark has cleared the flag, when the solve factors again.
+TEST(SolveVelocity, FreeSolidFactors_AreReusedWhileCurrent_WrittenAgainWhenNot) {
+  const std::unique_ptr<TwoSolidScene> scene = BuildTwoSolidScene();
+  ASSERT_NE(scene, nullptr);
+  ViscosityBuffers& buffers = scene->fixture->buffers();
+  ASSERT_FALSE(buffers.are_free_solid_factors_current());
+  ASSERT_TRUE(ComputeVelocityDiagonal(buffers).has_value());
+  EXPECT_TRUE(buffers.are_free_solid_factors_current());
+  double* second_factor = buffers.arrays().free_solid_factors.data() + kBlockLength;
+  for (int value = 0; value < kBlockLength; ++value) {
+    second_factor[value] *= 2.0;
+  }
+  const std::expected<VelocitySolveReport, ViscosityFailure> reused = SolveTwoSolidScene(*scene);
+  ASSERT_TRUE(reused.has_value());
+  EXPECT_GT(reused->iteration_count, 1);
+  buffers.set_rate_point_step_try(buffers.rate_point_step_try());
+  EXPECT_FALSE(buffers.are_free_solid_factors_current());
+  const std::expected<VelocitySolveReport, ViscosityFailure> written_again = SolveTwoSolidScene(*scene);
+  ASSERT_TRUE(written_again.has_value());
+  EXPECT_EQ(written_again->iteration_count, 1);
+}
+
+// The mass block of the second free solid that is not symmetric, or has a negative pivot, is kBadInput with the
+// magnitude 1, the solid's index, from both calls: a failure that always named solid 0 would give 0.
+TEST(SolveVelocity, SecondFreeSolidMassBlockNotSymmetricOrNotPositive_IsBadInputWithIndexOne) {
+  const std::unique_ptr<TwoSolidScene> scene = BuildTwoSolidScene();
+  ASSERT_NE(scene, nullptr);
+  double* block = scene->fixture->buffers().arrays().free_solid_blocks.data() + kBlockLength;
+  const double original = block[1];
+  block[1] = original + 1.0;
+  for (const bool is_diagonal_call : {true, false}) {
+    const ViscosityFailure failure = is_diagonal_call ? ComputeVelocityDiagonal(scene->fixture->buffers()).error()
+                                                      : SolveTwoSolidScene(*scene).error();
+    EXPECT_EQ(failure.error, ViscosityError::kBadInput);
+    EXPECT_EQ(failure.magnitude, 1.0);
+  }
+  block[1] = original;
+  const double original_diagonal = block[(6 * 3) + 3];
+  block[(6 * 3) + 3] = -original_diagonal;
+  for (const bool is_diagonal_call : {true, false}) {
+    const ViscosityFailure failure = is_diagonal_call ? ComputeVelocityDiagonal(scene->fixture->buffers()).error()
+                                                      : SolveTwoSolidScene(*scene).error();
+    EXPECT_EQ(failure.error, ViscosityError::kBadInput);
+    EXPECT_EQ(failure.magnitude, 1.0);
+  }
+  block[(6 * 3) + 3] = original_diagonal;
+  EXPECT_TRUE(ComputeVelocityDiagonal(scene->fixture->buffers()).has_value());
+}
+
+// The three parts of a dot product are added in the order cells, material faces, free solids: 1e16 from the cells, 1
+// from the material face and 2 from the solid give (1e16 + 1) + 2 = 1e16 + 2, where the solid part before the
+// material part gives (1e16 + 2) + 1 = 1e16 + 4 (ties to even).
+TEST(ComputeDotOfUnknowns, CellsThenMaterialFacesThenSolids_InThatOrder) {
+  std::array<double, 240> first_faces{};
+  std::array<double, 240> second_faces{};
+  first_faces[0] = 1.0e16;
+  second_faces[0] = 1.0;
+  const std::array<double, 1> first_materials = {1.0};
+  const std::array<double, 1> second_materials = {1.0};
+  std::array<double, 6> first_solids{};
+  std::array<double, 6> second_solids{};
+  first_solids[0] = 2.0;
+  second_solids[0] = 1.0;
+  const UnknownPointers first = {
+      .faces = first_faces.data(),
+      .materials = first_materials.data(),
+      .solids = first_solids.data(),
+  };
+  const UnknownPointers second = {
+      .faces = second_faces.data(),
+      .materials = second_materials.data(),
+      .solids = second_solids.data(),
+  };
+  const UnknownCounts counts = {.block_count = 1, .material_face_count = 1, .free_solid_count = 1};
+  EXPECT_EQ(ComputeDotOfUnknowns(first, second, counts), 1.0e16 + 2.0);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

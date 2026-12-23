@@ -276,8 +276,24 @@ class ViscosityBuffers {
   }
 
   // Sets the validity mark of the rate points: 0 before a writer starts and after it fails, its step_try on success.
+  // Any change of the mark also clears are_free_solid_factors_current: the factors belong to the rate points that the
+  // mark named.
   void set_rate_point_step_try(std::uint64_t step_try) {
     rate_point_step_try_ = step_try;
+    are_free_solid_factors_current_ = false;
+  }
+
+  // Whether free_solid_factors hold the factors of the free solids' blocks of the rate points that the mark names:
+  // ComputeVelocityDiagonal sets it after it wrote them, and a change of the mark clears it. SolveVelocity reuses the
+  // factors while it is set and factors again while it is not.
+  [[nodiscard]] bool are_free_solid_factors_current() const {
+    return are_free_solid_factors_current_;
+  }
+  void mark_free_solid_factors_current() {
+    are_free_solid_factors_current_ = true;
+  }
+  void clear_free_solid_factors_current() {
+    are_free_solid_factors_current_ = false;
   }
 
   // How many entries of `points` and of `coefficients` the call that set the mark wrote, from index 0. A writer
@@ -346,6 +362,7 @@ class ViscosityBuffers {
   std::int32_t rate_coefficient_count_ = 0;
   std::int32_t material_face_count_ = 0;
   std::int32_t free_solid_count_ = 0;
+  bool are_free_solid_factors_current_ = false;
 };
 
 // Builds the working buffers for the limits `settings`: one buffer for each array of
