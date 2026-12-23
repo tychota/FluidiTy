@@ -1,0 +1,27 @@
+src/fluidity/viscosity/testing/rate_point_fixture.cc
+  s_3c9d154010e85d::t_a38b156a862140 249-250
+src/fluidity/viscosity/testing/rate_point_fixture.h
+  s_3c9d154010e85d::t_880fafc63e0dfd 229-235
+src/fluidity/viscosity/testing/viscosity_scenes.cc
+  s_3c9d154010e85d::t_7cea00b5adf625 784-785,788-792,823-826,877,1658,1767-1812
+src/fluidity/viscosity/testing/viscosity_scenes.h
+  s_3c9d154010e85d::t_60e210f1cff290 32-34,42-43,188-189,403-409,438-441,500-514
+tests/viscosity/viscosity_scenes.test.cc
+  s_3c9d154010e85d::t_d85f9233729a28 4-8,19-20,23,25,37-39,202-350
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b3810c0126c1ef00baba71e1761d6d338ccfa316",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
