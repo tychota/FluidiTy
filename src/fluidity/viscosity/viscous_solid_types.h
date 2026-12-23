@@ -55,9 +55,9 @@ struct ViscousMaterialFace {
   std::uint32_t material_set = 0;  // Index into the step's blocking sets, as BlockingMaterialFace's.
   double face_mass = 0;  // kg, > 0.
   double velocity_before_pressure = 0;  // m/s along +axis, after forces and solid contact.
-  // Its pressure::BlockingMaterialFace entry, or kNoBlockingFace. An entry that has one holds the same face_mass and
-  // velocity_before_pressure bits as that BlockingMaterialFace, and every BlockingMaterialFace has exactly one entry
-  // pointing at it.
+  // Its pressure::BlockingMaterialFace entry, or kNoBlockingFace. An entry that has one is on the same face piece and
+  // holds the same face_mass and velocity_before_pressure bits as that BlockingMaterialFace, and every
+  // BlockingMaterialFace has exactly one entry pointing at it.
   std::uint32_t blocking_face_index = kNoBlockingFace;
 };
 

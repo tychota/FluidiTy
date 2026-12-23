@@ -264,11 +264,13 @@ ViscosityFailure BuildFaceInputFailure(grid::FacePlaceIndex face_piece_index, co
 
 // The one-source rule of the near faces (viscous_solid_types.h), against ViscosityInputs::blocking_material_faces:
 // every blocking_face_index that is not kNoBlockingFace is below the number of blocking faces; no two near faces point
-// at one blocking face; each near face that points at one repeats its face_mass and velocity_before_pressure to the
-// bit; and every blocking face has a near face. Each failure is kBadInput. The first three name the near face's face
-// piece (magnitude the index it points at, limit the number of blocking faces for the first; for the third the value
-// of the near face, limit the value of the blocking face); the fourth names the blocking face's piece (magnitude its
-// index). The buffers' blocking_material_velocity serves as the mark of the blocking faces already pointed at: it is
+// at one blocking face; each near face that points at one is on the blocking face's face piece and repeats its
+// face_mass and velocity_before_pressure to the bit; and every blocking face has a near face. Each failure is
+// kBadInput. The first five name the near face's face piece: magnitude the index it points at and limit the number of
+// blocking faces for the first; the same index and limit 0 for the second; the place number of the near face's piece
+// and that of the blocking face's for the third; the value of the near face and that of the blocking face for the
+// fourth and fifth. The last names the blocking face's piece (magnitude its index). The buffers'
+// blocking_material_velocity serves as the mark of the blocking faces already pointed at: it is
 // overwritten by the next inner solve.
 //
 // Requires: BuildRatePoints succeeded for these near faces, so the near faces fit the buffers and each index below
@@ -300,6 +302,15 @@ std::expected<void, ViscosityFailure> CheckBlockingFacesHaveOneSource(const Solv
     }
     pointed_at[blocking_index] = 1.0;
     const pressure::BlockingMaterialFace& blocking_face = context.blocking_faces[blocking_index];
+    if (near_face.face_piece_index.value != blocking_face.face_piece_index.value) {
+      return std::unexpected(BuildFaceInputFailure(
+          near_face.face_piece_index,
+          {
+              .magnitude = static_cast<double>(near_face.face_piece_index.value),
+              .limit = static_cast<double>(blocking_face.face_piece_index.value),
+          }
+      ));
+    }
     if (!AreBitsEqual(near_face.face_mass, blocking_face.face_mass)) {
       return std::unexpected(BuildFaceInputFailure(
           near_face.face_piece_index,

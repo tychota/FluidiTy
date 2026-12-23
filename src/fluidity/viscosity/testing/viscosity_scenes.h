@@ -65,6 +65,7 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
+#include "fluidity/pressure/testing/snow_layer_scene.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
 
@@ -286,9 +287,9 @@ struct CoupledTermsSceneSettings {
 
 // Water over a springy layer, with an optional free box in the water.
 //
-// Grid: cells of `cell_width` over [0, 0.2]^2 x [0, 0.4] m (4 x 4 x 8 cells at 0.05 m, 8 x 8 x 16 at 0.025 m); liquid
-// of
-//   `density` and `viscosity` from the layer's top at z 0.1 m to z 0.3 m, air above. Solids: 1 the domain box, its four
+// Grid: cells of `cell_width` over [0, 0.2]^2 x [0, 0.4] m (4 x 4 x 8 cells at 0.05 m, pressure's
+//   kCoarseSnowLayerGrid, and 8 x 8 x 16 at 0.025 m); liquid of `density` and `viscosity` from the layer's top at
+//   z 0.1 m (pressure's kSnowTopHeight) to z 0.3 m (kWaterTopHeight), air above. Solids: 1 the domain box, its four
 //   sides and floor closed, slip length 0; with `has_free_box` 2 the free box, a contact::Box of `free_box.side` m
 //   centred at `free_box.centre`, its faces on cell planes, slip length 0, `box_density` kg/m3, at rest before
 //   gravity. The layer is not a solid of the list: it is the half space below its top, which the geometry treats as
@@ -299,11 +300,11 @@ struct CoupledTermsSceneSettings {
 //   - m g) / m, with x the extension x* + `start_offset` of the rest extension x* = -(A p_1 + m g) / k, A = w^2 and p_1
 //   the hydrostatic pressure of the lowest water cell. The box's pushes are those of every liquid cell beside it, each
 //   through the face between them, and its motion before pressure is -g dt on Vz.
-//   The box needs a gap of at least two cells between it and each wall and the layer: a channel one cell across
+//   The box needs a clearance of at least two cells between it and each wall and the layer: a channel one cell across
 //   between two closed sides closes whole, so at 0.05 m, where the box 0.1 m wide centred at (0.1, 0.1, 0.2) leaves
 //   one cell on each side, every liquid cell under the box's top plane is solid and the scene does not build.
 struct SpringyLayerSettings {
-  double cell_width = 0.05;  // m.
+  double cell_width = pressure::kCoarseSnowLayerGrid.cell_width;  // m.
   double dt = 0.01;  // s.
   double density = 1000;  // kg/m3, of the water.
   double viscosity = 1;  // Pa s.

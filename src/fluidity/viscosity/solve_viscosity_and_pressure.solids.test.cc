@@ -23,12 +23,15 @@
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/coupled_solve_pieces.h"
+#include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/testing/coupled_terms_reference.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
 
@@ -53,6 +56,7 @@ constexpr std::uint64_t kStaleMark = 99;  // A mark left by an earlier call.
 // largest momentum entry.
 constexpr double kAcceptanceRate = 1e-11;  // 1/s.
 constexpr double kInnerTolerance = 1e-12;
+constexpr double kGivenFlowSpeed = 0.3;  // m/s, the flow given through a wall's closed faces.
 constexpr double kLimitRelative = 1e-8;
 
 ViscositySettings BuildTightSettings() {
@@ -175,6 +179,11 @@ TEST(SolveViscosityAndPressureWithSolids, FullSceneOneStep_IsTheDenseReferencesS
   const std::expected<ViscosityResult, ViscosityFailure> result = SolveSolidsRun(*run, BuildTightSettings());
   ASSERT_TRUE(result.has_value()) << "error " << static_cast<int>(result.error().error);
   PrintCounts("full scene, one step", *result);
+  // The counts depend on the blocking face's scale in the outer pressure diagonal (face mass over the near face's
+  // diagonal, which is below 1 because the near face has rate points): a diagonal without the scale takes 243 inner
+  // iterations. The numbers are exact: the same operations in the same order, with no fused multiply-add.
+  EXPECT_EQ(result->pressure_iteration_count, 8);
+  EXPECT_EQ(result->velocity_iteration_count, 240);
   EXPECT_EQ(run->solved->arrays.step_try, run->fixture->scene->equations.step_try);
 
   const pressure::SolvedArrays& outputs = run->solved->arrays;
@@ -279,6 +288,28 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithInputs(SolidsRun& run,
       run.solved->arrays,
       run.solved->extra
   );
+}
+
+// A blocking face on another face piece than its near face's is not one source, even with equal mass and velocity (the
+// springy layer's faces all have equal values): kBadInput naming the near face's piece, with the two place numbers.
+TEST(SolveViscosityAndPressureWithSolids, BlockingFaceOnAnotherPiece_IsBadInput) {
+  const std::unique_ptr<SolidsRun> run = BuildSolidsRun(BuildFullSceneSettings());
+  ASSERT_NE(run, nullptr);
+  const std::vector<pressure::BlockingMaterialFace>& blocking_faces = run->fixture->scene->blocking_faces;
+  ASSERT_EQ(blocking_faces.size(), 1U);
+  const ViscousMaterialFace& near_face = run->fixture->scene->material_faces[0];
+  std::vector<pressure::BlockingMaterialFace> moved = blocking_faces;
+  moved[0].face_piece_index = {.value = near_face.face_piece_index.value + 1};
+  ViscosityInputs inputs = run->fixture->ToViscosityInputs();
+  inputs.blocking_material_faces = moved;
+  ApplySentinels(*run);
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveWithInputs(*run, inputs);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().error, ViscosityError::kBadInput);
+  EXPECT_EQ(result.error().face_piece_index.value, near_face.face_piece_index.value);
+  EXPECT_EQ(result.error().magnitude, static_cast<double>(near_face.face_piece_index.value));
+  EXPECT_EQ(result.error().limit, static_cast<double>(moved[0].face_piece_index.value));
+  CheckOutputsAreUntouched(*run);
 }
 
 // A blocking face whose face mass or velocity before pressure differs by one unit in the last place from its near
@@ -506,8 +537,8 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
   // The same physics with the blocking faces listed in the other order (the list is sorted by material set, so the
   // 0.002 m2 area is now the first entry): the first near face still meets the 0.004 m2 area, now listed second, and
   // the second near face the 0.002 m2 area, now listed first. Each near face's push follows the blocking face it
-  // points at, so each w is the one of the first case. The pressure sums run in another order, so the match is to 1e-9
-  // of w and not to the bit.
+  // points at, so each w is the one of the first case. The pressure sums of the two listings add the same numbers, and
+  // the match is to the bit (measured: relative difference 0 in the debug build).
   SwappableFacesRun reversed = BuildSwappableFacesRun(true);
   ASSERT_NE(reversed.two.run, nullptr);
   reversed.two.near_faces[0].blocking_face_index = 1;
@@ -523,7 +554,7 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
     const double reversed_w = reversed.two.material_face_velocity[near_face];
     std::cout << "near face " << near_face << ": w " << near_by_case[0][near_face] << ", listed in the other order "
               << reversed_w << "\n";
-    EXPECT_NEAR(reversed_w, near_by_case[0][near_face], 1e-9 * std::abs(near_by_case[0][near_face]));
+    EXPECT_EQ(ToBits(reversed_w), ToBits(near_by_case[0][near_face]));
   }
   EXPECT_EQ(ToBits(reversed.blocking_velocity[1]), ToBits(reversed.two.material_face_velocity[0]));
   EXPECT_EQ(ToBits(reversed.blocking_velocity[0]), ToBits(reversed.two.material_face_velocity[1]));
@@ -683,6 +714,71 @@ TEST(RunViscousSceneSteps, FreeSolidMotion_IsLastMotionPlusGravityDt) {
   // The carry fails when it does not hold six numbers for each free solid.
   const std::array<double, 5> short_motion{};
   EXPECT_FALSE(testing::ApplyStepStart(*two_steps->fixture, nullptr, {}, short_motion).has_value());
+}
+
+// The base momentum of the free solid holds the point part: the stretch terms that known flows fix. The domain box's
+// closed faces next to the plate are given a flow (the piece's solid volume rate, 0.3 m/s over its area), so the
+// rate points that store the plate have a nonzero rate_from_solids. Matrix row r of the base momentum is then the row
+// of the plate's mass block times its motion before pressure, less the sum over the points that store the plate of
+// R[r] x sqrt(step duration x weight) x rate_from_solids. The test recomputes it from the stored points in plain point
+// order, so the tree sum of the solve and the running sum agree to round-off only.
+TEST(SolveViscosityAndPressureWithSolids, FreeSolidBaseMomentum_HoldsThePointPartOfGivenFlows) {
+  std::unique_ptr<SolidsRun> run = BuildSolidsRun(BuildFullSceneSettings());
+  ASSERT_NE(run, nullptr);
+  RatePointFixture& fixture = *run->fixture;
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  // The snapshot gives read access only; the scene owns the arrays, and this test sets the flow of some pieces.
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+  auto* pieces = const_cast<pressure::FacePieceGeometry*>(fixture.scene->pressure_scene->geometry.face_pieces->data());
+  const std::uint32_t face_place_count = fixture.staggered_grid().counts().cell_blocks * grid::kFacePlacesPerBlock;
+  for (std::uint32_t place = 0; place < face_place_count; ++place) {
+    pressure::FacePieceGeometry& piece = pieces[place];
+    const bool is_closed_by_a_wall =
+        piece.open_area == 0.0 && piece.solid_volume_rate == 0.0 && piece.ends != pressure::FacePieceEnds::kNoLiquid;
+    if (is_closed_by_a_wall) {
+      piece.solid_volume_rate = kGivenFlowSpeed * grid::ComputeFaceArea(tables, {.value = place});
+    }
+  }
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveSolidsRun(*run, BuildTightSettings());
+  ASSERT_TRUE(result.has_value()) << "error " << static_cast<int>(result.error().error);
+  PrintCounts("given flows beside the plate", *result);
+
+  const ViscosityBuffers& buffers = fixture.buffers();
+  const ViscosityArrays& arrays = buffers.arrays();
+  ASSERT_EQ(buffers.free_solid_count(), 1);
+  const std::int32_t solid_entry = arrays.free_solid_entries.data()[0];
+  const std::span<const double> motion = fixture.scene->equations.free_solid_motion_before_pressure;
+  ASSERT_EQ(motion.size(), 6U);
+  int storing_point_count = 0;
+  double largest_point_part = 0;
+  for (std::size_t matrix_row = 0; matrix_row < 6; ++matrix_row) {
+    double mass_part = 0;
+    for (std::size_t column = 0; column < 6; ++column) {
+      mass_part += arrays.free_solid_blocks.data()[(6 * matrix_row) + column] * motion[column];
+    }
+    double point_part = 0;
+    storing_point_count = 0;
+    for (std::int32_t point = 0; point < buffers.rate_point_count(); ++point) {
+      if (arrays.solid_index_of_point.data()[point] != solid_entry) {
+        continue;
+      }
+      ++storing_point_count;
+      const DeformationRatePoint& rate_point = arrays.points.data()[point];
+      const double scale = std::sqrt(buffers.rate_point_step_duration() * rate_point.point_weight);
+      point_part += arrays.solid_point_coefficients.data()[(6 * static_cast<std::size_t>(point)) + matrix_row] * scale
+          * rate_point.rate_from_solids;
+    }
+    largest_point_part = std::max(largest_point_part, std::abs(point_part));
+    const double expected = mass_part - point_part;
+    const double built = arrays.free_solid_vectors
+                             .data()[(std::size_t{kFreeSolidBaseMomentumVector} * kFreeSolidMotionValues) + matrix_row];
+    EXPECT_NEAR(built, expected, 1e-12 * (std::abs(mass_part) + std::abs(point_part))) << "matrix row " << matrix_row;
+  }
+  // The case is a real one: points store the plate and the point part is not negligible beside what it is added to.
+  EXPECT_GT(storing_point_count, 0);
+  EXPECT_GT(largest_point_part, 1e-6);
+  std::cout << "points that store the plate " << storing_point_count << ", largest point part " << largest_point_part
+            << "\n";
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

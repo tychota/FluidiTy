@@ -85,7 +85,10 @@ inline constexpr int kFreeSolidVectors = 12 * 6;
 
 // Where the inner velocity solve keeps its vectors among the kMaterialFaceVectors of ViscosityArrays::
 // material_face_vectors, one value for each material face, and among the 12 of free_solid_vectors, six for each free
-// solid. The others are for the joint solve. A free solid's diagonal is its 6 x 6 factor, in free_solid_factors.
+// solid. The others are for the joint solve. A free solid's diagonal is its 6 x 6 factor, in free_solid_factors. The
+// vectors that no CPU code names (material face vectors 6 to 11 and free solid vectors 5 to 11) are kept as room for
+// the GPU form of the joint solve, so that it needs no second layout, and the estimate counts them. The CPU form pays
+// 6 doubles for each possible near face and 42 for each possible free solid for them.
 inline constexpr int kMaterialDiagonalVector = 0;  // Face mass plus the squared stored coefficients, kg.
 inline constexpr int kMaterialErrorVector = 1;
 inline constexpr int kMaterialScaledErrorVector = 2;

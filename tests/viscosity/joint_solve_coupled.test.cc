@@ -298,7 +298,7 @@ TEST(SolveViscosityAndPressure, ResponseIsLinearWithCouplingTerms) {
 }
 
 TEST(SolveViscosityAndPressure, ResponseIsLinearWithMaterialAndSolids) {
-  // The layer with the free box, in cells of 0.025 m: the box's gaps to the walls are two cells.
+  // The layer with the free box, in cells of 0.025 m: the box is two cells from each wall.
   std::unique_ptr<CoupledRun> layer_with_box =
       BuildCoupledRun(testing::SpringyLayerSettings{.cell_width = 0.025, .viscosity = 1.0, .has_free_box = true});
   ASSERT_NE(layer_with_box, nullptr);

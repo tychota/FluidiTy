@@ -38,6 +38,7 @@
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/pressure/testing/sealed_gas_box_scene.h"
+#include "fluidity/pressure/testing/snow_layer_scene.h"
 
 namespace fluidity::viscosity::testing {
 namespace {
@@ -702,8 +703,9 @@ SceneResult BuildCoupledTermsScene(const CoupledTermsSceneSettings& settings) {
 
 // ---- The scenes of the springy layers and the sealed gas ----
 
-constexpr double kLayerTopHeight = 0.1;  // m, the springy layer's top.
-constexpr double kLayerWaterTopHeight = 0.3;  // m.
+// The springy layer's top and the water's top are those of pressure's snow layer scene, so the two scenes stay one.
+constexpr double kLayerTopHeight = pressure::kSnowTopHeight;  // m.
+constexpr double kLayerWaterTopHeight = pressure::kWaterTopHeight;  // m.
 constexpr double kLayerPlaneTolerance = 1e-12;  // m, how far a face may lie from the layer's top plane.
 constexpr double kBathCellWidth = 0.025;  // m.
 constexpr double kBathLayerLength = 0.2;  // m, the layer covers x in [0, 0.2].

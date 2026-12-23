@@ -55,8 +55,7 @@
 //   candidate         the velocity and the pressure that the outer loop is trying
 //   near face         a near material face of the rate points (ViscousMaterialFace): its velocity w is an unknown
 //   free solid        a free solid of the rate points: its motion xi, V in m/s then Omega in rad/s about its origin
-//   (its
-//                     centre of mass at the start of the step), world axes, is six unknowns
+//                     (its centre of mass at the start of the step), world axes, is six unknowns
 //   direction         a pressure change of the outer loop, the volume error over the pressure diagonal
 //   response          the flow imbalance that a direction gives, with the given terms left out
 // Owns:    ViscositySettings, ViscosityInputs, ViscousCouplingArrays, ViscosityResult, SolveViscosityAndPressure,
@@ -166,11 +165,11 @@ struct ViscosityResult {
 //   of zero pressure with the given terms included (reference pressures, jumps), less, for each rate point of the face
 //   in rate point order, stored coefficient x sqrt(step duration x weight) x rate_from_solids. The base momentum of a
 //   near face is its face mass x velocity before pressure less the same terms of its uses; that of each matrix row of a
-//   free solid is the row of its mass block times its motion before pressure (the equations') less, over the rate
-//   points that store it, one partial for each cell block and then math::TreeSum of R x sqrt(step duration x weight) x
-//   rate_from_solids. Step 5 starts the
-//   pressure from pressure::ComputeStartPressure and the candidate velocity from the velocity before pressure. Each
-//   blob's q_j starts at its carried pressure (the same call). Blobs, in steps 4, 6 and 7: the far end of a blob
+//   free solid is the matrix row of its mass block times its motion before pressure (the equations') less, over the
+//   rate points that store it, one partial for each cell block and then math::TreeSum of R x sqrt(step duration x
+//   weight) x rate_from_solids. Step 5 starts the pressure from pressure::ComputeStartPressure and the candidate
+//   velocity from the velocity before pressure. Each blob's q_j starts at its carried pressure (the same call). Blobs,
+//   in steps 4, 6 and 7: the far end of a blob
 //   connection is at q_j plus the reference pressure (given terms included) or at q_j (left out), in every push; each
 //   blob has a volume error E_j = inflow_j + heat and boundary rates - S_j (q_j - c_j) (with the given terms left out,
 //   inflow_j - S_j q_j), which pressure's check accepts with the cells' under the same limit; its direction entry is
@@ -245,8 +244,10 @@ struct ViscosityResult {
 //                           blocking_material_faces: its blocking_face_index is at or above the number of blocking
 //                           faces (face_piece_index the near face's, magnitude the index, limit the number of blocking
 //                           faces); two near faces point at one blocking face (the second one's piece, magnitude the
-//                           index); its face_mass or velocity_before_pressure differs from the blocking face's in a
-//                           bit (the near face's piece, magnitude the near face's value, limit the blocking face's);
+//                           index); its face_piece_index is not the blocking face's (the near face's piece, magnitude
+//                           its place number, limit the blocking face's); its face_mass or velocity_before_pressure
+//                           differs from the blocking face's in a bit (the near face's piece, magnitude the near
+//                           face's value, limit the blocking face's);
 //                           a blocking face has no near face (its piece, magnitude its index)
 //        (the failures of BuildRatePoints, ComputeVelocityDiagonal and of the pressure pieces, as
 //        ToViscosityFailure maps them), kVelocitySolveDidNotConverge (an inner solve used its iterations),

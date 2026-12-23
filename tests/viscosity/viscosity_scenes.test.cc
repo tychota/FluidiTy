@@ -221,7 +221,7 @@ TEST(ViscousScenesFunctional, SpringyLayer_HasSixteenTopFacesWithTheirNearFaces)
   }
 }
 
-// The layer with the free box, at 0.025 m (the box's gaps are two cells): the box's faces are closed and are not
+// The layer with the free box, at 0.025 m (the box is two cells from each wall): the box's faces are closed and are not
 // blocking faces, and the box holds one push for each liquid cell face beside it (6 sides of 4 x 4 faces).
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(ViscousScenesFunctional, SpringyLayerWithBox_BoxFacesClosedAndPushedByNinetySixFaces) {
