@@ -436,13 +436,14 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingVelocityIsSolvedMaterialFaceAn
 
 // Two near faces on the piece between cells 1 and 3 (material sets 0 and 1), and two blocking faces on it that differ
 // in blocked area (0.004 and 0.002 m2) and agree in mass and velocity, so either near face can point at either. The
-// equations are built again with both blocking faces.
+// equations are built again with both blocking faces, with the two areas listed in the other order when
+// `is_listed_reversed`.
 struct SwappableFacesRun {
   TwoNearFacesRun two;
   std::array<double, 2> blocking_velocity{};
 };
 
-SwappableFacesRun BuildSwappableFacesRun() {
+SwappableFacesRun BuildSwappableFacesRun(bool is_listed_reversed) {
   SwappableFacesRun swappable;
   swappable.two = BuildTwoNearFacesRun();
   if (swappable.two.run == nullptr) {
@@ -454,6 +455,11 @@ SwappableFacesRun BuildSwappableFacesRun() {
   blocking_faces[1].material_set = 1;
   blocking_faces[1].blocked_area = 0.002;
   blocking_faces[1].coverage_volume_rate = blocking_faces[1].blocked_area * blocking_faces[1].velocity_before_pressure;
+  if (is_listed_reversed) {
+    // The list stays sorted by (face piece, material set): the areas change places, not the faces.
+    std::swap(blocking_faces[0].blocked_area, blocking_faces[1].blocked_area);
+    std::swap(blocking_faces[0].coverage_volume_rate, blocking_faces[1].coverage_volume_rate);
+  }
   if (!testing::ApplyStepStart(fixture, nullptr).has_value()) {
     ADD_FAILURE() << "the equations did not build with two blocking faces";
     swappable.two.run = nullptr;
@@ -472,7 +478,7 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
   std::array<std::array<double, 2>, 2> blocking_by_case{};
   std::array<std::array<double, 2>, 2> near_by_case{};
   for (const std::uint32_t first_points_at : {0U, 1U}) {
-    SwappableFacesRun swappable = BuildSwappableFacesRun();
+    SwappableFacesRun swappable = BuildSwappableFacesRun(false);
     ASSERT_NE(swappable.two.run, nullptr);
     swappable.two.near_faces[0].blocking_face_index = first_points_at;
     swappable.two.near_faces[1].blocking_face_index = 1U - first_points_at;
@@ -496,6 +502,31 @@ TEST(SolveViscosityAndPressureWithSolids, BlockingEntryIsTheNearFacePointingAtIt
     EXPECT_EQ(ToBits(blocking_by_case[first_points_at][first_points_at]), ToBits(near_w[0]));
     EXPECT_EQ(ToBits(blocking_by_case[first_points_at][1 - first_points_at]), ToBits(near_w[1]));
   }
+
+  // The same physics with the blocking faces listed in the other order (the list is sorted by material set, so the
+  // 0.002 m2 area is now the first entry): the first near face still meets the 0.004 m2 area, now listed second, and
+  // the second near face the 0.002 m2 area, now listed first. Each near face's push follows the blocking face it
+  // points at, so each w is the one of the first case. The pressure sums run in another order, so the match is to 1e-9
+  // of w and not to the bit.
+  SwappableFacesRun reversed = BuildSwappableFacesRun(true);
+  ASSERT_NE(reversed.two.run, nullptr);
+  reversed.two.near_faces[0].blocking_face_index = 1;
+  reversed.two.near_faces[1].blocking_face_index = 0;
+  ViscosityInputs reversed_inputs = reversed.two.run->fixture->ToViscosityInputs();
+  reversed_inputs.rate_point_inputs.material_faces = reversed.two.near_faces;
+  ApplySentinels(*reversed.two.run);
+  std::ranges::fill(reversed.blocking_velocity, kSentinel);
+  const std::expected<ViscosityResult, ViscosityFailure> reversed_result =
+      SolveWithInputs(*reversed.two.run, reversed_inputs);
+  ASSERT_TRUE(reversed_result.has_value()) << "error " << static_cast<int>(reversed_result.error().error);
+  for (std::size_t near_face = 0; near_face < 2; ++near_face) {
+    const double reversed_w = reversed.two.material_face_velocity[near_face];
+    std::cout << "near face " << near_face << ": w " << near_by_case[0][near_face] << ", listed in the other order "
+              << reversed_w << "\n";
+    EXPECT_NEAR(reversed_w, near_by_case[0][near_face], 1e-9 * std::abs(near_by_case[0][near_face]));
+  }
+  EXPECT_EQ(ToBits(reversed.blocking_velocity[1]), ToBits(reversed.two.material_face_velocity[0]));
+  EXPECT_EQ(ToBits(reversed.blocking_velocity[0]), ToBits(reversed.two.material_face_velocity[1]));
 }
 
 // A span that does not have the size the scene gives it is kBadInput and writes nothing: the blocking velocities
