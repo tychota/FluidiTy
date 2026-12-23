@@ -1,0 +1,19 @@
+src/fluidity/viscosity/viscosity_passes.test.cc
+  s_3c9d154010e85d::t_df4931697a1e9b 698,700
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b7df99dfb41021fb76d4a6d64be5bd2cde21732b",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
