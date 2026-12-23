@@ -428,7 +428,14 @@ TEST(RatePointsSolids, StretchPointReadingThreeFreeSolids_IsInternalFault) {
         .solid_entry = solid_entry,
     });
   }
-  fixture->scene->free_solid_motion_before_pressure.assign(6 * kClosedPieceCount, 0.0);
+  // Solids 1 and 2 move along +z, so the fold of the second shows in the point's rate_from_solids. Solid 3 stays at
+  // rest.
+  constexpr double kFirstBoxSpeedZ = 0.7;  // m/s; the stored solid's own motion stays out of rate_from_solids.
+  constexpr double kSecondBoxSpeedZ = 0.3;  // m/s; the folded solid adds R . xi_before.
+  constexpr std::size_t kMotionValuesPerSolid = 6;
+  fixture->scene->free_solid_motion_before_pressure.assign(kMotionValuesPerSolid * kClosedPieceCount, 0.0);
+  fixture->scene->free_solid_motion_before_pressure[2] = kFirstBoxSpeedZ;
+  fixture->scene->free_solid_motion_before_pressure[kMotionValuesPerSolid + 2] = kSecondBoxSpeedZ;
   const auto build_cell = [&](std::size_t free_solid_count) {
     fixture->scene->free_solids.resize(free_solid_count);
     std::vector<double> cell_viscosity;
@@ -447,16 +454,26 @@ TEST(RatePointsSolids, StretchPointReadingThreeFreeSolids_IsInternalFault) {
             .solids = solids.data(),
         }
     );
-    return std::pair{item, solids[2]};
+    return std::pair{item, std::pair{solids[2], points[2].rate_from_solids}};
   };
   const std::vector<FreeSolidForViscousSolve> all_free_solids = fixture->scene->free_solids;
-  const auto [two_item, two_solid] = build_cell(2);
+  const auto [two_item, two_point] = build_cell(2);
+  const auto& [two_solid, two_rate_from_solids] = two_point;
   EXPECT_EQ(two_item.error, ViscosityError::kNone);
   EXPECT_EQ(two_solid.solid_index, 1);
+  // The second box's piece adds sign x area / open_volume to its V_z coefficient (its arm is 0: the piece centre is the
+  // box's origin), so the folded term is that coefficient times its z speed. The stored box adds nothing.
+  const grid::FacePlaceIndex second_box_piece = z_pieces[1];
+  const double second_box_side_sign = grid::FindCellLow(tables, second_box_piece).value == cell.value ? 1.0 : -1.0;
+  const double second_box_coefficient_on_vz = second_box_side_sign * grid::ComputeFaceArea(tables, second_box_piece)
+      / fixture->geometry.cells->data()[cell.value].open_volume;
+  const double expected_folded_rate = second_box_coefficient_on_vz * kSecondBoxSpeedZ;
+  EXPECT_NE(expected_folded_rate, 0.0);
+  EXPECT_NEAR(two_rate_from_solids, expected_folded_rate, 1e-12 * std::abs(expected_folded_rate));
   fixture->scene->free_solids = all_free_solids;
-  const auto [three_item, three_solid] = build_cell(3);
+  const auto [three_item, three_point] = build_cell(3);
   EXPECT_EQ(three_item.error, ViscosityError::kInternalFault);
-  EXPECT_EQ(three_solid.solid_index, -1);
+  EXPECT_EQ(three_point.first.solid_index, -1);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

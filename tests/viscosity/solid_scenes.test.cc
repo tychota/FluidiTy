@@ -355,7 +355,8 @@ NeutralCubeRun SolveNeutralCube(const testing::FloatingCubeSettings& settings, c
 // The cube, neutrally buoyant and at rest, turns with the vorticity of the shear, half the shear rate, wherever it
 // sits (exact for a cube in Stokes flow by cubic symmetry): Omega_y = 0.2 / 2 = 0.1 rad/s. The cube is at rest and
 // spins up in a few steps (viscous diffusion over its size takes rho s^2 / mu = 1400 x 0.02^2 / 10 = 0.056 s;
-// its mass over the Stokes drag is about 3e-3 s); turn rate the mean of Omega_y over steps 11 to 20.
+// its mass 0.0112 kg over the Stokes drag 6 pi mu a = 2.34 N s/m, with a = 0.0124 m the radius of the sphere of the
+// cube's volume, is about 4.8e-3 s); turn rate the mean of Omega_y over steps 11 to 20.
 //
 // The ends of the channel hold the liquid's profile given and do not let it give way along x, so a cube near an end
 // turns in a liquid that cannot follow it. The design's 5 % on Omega_y therefore holds for a cube far enough from
@@ -582,7 +583,7 @@ TEST(ViscosityScene, FloatingBoxOfFiveHundred_RisesByTheDiscreteBuoyancy) {
   ASSERT_TRUE(inviscid.is_ok);
   const double buoyancy_over_weight = (kFloatDraft + (0.5 * kFloatCellWidth)) / kFloatDraft;
   const double net_acceleration = kGravity * (buoyancy_over_weight - 1.0);
-  const StopRuleBounds bounds = ComputeStopRuleBounds(500.0, 0.01, 0.12);
+  const StopRuleBounds bounds = ComputeStopRuleBounds(kFloatLiquidDensity, 0.01, 0.12);
   const double step_duration = 0.01;
   std::cout << "500 kg/m3: V_z after 20 steps " << viscous.vertical_speed.back() << " m/s viscous, "
             << inviscid.vertical_speed.back() << " inviscid; free rise of the net force "
