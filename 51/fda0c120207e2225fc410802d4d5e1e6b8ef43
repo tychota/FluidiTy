@@ -1,0 +1,47 @@
+src/fluidity/viscosity/solve_viscosity_and_pressure_cpu.cc
+  s_3c9d154010e85d::t_31952a6958bd54 1471-1479
+src/fluidity/viscosity/velocity_solve_cpu.cc
+  s_3c9d154010e85d::t_06c6f7ae09f9ad 29,385-389,391-392,747-758,762,781-788,939,943-960,963-965,974-975,978-1003
+src/fluidity/viscosity/velocity_solve_device_steps.h
+  s_3c9d154010e85d::t_6b65c40cf7a41a 24-33,36,40-42,51-56,60-63,83,88-97,99-107,141-142,145,147,149-150,153-156,158,162-165,169-172,177-179,196-220,223-233,273-275,277,281,301-314,316-335,340-346,392-536,573-583,589-591,636-641,666-669,672,674-685,698,707-708,710,712-713,730-737,750-755,761,776-780,784-788,790,793,809-813,816-819
+src/fluidity/viscosity/velocity_solve_loop.h
+  s_3c9d154010e85d::t_059cd70b9c1395 14,54-56,66-101,108,111,113,115-116,122-123,126-127,133-134,136,141,143-144,149-157,159-162,168
+src/fluidity/viscosity/velocity_solve_steps.h
+  s_3c9d154010e85d::t_79defa3d3a1bec 42-43,247-303
+src/fluidity/viscosity/viscosity_buffers.h
+  s_3c9d154010e85d::t_6e44a43ba11619 20
+src/fluidity/viscosity/viscosity_memory_estimate.cc
+  s_3c9d154010e85d::t_3255abcede0ea9 26
+src/fluidity/viscosity/viscosity_pass_call.h
+  s_3c9d154010e85d::t_b904807d3e3515 25-26,30-31
+src/fluidity/viscosity/viscosity_pass_steps.h
+  s_3c9d154010e85d::t_7c7e6cc509ba3e 32-34,45-46,62,219-222,225-230,342-420,458-468,498-500,522-540
+src/fluidity/viscosity/viscosity_passes_cpu.cc
+  s_3c9d154010e85d::t_89676c11086e6f 25,56-61,219-224,238-245,251-253,255-261,264,314,323-328,330-331,415-416,419-420,424-426,428
+src/fluidity/viscosity/viscosity_passes_gpu.cu
+  s_3c9d154010e85d::t_972baf1b858c8f 57-80,116-137,151,154-155
+src/fluidity/viscosity/viscosity_passes_gpu.h
+  s_3c9d154010e85d::t_9752e27a672814 26,66-74
+src/fluidity/viscosity/viscous_solid_types.h
+  s_3c9d154010e85d::t_b670567b1e3b11 29-30,38,43,97-123
+src/fluidity/viscosity/viscous_solid_types.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_eb346fa921c901 31-32,41,51-52
+tests/viscosity/velocity_solve_steps_in_every_thread_order.test.cc
+  s_3c9d154010e85d::t_a93a2e734d2022 21,27,30-31,135,141,247-417
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "51fda0c120207e2225fc410802d4d5e1e6b8ef43",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
