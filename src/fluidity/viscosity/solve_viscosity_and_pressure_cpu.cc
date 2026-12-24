@@ -270,8 +270,8 @@ ViscosityFailure CheckInputs(
 }
 
 // Whether the call has a term that the GPU solve does not have yet: a sealed gas blob, a blocking material face, a push
-// on a free solid, a near material face or a free solid. The GPU solve gives such a call kRunOnCallFailed (Task 35 adds
-// the terms).
+// on a free solid, a near material face or a free solid. The GPU solve gives such a call kRunOnCallFailed (the coupling
+// task adds the terms).
 bool IsAnyCouplingTerm(const ViscosityInputs& inputs) {
   const pressure::PressureEquations& equations = *inputs.pressure_equations;
   const RatePointInputs& liquid = inputs.rate_point_inputs;
@@ -1319,7 +1319,7 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
-  // The GPU solve has no coupling term yet: it stops before any launch, with every output and the mark untouched.
+  // The GPU solve has no coupling term yet: it stops before any launch, with every output untouched, the mark 0.
   if (buffers.run_on() == RunOn::kGpu && IsAnyCouplingTerm(inputs)) {
     return std::unexpected(BuildFailure(ViscosityError::kRunOnCallFailed));
   }
@@ -1392,7 +1392,7 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
   }
   // The buffers' push array holds max_solids entries, and the BuildRatePoints of step 2 failed with kBuffersTooSmall
   // for more solids than that, so the array holds an entry for every solid here.
-  // The GPU solve gives no push on the solids until Task 35: its result's span is empty.
+  // The GPU solve gives no push on the solids until the coupling task: its result's span is empty.
   const bool is_gpu = buffers.run_on() == RunOn::kGpu;
   const std::size_t solid_count = is_gpu ? 0 : inputs.rate_point_inputs.solids.size();
   const std::span<ViscousPushOnSolid> push_on_solids(arrays.push_on_solids_cpu.data(), solid_count);

@@ -21,9 +21,11 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -59,7 +61,8 @@ constexpr std::size_t kSmallThreadCount = 7;
 // control record in CPU memory.
 class ReplayJointLaunches {
  public:
-  ReplayJointLaunches(const JointState& state, grid::ReplayLaunch launch) : device_(state), launch_(launch) {
+  ReplayJointLaunches(const JointState& state, grid::ReplayLaunch launch, int* read_count)
+      : device_(state), launch_(launch), read_count_(read_count) {
   }
 
   [[nodiscard]] RunOnCallStatus
@@ -86,6 +89,7 @@ class ReplayJointLaunches {
   }
 
   [[nodiscard]] std::expected<void, ViscosityFailure> ReadControl(InnerSolveControl& control) const {
+    ++*read_count_;
     control = *device_.inner.control;
     return {};
   }
@@ -100,6 +104,7 @@ class ReplayJointLaunches {
 
   const JointState& device_;
   grid::ReplayLaunch launch_;
+  int* read_count_;  // The reads of the control record: the loop's only look at the processor.
 };
 
 struct JointRun {
@@ -204,18 +209,41 @@ CallResult SolveOnCpu(JointRun& run, const ViscositySettings& settings, Cancel c
   return call;
 }
 
-CallResult SolveOnReplay(JointRun& run, const ViscositySettings& settings, Cancel cancel, grid::ReplayLaunch launch) {
+// Whether a replay is told the inner solves: the callbacks read the control record at each finished solve, so the
+// production cadence of the loop (no callbacks) is the one the read count is checked on.
+enum class CallbackMode : std::uint8_t {
+  kLogged,
+  kNone,
+};
+
+// The replay of one call: its result and the reads of the control record the loop made.
+struct ReplayCall {
+  CallResult call;
+  int read_count = 0;
+};
+
+ReplayCall SolveOnReplay(
+    JointRun& run,
+    const ViscositySettings& settings,
+    Cancel cancel,
+    grid::ReplayLaunch launch,
+    CallbackMode mode
+) {
   const Callbacks callbacks(cancel);
+  const OnInnerSolveStarting no_starting;
+  const OnInnerSolveFinished no_finished;
+  ReplayCall replayed;
+  int* read_count = &replayed.read_count;
   InnerSolveControl control;
   const JointLoopReplay replay = {
       .control = &control,
-      .run_steps = [launch](const JointSolveRun& joint_run) {
-        ReplayJointLaunches launches(joint_run.state, launch);
+      .run_steps = [launch, read_count](const JointSolveRun& joint_run) {
+        ReplayJointLaunches launches(joint_run.state, launch, read_count);
         return ApplyJointSolveLoop(launches, joint_run);
       },
   };
   const ViscousCouplingArrays no_coupling;
-  CallResult call = BuildCallResult(
+  replayed.call = BuildCallResult(
       run,
       SolveViscosityAndPressureThroughLoop(
           run.fixture->ToViscosityInputs(),
@@ -224,13 +252,13 @@ CallResult SolveOnReplay(JointRun& run, const ViscositySettings& settings, Cance
           run.fixture->buffers(),
           run.solved->arrays,
           no_coupling,
-          callbacks.starting,
-          callbacks.finished,
+          mode == CallbackMode::kLogged ? callbacks.starting : no_starting,
+          mode == CallbackMode::kLogged ? callbacks.finished : no_finished,
           replay
       )
   );
-  call.callbacks = callbacks.log;
-  return call;
+  replayed.call.callbacks = callbacks.log;
+  return replayed;
 }
 
 std::array<grid::ReplayLaunch, 4> BuildLaunches() {
@@ -248,6 +276,15 @@ void CheckSameCall(const CallResult& replay, const CallResult& cpu, const std::s
   if (!cpu.result.has_value()) {
     EXPECT_EQ(replay.result.error().error, cpu.result.error().error) << what;
     EXPECT_EQ(replay.result.error().face_piece_index.value, cpu.result.error().face_piece_index.value) << what;
+    EXPECT_EQ(replay.result.error().cell_index.value, cpu.result.error().cell_index.value) << what;
+    EXPECT_EQ(
+        std::bit_cast<std::uint64_t>(replay.result.error().magnitude),
+        std::bit_cast<std::uint64_t>(cpu.result.error().magnitude)
+    ) << what;
+    EXPECT_EQ(
+        std::bit_cast<std::uint64_t>(replay.result.error().limit),
+        std::bit_cast<std::uint64_t>(cpu.result.error().limit)
+    ) << what;
     return;
   }
   EXPECT_EQ(replay.pressure_words, cpu.pressure_words) << what;
@@ -283,7 +320,11 @@ TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, Accepted_MatchesTheCpuCal
   ASSERT_TRUE(cpu.result.has_value());
   EXPECT_GE(cpu.result->velocity_solve_count, 1);
   for (const grid::ReplayLaunch launch : BuildLaunches()) {
-    CheckSameCall(SolveOnReplay(*run, settings, kNoCancel, launch), cpu, ToLaunchMessage(launch));
+    CheckSameCall(
+        SolveOnReplay(*run, settings, kNoCancel, launch, CallbackMode::kLogged).call,
+        cpu,
+        ToLaunchMessage(launch)
+    );
   }
 }
 
@@ -295,7 +336,11 @@ TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, CancelAfterTheFirstInnerS
   ASSERT_FALSE(cpu.result.has_value());
   EXPECT_EQ(cpu.result.error().error, ViscosityError::kCancelled);
   for (const grid::ReplayLaunch launch : BuildLaunches()) {
-    CheckSameCall(SolveOnReplay(*run, settings, kCancelAfterFirstSolve, launch), cpu, ToLaunchMessage(launch));
+    CheckSameCall(
+        SolveOnReplay(*run, settings, kCancelAfterFirstSolve, launch, CallbackMode::kLogged).call,
+        cpu,
+        ToLaunchMessage(launch)
+    );
   }
 }
 
@@ -308,7 +353,90 @@ TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, InnerSolveWithOneIteratio
   ASSERT_FALSE(cpu.result.has_value());
   EXPECT_EQ(cpu.result.error().error, ViscosityError::kVelocitySolveDidNotConverge);
   for (const grid::ReplayLaunch launch : BuildLaunches()) {
-    CheckSameCall(SolveOnReplay(*run, settings, kNoCancel, launch), cpu, ToLaunchMessage(launch));
+    CheckSameCall(
+        SolveOnReplay(*run, settings, kNoCancel, launch, CallbackMode::kLogged).call,
+        cpu,
+        ToLaunchMessage(launch)
+    );
+  }
+}
+
+// The production cadence: no callbacks, so the loop's own reads are the only ones. An accepted solve reads the control
+// record once for each outer iteration (pressure_iteration_count counts the corrections, so one more pass than that),
+// and a launch never reads it.
+TEST(
+    SolveViscosityAndPressureStepsInEveryThreadOrder,
+    AcceptedWithoutCallbacks_ReadsTheRecordOnceForEachOuterIteration
+) {
+  const std::unique_ptr<JointRun> run = BuildChannelRun();
+  ASSERT_NE(run, nullptr);
+  const ViscositySettings settings;
+  const CallResult cpu = SolveOnCpu(*run, settings, kNoCancel);
+  ASSERT_TRUE(cpu.result.has_value());
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    const ReplayCall replayed = SolveOnReplay(*run, settings, kNoCancel, launch, CallbackMode::kNone);
+    ASSERT_TRUE(replayed.call.result.has_value()) << ToLaunchMessage(launch);
+    EXPECT_EQ(replayed.call.pressure_words, cpu.pressure_words) << ToLaunchMessage(launch);
+    EXPECT_EQ(replayed.call.velocity_words, cpu.velocity_words) << ToLaunchMessage(launch);
+    EXPECT_EQ(replayed.read_count, replayed.call.result->pressure_iteration_count + 1) << ToLaunchMessage(launch);
+  }
+}
+
+// A failure inside an inner solve, without callbacks: the failure is the control record's, found by the one read of the
+// outer iteration, and equals the CPU's in every field.
+TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, InnerSolveThatFailsWithoutCallbacks_IsTheCpuFailure) {
+  const std::unique_ptr<JointRun> run = BuildChannelRun();
+  ASSERT_NE(run, nullptr);
+  ViscositySettings settings;
+  settings.velocity_solve.max_iterations = 1;
+  const CallResult cpu = SolveOnCpu(*run, settings, kNoCancel);
+  ASSERT_FALSE(cpu.result.has_value());
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    const ReplayCall replayed = SolveOnReplay(*run, settings, kNoCancel, launch, CallbackMode::kNone);
+    ASSERT_FALSE(replayed.call.result.has_value()) << ToLaunchMessage(launch);
+    EXPECT_EQ(replayed.call.result.error().error, cpu.result.error().error) << ToLaunchMessage(launch);
+    EXPECT_EQ(replayed.read_count, 1) << ToLaunchMessage(launch);
+  }
+}
+
+// The two failures of the direction step, with the keys the step offers and the failure FindJointFailureOfKey finds
+// again from the smallest key: a cell whose diagonal is 0 with a volume error that is not 0 is
+// kPressureSolveDidNotConverge with its volume error, and a volume error that is NaN is kNotFinite with the direction
+// it gave, as the CPU's loop reports them. The smaller cell wins whichever thread ran first.
+TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, DirectionStepFailures_AreFoundAgainFromTheSmallestKey) {
+  constexpr std::size_t kCells = 6;
+  std::array<double, kCells> imbalance = {0.5, 0.25, std::numeric_limits<double>::quiet_NaN(), 0.0, 0.5, 0.0};
+  std::array<double, kCells> diagonal = {2.0, 0.0, 4.0, 0.0, 0.0, 3.0};
+  std::array<double, kCells> direction = {};
+  InnerSolveControl control;
+  JointState state;
+  state.inner.control = &control;
+  state.imbalance = imbalance.data();
+  state.pressure_diagonal = diagonal.data();
+  state.cell_place_count = kCells;
+  JointStageArgs args;
+  args.output = direction.data();
+  for (const grid::LaunchOrder order : grid::kLaunchOrders) {
+    control = InnerSolveControl{};
+    const grid::ReplayLaunch launch = {.order = order, .thread_count = 0};
+    grid::ApplyEveryThreadOfLaunch(kCells, launch, [&](std::size_t item) {
+      const std::uint64_t key =
+          ApplyJointStageAt(state, JointStage::kDirection, args, static_cast<std::uint32_t>(item));
+      control.status.failure_key = std::min(control.status.failure_key, key);
+      return true;
+    });
+    ASSERT_NE(control.status.failure_key, kNoFailureKey);
+    const ViscosityFailure first = FindJointFailureOfKey(state, direction.data(), control.status.failure_key);
+    EXPECT_EQ(first.error, ViscosityError::kPressureSolveDidNotConverge);
+    EXPECT_EQ(first.cell_index.value, 1U);
+    EXPECT_EQ(first.magnitude, 0.25);
+    EXPECT_EQ(first.face_piece_index.value, grid::kNoIndex);
+    // Cell 2: the NaN volume error divided by a diagonal above 0 is not finite.
+    const ViscosityFailure not_finite =
+        FindJointFailureOfKey(state, direction.data(), ToViscosityFailureKey(kPassJointDirection, 2, 1, 2));
+    EXPECT_EQ(not_finite.error, ViscosityError::kNotFinite);
+    EXPECT_EQ(not_finite.cell_index.value, 2U);
+    EXPECT_TRUE(std::isnan(not_finite.magnitude));
   }
 }
 

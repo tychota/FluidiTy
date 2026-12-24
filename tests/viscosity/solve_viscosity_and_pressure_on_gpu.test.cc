@@ -294,7 +294,7 @@ TEST(SolveViscosityAndPressure, OnGpuTwice_SameFields) {
 }
 
 // A scene with a free solid: the GPU solve has no free solid term until the coupling task, so the call stops before any
-// launch, with every output as the caller left it and the mark 0.
+// launch, with every output as the caller left it and the mark 0 (the call sets the mark to 0 first).
 TEST(SolveViscosityAndPressure, OnGpuWithAFreeSolid_IsRunOnCallFailedWithOutputsUntouched) {
   const testing::FloatingCubeSettings settings = {
       .domain = {.x = 0.08, .y = 0.08, .z = 0.08},
@@ -310,7 +310,7 @@ TEST(SolveViscosityAndPressure, OnGpuWithAFreeSolid_IsRunOnCallFailedWithOutputs
   const Solved gpu = SolveOnGpu(*both, ViscositySettings{});
   ASSERT_FALSE(gpu.result.has_value());
   EXPECT_EQ(gpu.result.error().error, ViscosityError::kRunOnCallFailed);
-  EXPECT_EQ(gpu.step_try, kStaleMark);
+  EXPECT_EQ(gpu.step_try, 0U);
   EXPECT_TRUE(std::ranges::all_of(gpu.pressure, [](double value) {
     return value == kSentinel;
   }));

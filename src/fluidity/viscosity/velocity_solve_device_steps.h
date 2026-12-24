@@ -3,7 +3,8 @@
 //
 // Purpose: give the GPU's launches of viscosity/velocity_solve_gpu.cu and the CPU replay test the same code for each
 //   step of the conjugate gradient solve of viscosity/velocity_solve.h, so the GPU adds the same numbers in the same
-//   order as the CPU and writes the same bits, with no read of the GPU by the CPU inside the solve.
+//   order as the CPU and writes the same bits, with no read of the GPU by the CPU inside the solve (the one read is the
+//   control record, after the launches).
 //
 // Idea: the CPU solve is a loop whose every decision is a number the CPU has just computed. Here each decision is made
 //   by a one-thread step that reads the numbers an earlier launch left in the control record (InnerSolveControl) and
@@ -51,6 +52,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "fluidity/base/cpu_and_gpu.h"

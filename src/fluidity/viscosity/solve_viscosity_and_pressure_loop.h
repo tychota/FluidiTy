@@ -2,21 +2,22 @@
 // CPU replay that tests it.
 //
 // Purpose: run steps 3 to 7 of the joint solve (viscosity/solve_viscosity_and_pressure.h) on arrays that live on one
-//   processor, with the CPU reading the processor only once for each outer iteration.
+//   processor, with viscosity's own CPU reads of the processor once for each outer iteration and none inside an inner
+//   solve.
 //
 // Idea: the outer loop of the CPU solve is a list of calls, each of which uses the result of the one before. Here each
 //   call is a launch of a step of viscosity/solve_viscosity_and_pressure_steps.h or of the inner solve
 //   (viscosity/velocity_solve_loop.h), or one of pressure's pieces (pressure/coupled_solve_pieces.h), which run on the
 //   processor of the equations and return when they have finished. The launches return at once and gate themselves on
 //   the control record, so a failure on the GPU stops every later launch and leaves the first failure in the record.
-//   The CPU reads the control record once for each outer iteration, after the flow imbalance check of the pressure
-//   module (whose report, the two imbalance norms and their limits, is the one small record the CPU needs to decide
-//   whether to go on), and once before it returns any other failure, so that a failure the GPU found earlier than the
+//   Viscosity reads its 160-byte control record once for each outer iteration, after the flow imbalance check of the
+//   pressure module, and once before it returns any other failure, so that a failure the GPU found earlier than the
 //   caller's wins. Between two reads, launches and pieces may run on garbage after a failure; they return no failure
 //   that the read does not override and write nothing the call returns. The flag `cancel_requested` is read by the CPU
 //   before each inner solve, the candidate's and the direction's, as the CPU solve does. The callbacks of the private
 //   forms are told as the CPU solve tells them; the finished callback reads the record first, so it hears of a solve
-//   that finished.
+//   that finished. Pressure's pieces are not counted in that cadence: each allocates its own one-entry state and reads
+//   its stage states on every call, as the pressure design accepts (decision 43); viscosity adds no read of its own.
 //   The loop is a template over a launcher, so the CPU replay test runs the whole outer loop on CPU arrays, thread by
 //   thread in launch order or in reverse, and compares it with the CPU solve bit for bit.
 //

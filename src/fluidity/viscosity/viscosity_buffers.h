@@ -260,7 +260,8 @@ struct ViscosityArrays {
   Buffer<double> input_ingredient_viscosity;
   Buffer<ViscosityStatusRecord> status_record;  // One record on the GPU; empty on the CPU.
   // The control record of the GPU solves (velocity_solve_device_steps.h): one on the GPU, written by the GPU's
-  // one-thread steps and read by the CPU once for each outer iteration; empty on the CPU.
+  // one-thread steps and read by viscosity once for each outer iteration (nothing inside an inner solve; pressure's
+  // pieces read their own stage states); empty on the CPU.
   Buffer<InnerSolveControl> solve_control;
   std::optional<SumBuffers> sum_buffers;
   std::optional<OrderBuffers> order_buffers;

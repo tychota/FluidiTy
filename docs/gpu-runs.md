@@ -561,6 +561,13 @@ one of them and runs the whole scene list on the GPU and compares it with the CP
   on the GPU yet. The time of a solve of two million equations (`PressureScenes.TwoMillionEquations_Converges`) is the
   first figure to read from the notes.
 
+## What to look for: viscosity (the GPU tests of the inner solve and the joint solve)
+
+- Launch count: an inner solve queues every launch of its `max_iterations` iterations without a read, about 5,898 at
+  the default 256 iterations, and those after the solve is accepted are full-grid no-ops. Measure the launches and the
+  seconds per outer iteration on the syrup sizing, and write them here; if the no-op launches dominate, the loop may
+  queue iterations in batches.
+
 ## What the single run cannot show
 
 The one planned run uses one RTX 5060 Ti (`sm_120`) on one Windows machine with one driver. It cannot show:
