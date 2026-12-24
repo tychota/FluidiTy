@@ -308,6 +308,7 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
   arrays.solid_push_partials = taker.TakeBuffer<double>(std::uint64_t{block_count} * settings.max_solids * kPushValues);
   arrays.push_on_solids = taker.TakeBuffer<double>(std::uint64_t{settings.max_solids} * kPushValues);
   arrays.push_on_solids_cpu = taker.TakeCpuBuffer<ViscousPushOnSolid>(settings.max_solids);
+  arrays.blocking_face_marks_cpu = taker.TakeCpuBuffer<std::uint8_t>(settings.max_material_faces);
   if (is_gpu_run) {
     arrays.first_point_of_cell = taker.TakeBuffer<std::uint32_t>(cells + 1);
     arrays.first_coefficient_of_cell = taker.TakeBuffer<std::uint32_t>(cells + 1);

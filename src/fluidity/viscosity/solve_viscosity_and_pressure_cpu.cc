@@ -271,19 +271,6 @@ ViscosityFailure CheckInputs(
   return {};
 }
 
-// Whether the call has a term that the GPU solve does not have yet: a sealed gas blob, a blocking material face, a push
-// on a free solid, a near material face or a free solid. The GPU solve gives such a call kRunOnCallFailed (the coupling
-// task adds the terms).
-bool IsAnyCouplingTerm(const ViscosityInputs& inputs) {
-  const pressure::PressureEquations& equations = *inputs.pressure_equations;
-  const RatePointInputs& liquid = inputs.rate_point_inputs;
-  const bool is_pressure_coupled = equations.sealed_gas_blob_count > 0 || equations.blocking_material_face_count > 0
-      || !equations.free_solid_pushes.empty();
-  const bool is_liquid_coupled =
-      !liquid.material_faces.empty() || !liquid.free_solids.empty() || !inputs.blocking_material_faces.empty();
-  return is_pressure_coupled || is_liquid_coupled;
-}
-
 // Whether two doubles hold the same bits.
 bool AreBitsEqual(double first, double second) {
   return std::bit_cast<std::uint64_t>(first) == std::bit_cast<std::uint64_t>(second);
@@ -312,17 +299,17 @@ ViscosityFailure BuildFaceInputFailure(grid::FacePlaceIndex face_piece_index, co
 // at and limit the number of blocking faces for the first; the same index and limit 0 for the second; the place number
 // of the near face's piece and that of the blocking face's for the third; the value of the near face and that of the
 // blocking face for the fourth to the seventh. The last names the blocking face's piece (magnitude its index). The
-// buffers' blocking_material_velocity serves as the mark of the blocking faces already pointed at: it is overwritten by
-// the next inner solve.
+// buffers' blocking_face_marks_cpu serves as the mark of the blocking faces already pointed at. The check reads only
+// the caller's spans (CPU memory) and that CPU array, so it is the same on either processor.
 //
 // Requires: BuildRatePoints succeeded for these near faces, so the near faces fit the buffers and each index below
 // kNoBlockingFace is below their number.
 std::expected<void, ViscosityFailure> CheckBlockingFacesHaveOneSource(const SolveContext& context) {
-  double* pointed_at = context.buffers->arrays().blocking_material_velocity.data();
+  std::uint8_t* pointed_at = context.buffers->arrays().blocking_face_marks_cpu.data();
   const std::size_t near_face_count = context.near_faces.size();
   const std::size_t blocking_face_count = context.blocking_faces.size();
   for (std::size_t near_face = 0; near_face < near_face_count; ++near_face) {
-    pointed_at[near_face] = 0.0;
+    pointed_at[near_face] = 0;
   }
   for (const ViscousMaterialFace& near_face : context.near_faces) {
     const std::uint32_t blocking_index = near_face.blocking_face_index;
@@ -336,13 +323,13 @@ std::expected<void, ViscosityFailure> CheckBlockingFacesHaveOneSource(const Solv
           {.magnitude = static_cast<double>(blocking_index), .limit = static_cast<double>(blocking_face_count)}
       ));
     }
-    if (pointed_at[blocking_index] != 0.0) {
+    if (pointed_at[blocking_index] != 0) {
       return std::unexpected(BuildFaceInputFailure(
           near_face.face_piece_index,
           {.magnitude = static_cast<double>(blocking_index), .limit = 0.0}
       ));
     }
-    pointed_at[blocking_index] = 1.0;
+    pointed_at[blocking_index] = 1;
     const pressure::BlockingMaterialFace& blocking_face = context.blocking_faces[blocking_index];
     if (near_face.face_piece_index.value != blocking_face.face_piece_index.value) {
       return std::unexpected(BuildFaceInputFailure(
@@ -379,7 +366,7 @@ std::expected<void, ViscosityFailure> CheckBlockingFacesHaveOneSource(const Solv
     }
   }
   for (std::size_t blocking_index = 0; blocking_index < blocking_face_count; ++blocking_index) {
-    const bool has_near_face = blocking_index < near_face_count && pointed_at[blocking_index] != 0.0;
+    const bool has_near_face = blocking_index < near_face_count && pointed_at[blocking_index] != 0;
     if (!has_near_face) {
       return std::unexpected(BuildFaceInputFailure(
           context.blocking_faces[blocking_index].face_piece_index,
@@ -1216,11 +1203,15 @@ CopyOutputValues(const Buffer<double>& from, std::size_t count, Buffer<double>& 
   return {};
 }
 
-// Binds the blobs' vectors to the viscosity buffers' sealed_gas_blob_vectors and zeroes the first `blob_count` entries
-// of each, so a call starts from the same values whatever the call before left. Allocates nothing. Fails
-// kBuffersTooSmall (magnitude the blob count, limit the buffers' blob count) when the equations hold more sealed gas
-// blobs than the buffers were built for, before any vector is written.
-std::expected<BlobWork, ViscosityFailure> BindBlobWork(ViscosityBuffers& buffers, std::uint32_t blob_count) {
+// Binds the blobs' vectors to the viscosity buffers' sealed_gas_blob_vectors and, when `is_zeroed_here`, zeroes the
+// first `blob_count` entries of each, so a call starts from the same values whatever the call before left. The CPU
+// solve's own steps need it; the launch loop zeroes the vectors with its first launches (ApplyJointSolveLoop), on the
+// GPU, where they are GPU memory, and in the replay of the tests, which then proves the launches on vectors that the
+// call before left with values. Allocates nothing.
+// Fails kBuffersTooSmall (magnitude the blob count, limit the buffers' blob count) when the equations hold more sealed
+// gas blobs than the buffers were built for, before any vector is written.
+std::expected<BlobWork, ViscosityFailure>
+BindBlobWork(ViscosityBuffers& buffers, std::uint32_t blob_count, bool is_zeroed_here) {
   ViscosityArrays& arrays = buffers.arrays();
   const std::uint32_t max_blob_count = buffers.settings().max_sealed_gas_blobs;
   // BuildViscosityBuffers always takes kSealedGasBlobVectors vectors; a debug assertion states it, and no test can
@@ -1234,9 +1225,11 @@ std::expected<BlobWork, ViscosityFailure> BindBlobWork(ViscosityBuffers& buffers
     return std::unexpected(failure);
   }
   std::vector<Buffer<double>>& vectors = arrays.sealed_gas_blob_vectors;
-  for (Buffer<double>& vector : vectors) {
-    for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
-      vector.data()[blob] = 0.0;
+  if (is_zeroed_here) {
+    for (Buffer<double>& vector : vectors) {
+      for (std::uint32_t blob = 0; blob < blob_count; ++blob) {
+        vector.data()[blob] = 0.0;
+      }
     }
   }
   const std::span<Buffer<double>> all_vectors(vectors);
@@ -1293,6 +1286,46 @@ std::expected<void, ViscosityFailure> WritePressureAndVelocity(
   return {};
 }
 
+// Step 9's coupling outputs, each read from its array of the buffers into the caller's span (CPU memory), on either
+// processor: the accepted q of each sealed gas blob, the solved velocity of each blocking-material face (the w of the
+// near face that points at it, which the last inner solve copied into the buffers' blocking_material_velocity), the w
+// of each near face and the motion of each free solid. The last inner solve of an accepted call is the candidate's, so
+// the arrays hold the accepted velocity. Four reads at most, of 8 bytes for each blob, blocking face and near face and
+// 48 for each free solid, once for each call. Fails with the buffer failure of a read on the GPU.
+std::expected<void, ViscosityFailure> ReadCouplingOutputs(
+    const SolveContext& context,
+    const pressure::SolvedArrays& outputs,
+    const ViscousCouplingArrays& extra
+) {
+  const ViscosityArrays& arrays = context.buffers->arrays();
+  const std::span<double> blob_pressure = outputs.sealed_gas_pressure;
+  const std::span<double> blocking_velocity = outputs.blocking_material_velocity_after_pressure;
+  const std::span<double> near_face_velocity = extra.material_face_velocity_after_solve;
+  const std::span<double> free_solid_motion = extra.free_solid_motion;
+  const std::array<std::expected<void, BufferError>, 4> reads = {
+      blob_pressure.empty() ? std::expected<void, BufferError>{}
+                            : ReadBuffer<double>(context.blobs->pressure, 0, blob_pressure),
+      blocking_velocity.empty() ? std::expected<void, BufferError>{}
+                                : ReadBuffer<double>(arrays.blocking_material_velocity, 0, blocking_velocity),
+      near_face_velocity.empty() ? std::expected<void, BufferError>{}
+                                 : ReadBuffer<double>(arrays.material_face_velocity, 0, near_face_velocity),
+      free_solid_motion.empty() ? std::expected<void, BufferError>{}
+                                : ReadBuffer<double>(arrays.free_solid_motion, 0, free_solid_motion),
+  };
+  const std::array<std::size_t, 4> byte_counts = {
+      blob_pressure.size_bytes(),
+      blocking_velocity.size_bytes(),
+      near_face_velocity.size_bytes(),
+      free_solid_motion.size_bytes(),
+  };
+  for (std::size_t read = 0; read < reads.size(); ++read) {
+    if (!reads[read].has_value()) {
+      return std::unexpected(ToViscosityFailure(reads[read].error(), byte_counts[read]));
+    }
+  }
+  return {};
+}
+
 // The joint solve with the callbacks of the private forms; both may be empty. The public call and the private forms
 // are this function with their callbacks.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): the two callbacks are named at the three calls below.
@@ -1313,10 +1346,6 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
   const ViscosityFailure problem = CheckInputs(inputs, settings, buffers, outputs, extra);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
-  }
-  // The GPU solve has no coupling term yet: it stops before any launch, with every output untouched, the mark 0.
-  if (buffers.run_on() == RunOn::kGpu && IsAnyCouplingTerm(inputs)) {
-    return std::unexpected(BuildFailure(ViscosityError::kRunOnCallFailed));
   }
   SolveContext context;
   context.equations = inputs.pressure_equations;
@@ -1340,8 +1369,11 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
   }
   // The sealed gas blobs' vectors are the buffers' own, one value for each blob (none without a blob). Nothing in them
   // reaches the outputs before step 9.
-  const std::expected<BlobWork, ViscosityFailure> blob_work =
-      BindBlobWork(buffers, context.equations->sealed_gas_blob_count);
+  const std::expected<BlobWork, ViscosityFailure> blob_work = BindBlobWork(
+      buffers,
+      context.equations->sealed_gas_blob_count,
+      replay == nullptr && buffers.run_on() == RunOn::kCpu
+  );
   if (!blob_work.has_value()) {
     return std::unexpected(blob_work.error());
   }
@@ -1414,26 +1446,13 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
   if (!written.has_value()) {
     return std::unexpected(written.error());
   }
-  // The accepted q of each blob: this step's value, never the carried one of the step before.
-  for (std::uint32_t blob = 0; blob < context.blobs->count; ++blob) {
-    outputs.sealed_gas_pressure[blob] = context.blobs->pressure.data()[blob];
+  // The coupling outputs, in CPU memory; the blobs' q is this step's value, never the carried one of the step before.
+  const std::expected<void, ViscosityFailure> read = ReadCouplingOutputs(context, outputs, extra);
+  if (!read.has_value()) {
+    return std::unexpected(read.error());
   }
   if (on_output_array_written && context.blobs->count > 0) {
     on_output_array_written(3);
-  }
-  // The coupling values of the accepted velocity: entry k of the blocking faces' velocity is the solved w of the near
-  // face that points at k (not the elimination of pressure::ComputeBlockingMaterialVelocities), then each near face's
-  // w and each free solid's motion.
-  GatherBlockingVelocities(
-      context,
-      arrays.material_face_velocity.data(),
-      outputs.blocking_material_velocity_after_pressure.data()
-  );
-  for (std::size_t near_face = 0; near_face < near_face_velocity.size(); ++near_face) {
-    extra.material_face_velocity_after_solve[near_face] = near_face_velocity[near_face];
-  }
-  for (std::size_t value = 0; value < free_solid_motion.size(); ++value) {
-    extra.free_solid_motion[value] = free_solid_motion[value];
   }
   outputs.step_try = context.equations->step_try;
   ViscosityResult result;

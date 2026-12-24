@@ -57,7 +57,7 @@ inline constexpr std::uint32_t kPassJointBlobMove = 18;
 // The steps of the joint solve outside the inner solve.
 enum class JointStage : std::uint8_t {
   kConnectionScale,  // A thread for each face place: face inertia over the diagonal, 0 at a given face.
-  kFillCells,  // A thread for each cell place: args.output = 0.
+  kFillCells,  // A thread for each cell place (or each blob, for a blob array): args.output = 0.
   kBaseMomentum,  // A thread for each face place: the base momentum.
   kAddBase,  // A thread for each face place: momentum += base momentum.
   kDirection,  // A thread for each cell place: args.output = volume error over the diagonal.

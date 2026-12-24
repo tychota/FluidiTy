@@ -186,6 +186,13 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
           1,
           MemoryWhere::kCpu
       ),
+      BuildEntry(
+          "viscosity: blocking face marks, CPU copy",
+          settings.max_material_faces,
+          kElementBytes<std::uint8_t>,
+          1,
+          MemoryWhere::kCpu
+      ),
   };
 
   // Step 6: the work arrays of the GPU build, the copies of the caller's spans and the status record, on the GPU only.

@@ -176,6 +176,22 @@ class Runner {
     return std::unexpected(ComputeEarlierFailure(ToViscosityFailure(result.error())));
   }
 
+  // Step 2's last part: zeroes the first blob_count entries of every sealed gas blob vector, so the call starts from
+  // the same values whatever the call before left (the CPU solve does it on the host, BindBlobWork). One launch for
+  // each vector; none for a call without a blob.
+  std::expected<void, ViscosityFailure> ApplyBlobStart() {
+    for (Buffer<double>& vector : run_.buffers.arrays().sealed_gas_blob_vectors) {
+      JointStageArgs fill_args;
+      fill_args.output = vector.data();
+      if (const std::expected<void, ViscosityFailure> filled =
+              Launch(JointStage::kFillCells, fill_args, run_.state.blob_count);
+          !filled.has_value()) {
+        return filled;
+      }
+    }
+    return {};
+  }
+
   // Step 3: the velocity diagonal, the connection scale of each face and the pressure diagonal (the pressure's own
   // weight with that scale).
   std::expected<void, ViscosityFailure> ApplyDiagonals() {
@@ -646,8 +662,8 @@ class Runner {
 }  // namespace joint_loop_detail
 
 // Steps 3 to 7 of the joint solve over `run`, with `launches` for the launches and the reads of the control record:
-// writes the record's start, the diagonals and the base momentum, then the outer loop. Gives the report of the accepted
-// check with the solve counts of the record, or the failure.
+// writes the record's start, zeroes the blob vectors, finds the diagonals and the base momentum, then runs the outer
+// loop. Gives the report of the accepted check with the solve counts of the record, or the failure.
 //
 // Requires: BuildRatePoints succeeded for the call's inputs and the checks of the joint solve passed (the arrays are
 //   bound to one grid and all on the processor the launcher runs on) and the one-source checks of the near faces.
@@ -662,6 +678,9 @@ std::expected<JointResult, ViscosityFailure> ApplyJointSolveLoop(Launches& launc
   if (const std::expected<void, ViscosityFailure> written = launches.WriteControl(start_control);
       !written.has_value()) {
     return std::unexpected(written.error());
+  }
+  if (const std::expected<void, ViscosityFailure> blobs_started = runner.ApplyBlobStart(); !blobs_started.has_value()) {
+    return std::unexpected(blobs_started.error());
   }
   if (const std::expected<void, ViscosityFailure> diagonals = runner.ApplyDiagonals(); !diagonals.has_value()) {
     return std::unexpected(diagonals.error());

@@ -4,17 +4,21 @@
 // channel whose velocity before pressure has flow imbalance in most cells, and compares it with the CPU's solve of the
 // same scene (design 06 section 6): each solved velocity within 1e-9 m/s + 1e-7 x the largest speed, each pressure
 // within 1e-6 Pa + 1e-6 x the largest pressure, one value at a time; the counts of outer iterations, inner solves and
-// inner iterations exactly. The GPU solve is also run twice and must write the same words. A scene with a free solid
-// (a term the GPU solve does not have until the coupling task) gives kRunOnCallFailed before any launch, with every
-// output untouched and the mark 0. The stack of the joint steps' GPU function is pinned: kJointSolveStackBytes is at
-// least what the compiler sized.
+// inner iterations exactly. The GPU solve is also run twice and must write the same words.
 //
-// The GPU solve gives the push on the solids as the CPU solve does: the same count of entries, each number within the
-// velocity bound.
+// The coupling terms are run on the GPU too, each scene against the CPU: a free cube, two free cubes (the 6 x 6 blocks
+// and the sums of two solids), the coupled terms scene (a sealed blob, a near face over a blocking face, a free plate
+// with its solid point coefficients), a layer of springs (near faces over blocking faces) and a gas column (blobs).
+// Each value of the coupling outputs is compared on its own: the blobs' pressure within the pressure bound, the
+// blocking faces' and near faces' velocities, the free solids' motion and the viscous push on each solid within 1e-9 +
+// 1e-7 x the largest magnitude of its array (the push: of its own value). The solve counts are equal exactly.
+//
+// The stack of the joint steps' GPU function is pinned: kJointSolveStackBytes is at least what the compiler sized.
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -24,6 +28,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -73,7 +78,11 @@ struct TwoProcessors {
       std::unexpected(pressure::PressureFailure{});
   std::optional<grid::CellValues<double>> gpu_pressure;
   std::optional<grid::FaceValues<double>> gpu_velocity;
+  // The coupling spans of the GPU's solve: CPU memory that the call writes by copies at its end (the blobs' pressure,
+  // the blocking faces' velocity, the near faces' w and the free solids' motion), over the vectors of `gpu_held`.
+  std::unique_ptr<testing::HeldSolvedArrays> gpu_held;
   pressure::SolvedArrays gpu_arrays;
+  ViscousCouplingArrays gpu_extra;
   std::size_t cell_place_count = 0;
   std::size_t face_place_count = 0;
 };
@@ -119,7 +128,8 @@ std::unique_ptr<TwoProcessors> BuildTwoProcessors(std::unique_ptr<RatePointFixtu
     ADD_FAILURE() << "the equations did not rebuild";
     return nullptr;
   }
-  both->cpu_solved = testing::BuildHeldSolvedArrays(cpu_grid);
+  both->cpu_solved = testing::BuildHeldSolvedArrays(cpu);
+  both->gpu_held = testing::BuildHeldSolvedArrays(cpu);
   both->rate_mirror = testing::BuildGpuRatePointMirror(cpu);
   const std::vector<grid::CellId> active_cells = FindActiveCells(cpu_grid);
   const grid::GridInputs grid_inputs = {
@@ -130,7 +140,8 @@ std::unique_ptr<TwoProcessors> BuildTwoProcessors(std::unique_ptr<RatePointFixtu
   const grid::GridSettings grid_settings = {.max_cell_blocks = cpu_grid.counts().cell_blocks, .run_on = RunOn::kGpu};
   std::expected<grid::TestGrid, grid::GridFailure> equation_grid = grid::BuildTestGrid(grid_inputs, grid_settings);
   EXPECT_TRUE(equation_grid.has_value());
-  if (both->cpu_solved == nullptr || both->rate_mirror == nullptr || !equation_grid.has_value()) {
+  if (both->cpu_solved == nullptr || both->gpu_held == nullptr || both->rate_mirror == nullptr
+      || !equation_grid.has_value()) {
     return nullptr;
   }
   both->equation_mirror =
@@ -150,7 +161,10 @@ std::unique_ptr<TwoProcessors> BuildTwoProcessors(std::unique_ptr<RatePointFixtu
   if (!both->gpu_equations.has_value() || !both->gpu_pressure.has_value() || !both->gpu_velocity.has_value()) {
     return nullptr;
   }
-  both->gpu_arrays = {.pressure = &*both->gpu_pressure, .velocity_after_pressure = &*both->gpu_velocity};
+  both->gpu_arrays = both->gpu_held->arrays;
+  both->gpu_arrays.pressure = &*both->gpu_pressure;
+  both->gpu_arrays.velocity_after_pressure = &*both->gpu_velocity;
+  both->gpu_extra = both->gpu_held->extra;
   return both;
 }
 
@@ -176,15 +190,46 @@ struct Solved {
   std::vector<double> pressure;
   std::vector<double> velocity;
   std::uint64_t step_try = 0;
+  // What the call wrote to the coupling spans: the blobs' q, the blocking faces' velocity, the near faces' w and the
+  // free solids' motion.
+  std::vector<double> sealed_gas_pressure;
+  std::vector<double> blocking_velocity;
+  std::vector<double> near_face_velocity;
+  std::vector<double> free_solid_motion;
+  std::vector<ViscousPushOnSolid> push;
 };
+
+// Copies what a call wrote to its coupling spans, and its push, into `solved`.
+void ReadCouplingOutputs(const pressure::SolvedArrays& outputs, const ViscousCouplingArrays& extra, Solved& solved) {
+  solved.sealed_gas_pressure.assign(outputs.sealed_gas_pressure.begin(), outputs.sealed_gas_pressure.end());
+  solved.blocking_velocity.assign(
+      outputs.blocking_material_velocity_after_pressure.begin(),
+      outputs.blocking_material_velocity_after_pressure.end()
+  );
+  solved.near_face_velocity.assign(
+      extra.material_face_velocity_after_solve.begin(),
+      extra.material_face_velocity_after_solve.end()
+  );
+  solved.free_solid_motion.assign(extra.free_solid_motion.begin(), extra.free_solid_motion.end());
+  if (solved.result.has_value()) {
+    solved.push.assign(solved.result->viscous_push_on_solids.begin(), solved.result->viscous_push_on_solids.end());
+  }
+}
 
 Solved SolveOnCpu(TwoProcessors& both, const ViscositySettings& settings) {
   Solved solved;
   pressure::SolvedArrays& outputs = both.cpu_solved->arrays;
   outputs.step_try = kStaleMark;
-  solved.result =
-      SolveViscosityAndPressure(both.fixture->ToViscosityInputs(), settings, nullptr, both.fixture->buffers(), outputs);
+  solved.result = SolveViscosityAndPressure(
+      both.fixture->ToViscosityInputs(),
+      settings,
+      nullptr,
+      both.fixture->buffers(),
+      outputs,
+      both.cpu_solved->extra
+  );
   solved.step_try = outputs.step_try;
+  ReadCouplingOutputs(outputs, both.cpu_solved->extra, solved);
   solved.pressure.assign(outputs.pressure->data(), outputs.pressure->data() + both.cell_place_count);
   solved.velocity.assign(
       outputs.velocity_after_pressure->data(),
@@ -203,15 +248,27 @@ void ApplyGpuSentinels(TwoProcessors& both) {
   EXPECT_TRUE(WriteBuffer<double>(std::span<const double>(cell_sentinels), both.gpu_pressure->buffer()).has_value());
   EXPECT_TRUE(WriteBuffer<double>(std::span<const double>(face_sentinels), both.gpu_velocity->buffer()).has_value());
   both.gpu_arrays.step_try = kStaleMark;
+  // The coupling spans start at the sentinel too, so a value the call does not write shows.
+  std::ranges::fill(both.gpu_held->sealed_gas_pressure, kSentinel);
+  std::ranges::fill(both.gpu_held->blocking_material_velocity, kSentinel);
+  std::ranges::fill(both.gpu_held->material_face_velocity, kSentinel);
+  std::ranges::fill(both.gpu_held->free_solid_motion, kSentinel);
 }
 
 Solved SolveOnGpu(TwoProcessors& both, const ViscositySettings& settings) {
   Solved solved;
   ApplyGpuSentinels(both);
   // The viscosity buffers of the GPU: the rate points' mirror's.
-  solved.result =
-      SolveViscosityAndPressure(BuildGpuInputs(both), settings, nullptr, *both.rate_mirror->buffers, both.gpu_arrays);
+  solved.result = SolveViscosityAndPressure(
+      BuildGpuInputs(both),
+      settings,
+      nullptr,
+      *both.rate_mirror->buffers,
+      both.gpu_arrays,
+      both.gpu_extra
+  );
   solved.step_try = both.gpu_arrays.step_try;
+  ReadCouplingOutputs(both.gpu_arrays, both.gpu_extra, solved);
   solved.pressure.resize(both.cell_place_count);
   solved.velocity.resize(both.face_place_count);
   if (!both.gpu_pressure.has_value() || !both.gpu_velocity.has_value()) {
@@ -241,86 +298,145 @@ double FindLargestMagnitude(const std::vector<double>& values) {
   return largest;
 }
 
+// Checks each value of `gpu` against `cpu` within 1e-9 + 1e-7 x the largest magnitude of the CPU's array `name`
+// (`relative_scale` 1e-7 for velocities and 1e-6 for pressures, `absolute` 1e-9 and 1e-6), one value at a time, and
+// gives the largest difference.
+double CheckValuesWithinBound(
+    const std::vector<double>& cpu_values,
+    const std::vector<double>& gpu_values,
+    const char* name,
+    double absolute,
+    double relative
+) {
+  EXPECT_EQ(gpu_values.size(), cpu_values.size()) << name;
+  if (gpu_values.size() != cpu_values.size()) {
+    return 0.0;
+  }
+  const double bound = absolute + (relative * FindLargestMagnitude(cpu_values));
+  double largest_difference = 0.0;
+  for (std::size_t index = 0; index < cpu_values.size(); ++index) {
+    const double difference = std::abs(gpu_values[index] - cpu_values[index]);
+    largest_difference = std::max(largest_difference, difference);
+    EXPECT_LE(difference, bound) << name << " " << index;
+  }
+  return largest_difference;
+}
+
+// Checks the push on each solid: the same count of entries, each of the six numbers within 1e-9 + 1e-7 x its own CPU
+// value.
+void CheckPushMatches(
+    const std::vector<ViscousPushOnSolid>& cpu_push,
+    const std::vector<ViscousPushOnSolid>& gpu_push
+) {
+  ASSERT_EQ(gpu_push.size(), cpu_push.size());
+  for (std::size_t solid = 0; solid < cpu_push.size(); ++solid) {
+    const std::array<double, 6> cpu_numbers = {
+        cpu_push[solid].push.x,
+        cpu_push[solid].push.y,
+        cpu_push[solid].push.z,
+        cpu_push[solid].turning_push.x,
+        cpu_push[solid].turning_push.y,
+        cpu_push[solid].turning_push.z,
+    };
+    const std::array<double, 6> gpu_numbers = {
+        gpu_push[solid].push.x,
+        gpu_push[solid].push.y,
+        gpu_push[solid].push.z,
+        gpu_push[solid].turning_push.x,
+        gpu_push[solid].turning_push.y,
+        gpu_push[solid].turning_push.z,
+    };
+    for (std::size_t number = 0; number < cpu_numbers.size(); ++number) {
+      EXPECT_NEAR(gpu_numbers[number], cpu_numbers[number], 1.0e-9 + (1.0e-7 * std::abs(cpu_numbers[number])))
+          << "solid " << solid << " number " << number;
+    }
+  }
+}
+
+// Solves the scene on both processors and compares the counts exactly and every value at the section 6 bound; the
+// largest differences are written, so the hardware run shows a difference that is not zero.
+void CheckSceneOnGpuMatchesCpu(TwoProcessors& both, const std::string& name) {
+  const ViscositySettings settings;
+  const Solved cpu = SolveOnCpu(both, settings);
+  const Solved gpu = SolveOnGpu(both, settings);
+  ASSERT_TRUE(cpu.result.has_value()) << name << " CPU error " << static_cast<int>(cpu.result.error().error);
+  ASSERT_TRUE(gpu.result.has_value()) << name << " GPU error " << static_cast<int>(gpu.result.error().error);
+  EXPECT_GE(cpu.result->velocity_solve_count, 1);
+  EXPECT_EQ(gpu.result->pressure_iteration_count, cpu.result->pressure_iteration_count) << name;
+  EXPECT_EQ(gpu.result->velocity_solve_count, cpu.result->velocity_solve_count) << name;
+  EXPECT_EQ(gpu.result->velocity_iteration_count, cpu.result->velocity_iteration_count) << name;
+  EXPECT_EQ(gpu.step_try, cpu.step_try) << name;
+  CheckPushMatches(cpu.push, gpu.push);
+  const double largest_velocity_difference = CheckValuesWithinBound(cpu.velocity, gpu.velocity, "velocity", 1e-9, 1e-7);
+  const double largest_pressure_difference = CheckValuesWithinBound(cpu.pressure, gpu.pressure, "pressure", 1e-6, 1e-6);
+  const double largest_blob_difference =
+      CheckValuesWithinBound(cpu.sealed_gas_pressure, gpu.sealed_gas_pressure, "blob pressure", 1e-6, 1e-6);
+  const double largest_blocking_difference =
+      CheckValuesWithinBound(cpu.blocking_velocity, gpu.blocking_velocity, "blocking face velocity", 1e-9, 1e-7);
+  const double largest_near_face_difference =
+      CheckValuesWithinBound(cpu.near_face_velocity, gpu.near_face_velocity, "near face velocity", 1e-9, 1e-7);
+  const double largest_motion_difference =
+      CheckValuesWithinBound(cpu.free_solid_motion, gpu.free_solid_motion, "free solid motion", 1e-9, 1e-7);
+  // A difference that is not zero is written, so the hardware run shows it; only one past the bound fails.
+  std::cout << name << ": outer " << cpu.result->pressure_iteration_count << ", inner solves "
+            << cpu.result->velocity_solve_count << ", inner iterations " << cpu.result->velocity_iteration_count
+            << "; largest GPU difference " << largest_velocity_difference << " m/s, " << largest_pressure_difference
+            << " Pa, blobs " << largest_blob_difference << " Pa, blocking faces " << largest_blocking_difference
+            << " m/s, near faces " << largest_near_face_difference << " m/s, free solids " << largest_motion_difference
+            << "\n";
+}
+
+// The words of every value a call wrote, for the comparison of two calls.
+std::vector<std::uint64_t> ToWords(const Solved& solved) {
+  std::vector<std::uint64_t> words;
+  for (const std::vector<double>* values : {
+           &solved.pressure,
+           &solved.velocity,
+           &solved.sealed_gas_pressure,
+           &solved.blocking_velocity,
+           &solved.near_face_velocity,
+           &solved.free_solid_motion,
+       }) {
+    for (const double value : *values) {
+      words.push_back(std::bit_cast<std::uint64_t>(value));
+    }
+  }
+  for (const ViscousPushOnSolid& push : solved.push) {
+    for (const double value :
+         {push.push.x, push.push.y, push.push.z, push.turning_push.x, push.turning_push.y, push.turning_push.z}) {
+      words.push_back(std::bit_cast<std::uint64_t>(value));
+    }
+  }
+  return words;
+}
+
+// The same scene solved twice on the GPU gives the same words, coupling outputs and push included.
+void CheckSceneOnGpuTwiceGivesTheSameWords(TwoProcessors& both) {
+  const ViscositySettings settings;
+  const Solved first = SolveOnGpu(both, settings);
+  const Solved second = SolveOnGpu(both, settings);
+  ASSERT_TRUE(first.result.has_value());
+  ASSERT_TRUE(second.result.has_value());
+  EXPECT_EQ(ToWords(first), ToWords(second));
+  EXPECT_EQ(first.result->velocity_iteration_count, second.result->velocity_iteration_count);
+}
+
 TEST(SolveViscosityAndPressure, OnGpu_MatchesCpu) {
   const std::unique_ptr<TwoProcessors> both = BuildTwoProcessors(BuildChannel(), true);
   ASSERT_NE(both, nullptr);
-  const ViscositySettings settings;
-  const Solved cpu = SolveOnCpu(*both, settings);
-  const Solved gpu = SolveOnGpu(*both, settings);
-  ASSERT_TRUE(cpu.result.has_value());
-  ASSERT_TRUE(gpu.result.has_value()) << "error " << static_cast<int>(gpu.result.error().error);
-  EXPECT_GE(cpu.result->velocity_solve_count, 1);
-  EXPECT_EQ(gpu.result->pressure_iteration_count, cpu.result->pressure_iteration_count);
-  EXPECT_EQ(gpu.result->velocity_solve_count, cpu.result->velocity_solve_count);
-  EXPECT_EQ(gpu.result->velocity_iteration_count, cpu.result->velocity_iteration_count);
-  ASSERT_EQ(gpu.result->viscous_push_on_solids.size(), cpu.result->viscous_push_on_solids.size());
-  for (std::size_t solid = 0; solid < cpu.result->viscous_push_on_solids.size(); ++solid) {
-    const ViscousPushOnSolid& cpu_push = cpu.result->viscous_push_on_solids[solid];
-    const ViscousPushOnSolid& gpu_push = gpu.result->viscous_push_on_solids[solid];
-    EXPECT_NEAR(gpu_push.push.x, cpu_push.push.x, 1.0e-9 + (1.0e-7 * std::abs(cpu_push.push.x)));
-    EXPECT_NEAR(gpu_push.push.y, cpu_push.push.y, 1.0e-9 + (1.0e-7 * std::abs(cpu_push.push.y)));
-    EXPECT_NEAR(gpu_push.push.z, cpu_push.push.z, 1.0e-9 + (1.0e-7 * std::abs(cpu_push.push.z)));
-    EXPECT_NEAR(
-        gpu_push.turning_push.x,
-        cpu_push.turning_push.x,
-        1.0e-9 + (1.0e-7 * std::abs(cpu_push.turning_push.x))
-    );
-    EXPECT_NEAR(
-        gpu_push.turning_push.y,
-        cpu_push.turning_push.y,
-        1.0e-9 + (1.0e-7 * std::abs(cpu_push.turning_push.y))
-    );
-    EXPECT_NEAR(
-        gpu_push.turning_push.z,
-        cpu_push.turning_push.z,
-        1.0e-9 + (1.0e-7 * std::abs(cpu_push.turning_push.z))
-    );
-  }
-  EXPECT_EQ(gpu.step_try, cpu.step_try);
-  const double velocity_bound = 1.0e-9 + (1.0e-7 * FindLargestMagnitude(cpu.velocity));
-  const double pressure_bound = 1.0e-6 + (1.0e-6 * FindLargestMagnitude(cpu.pressure));
-  double largest_velocity_difference = 0.0;
-  double largest_pressure_difference = 0.0;
-  for (std::size_t place = 0; place < cpu.velocity.size(); ++place) {
-    const double difference = std::abs(gpu.velocity[place] - cpu.velocity[place]);
-    largest_velocity_difference = std::max(largest_velocity_difference, difference);
-    EXPECT_LE(difference, velocity_bound) << "face place " << place;
-  }
-  for (std::size_t place = 0; place < cpu.pressure.size(); ++place) {
-    const double difference = std::abs(gpu.pressure[place] - cpu.pressure[place]);
-    largest_pressure_difference = std::max(largest_pressure_difference, difference);
-    EXPECT_LE(difference, pressure_bound) << "cell place " << place;
-  }
-  // A difference that is not zero is written, so the hardware run shows it; only one past the bound fails.
-  std::cout << "joint solve: largest GPU difference " << largest_velocity_difference << " m/s, "
-            << largest_pressure_difference << " Pa\n";
+  CheckSceneOnGpuMatchesCpu(*both, "channel");
 }
 
 TEST(SolveViscosityAndPressure, OnGpuTwice_SameFields) {
   const std::unique_ptr<TwoProcessors> both = BuildTwoProcessors(BuildChannel(), true);
   ASSERT_NE(both, nullptr);
-  const ViscositySettings settings;
-  const Solved first = SolveOnGpu(*both, settings);
-  const Solved second = SolveOnGpu(*both, settings);
-  ASSERT_TRUE(first.result.has_value());
-  ASSERT_TRUE(second.result.has_value());
-  const auto to_words = [](const std::vector<double>& values) {
-    std::vector<std::uint64_t> words;
-    words.reserve(values.size());
-    for (const double value : values) {
-      words.push_back(std::bit_cast<std::uint64_t>(value));
-    }
-    return words;
-  };
-  EXPECT_EQ(to_words(first.pressure), to_words(second.pressure));
-  EXPECT_EQ(to_words(first.velocity), to_words(second.velocity));
-  EXPECT_EQ(first.result->velocity_iteration_count, second.result->velocity_iteration_count);
+  CheckSceneOnGpuTwiceGivesTheSameWords(*both);
 }
 
-// A scene with a free solid: the GPU solve has no free solid term until the coupling task, so the call stops before any
-// launch, with every output as the caller left it and the mark 0 (the call sets the mark to 0 first).
-TEST(SolveViscosityAndPressure, OnGpuWithAFreeSolid_IsRunOnCallFailedWithOutputsUntouched) {
-  const testing::FloatingCubeSettings settings = {
+// A free cube in a closed box of liquid: a free solid with its 6 x 6 block, its solid point coefficients, its push and
+// the motion it is solved to.
+testing::FloatingCubeSettings BuildFreeCubeSettings() {
+  return {
       .domain = {.x = 0.08, .y = 0.08, .z = 0.08},
       .w = 0.01,
       .cube = {.centre = {.x = 0.05, .y = 0.05, .z = 0.05}, .side = 0.02},
@@ -328,19 +444,69 @@ TEST(SolveViscosityAndPressure, OnGpuWithAFreeSolid_IsRunOnCallFailedWithOutputs
       .viscosity = 1.0,
       .gravity = 0.0,
   };
-  const std::unique_ptr<TwoProcessors> both = BuildTwoProcessors(testing::BuildRatePointFixture(settings), false);
+}
+
+TEST(SolveViscosityAndPressure, OnGpuWithAFreeSolid_MatchesCpu) {
+  const std::unique_ptr<TwoProcessors> both =
+      BuildTwoProcessors(testing::BuildRatePointFixture(BuildFreeCubeSettings()), false);
   ASSERT_NE(both, nullptr);
   ASSERT_FALSE(both->fixture->scene->free_solids.empty());
-  const Solved gpu = SolveOnGpu(*both, ViscositySettings{});
-  ASSERT_FALSE(gpu.result.has_value());
-  EXPECT_EQ(gpu.result.error().error, ViscosityError::kRunOnCallFailed);
-  EXPECT_EQ(gpu.step_try, 0U);
-  EXPECT_TRUE(std::ranges::all_of(gpu.pressure, [](double value) {
-    return value == kSentinel;
-  }));
-  EXPECT_TRUE(std::ranges::all_of(gpu.velocity, [](double value) {
-    return value == kSentinel;
-  }));
+  CheckSceneOnGpuMatchesCpu(*both, "free cube");
+}
+
+// Two free cubes: two 6 x 6 blocks, and each solid's partials summed over the cell blocks in block order.
+TEST(SolveViscosityAndPressure, OnGpuWithTwoFreeSolids_MatchesCpu) {
+  const std::unique_ptr<TwoProcessors> both =
+      BuildTwoProcessors(testing::BuildRatePointFixture(testing::BuildTwoFreeBoxesSettings()), false);
+  ASSERT_NE(both, nullptr);
+  ASSERT_EQ(both->fixture->scene->free_solids.size(), 2U);
+  CheckSceneOnGpuMatchesCpu(*both, "two free cubes");
+}
+
+TEST(SolveViscosityAndPressure, OnGpuWithTwoFreeSolidsTwice_SameFields) {
+  const std::unique_ptr<TwoProcessors> both =
+      BuildTwoProcessors(testing::BuildRatePointFixture(testing::BuildTwoFreeBoxesSettings()), false);
+  ASSERT_NE(both, nullptr);
+  CheckSceneOnGpuTwiceGivesTheSameWords(*both);
+}
+
+// A sealed blob, a near face with its blocking face and a free plate with its solid point coefficients.
+TEST(SolveViscosityAndPressure, OnGpuWithTheCoupledTerms_MatchesCpu) {
+  const std::unique_ptr<TwoProcessors> both =
+      BuildTwoProcessors(testing::BuildRatePointFixture(testing::CoupledTermsSceneSettings{}), false);
+  ASSERT_NE(both, nullptr);
+  ASSERT_FALSE(both->fixture->scene->blocking_faces.empty());
+  ASSERT_FALSE(both->fixture->scene->sealed_gas_blobs.empty());
+  CheckSceneOnGpuMatchesCpu(*both, "coupled terms");
+}
+
+TEST(SolveViscosityAndPressure, OnGpuWithTheCoupledTermsTwice_SameFields) {
+  const std::unique_ptr<TwoProcessors> both =
+      BuildTwoProcessors(testing::BuildRatePointFixture(testing::CoupledTermsSceneSettings{}), false);
+  ASSERT_NE(both, nullptr);
+  CheckSceneOnGpuTwiceGivesTheSameWords(*both);
+}
+
+// Near faces over blocking faces: a layer of springs under water.
+TEST(SolveViscosityAndPressure, OnGpuWithNearFaces_MatchesCpu) {
+  const std::unique_ptr<TwoProcessors> both =
+      BuildTwoProcessors(testing::BuildRatePointFixture(testing::SpringyLayerSettings{.viscosity = 1.0}), false);
+  ASSERT_NE(both, nullptr);
+  ASSERT_FALSE(both->fixture->scene->material_faces.empty());
+  CheckSceneOnGpuMatchesCpu(*both, "springy layer");
+}
+
+// Sealed gas blobs: the blob entries of the dots, the direction and the move.
+TEST(SolveViscosityAndPressure, OnGpuWithABlob_MatchesCpu) {
+  const std::unique_ptr<TwoProcessors> both = BuildTwoProcessors(
+      testing::BuildRatePointFixture(
+          testing::GasColumnSettings{.viscosity = 0.1, .blob_pressure_above_atmosphere = 3.0, .heat_volume_rate = 2e-6}
+      ),
+      false
+  );
+  ASSERT_NE(both, nullptr);
+  ASSERT_FALSE(both->fixture->scene->sealed_gas_blobs.empty());
+  CheckSceneOnGpuMatchesCpu(*both, "gas column");
 }
 
 // kJointSolveStackBytes is 512, measured with ptxas for sm_86, sm_89 and sm_120; the function keeps at most the

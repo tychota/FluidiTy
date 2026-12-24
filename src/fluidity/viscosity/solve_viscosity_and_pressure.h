@@ -222,7 +222,8 @@ struct ViscosityResult {
 // Order: as the steps above; every dot product by blocks, then the fixed tree. Two calls on equal inputs give equal
 //   bits.
 // Requires: the grid, the geometry, the cell amounts, the equations, the buffers and every array are on one
-//   processor, the CPU or the GPU (the GPU solve has no coupling term until the coupling task: see kRunOnCallFailed);
+//   processor, the CPU or the GPU (the GPU solve has every coupling term, and copies the blobs' pressures, the blocking
+//   faces' velocities and `extra` to the caller's CPU spans at the end);
 //   the geometry, the cell amounts and the equations carry one step try; `pressure_buffers` built `pressure_equations`;
 //   the viscosity buffers are built for the grid (cells, face places, rate points, solids, ingredients); the arrays of
 //   `outputs` are none of the arrays of the viscosity buffers or of the pressure buffers.

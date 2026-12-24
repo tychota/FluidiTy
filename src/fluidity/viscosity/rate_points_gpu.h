@@ -25,6 +25,9 @@
 //   preset's three architectures. sm_120: WriteFailureOfKey 7,776 bytes (the largest), CountPointsOfRange 7,392,
 //   WritePointsOfRange 7,392. sm_86 and sm_89: CountPointsOfRange 7,736, WritePointsOfRange 7,712, WriteFailureOfKey
 //   7,576. ApplyCellViscosityOfRange 456 on all three, and 0 for every other function.
+//   Those figures are from before the near face and free solid record launches and the larger failure scratch: the
+//   coordinator's CUDA check measures the file again, and the stack test of this file fails with the figure if a
+//   function keeps more than the constant.
 //   It is above the driver's default stack of 1,024 bytes, so the stack of the viscosity module is reserved once at
 //   setup (the pattern of pressure/pressure_stack_gpu.h), and a launch never has to grow it.
 //
