@@ -1848,3 +1848,309 @@ decided by A24 and option C):
 - A plate or box thinner than a cell with viscous liquid on both sides: `kThinSolidNotSupported`; two rate points
   per split edge later. A solid one to two cells thick off the cell planes, with liquid on both sides, passes that
   check, and a fitted point beside it may read a face beyond it.
+
+## 12. As built (2026-12-24)
+
+Code commit "Tighten the viscosity tests and pin the solid tie rules" (d89b1af8, branch `rebuild`, 176 commits from
+c4f976ff), folder `src/fluidity/viscosity/`, tests in `tests/viscosity/`. The ledger is
+`.superpowers/sdd/2026-12-21-rebuild-06-viscosity/progress.md` of the code checkout (local, not in git); "ledger
+Ruling N" below is its numbering, not section 11's. Ledger Rulings 1 to 22 (the pre-flight, the Fable cross-check and
+the plan rewrite) are already applied in sections 3 to 11; so are the wall rules of option D (owner W1 to W6).
+
+**Public headers.** Shared (S, device-compatible): `viscosity_error.h` (`ViscosityError`, `ViscosityFailure`, 32
+bytes), `viscosity_status_record.h` (40 bytes), `deformation_rate.h` (`DeformationRatePoint`, `RatePointKind`,
+`RatePointUse`, the two weight formulas, the volume mixture), `fitted_change.h` (`kFitReach`, `kFitIndependence`,
+`kMaxFitPositions`, `NearbyFacePosition` 40 bytes, `ComputeFittedChange`), `viscous_solid_types.h`
+(`ViscousMaterialFace` 48 bytes, `FreeSolidForViscousSolve` 112, `ViscousPushOnSolid` 48). Private shared steps
+headers: `rate_point_steps.h`, `rate_point_build_steps.h`, `viscosity_pass_steps.h`, `velocity_solve_steps.h`,
+`velocity_solve_device_steps.h` (`InnerSolveControl`, 160 bytes), `solve_viscosity_and_pressure_steps.h`,
+`viscous_push_steps.h`. CPU only: `viscosity_buffers.h`, `viscosity_memory_estimate.h`, `viscosity_capability.h`
+(`ViscositySceneSummary`, `CheckViscosityCanRun`), `viscosity_advice.h`, `rate_points.h` (`RatePointInputs`,
+`BuildRatePoints`), `viscosity_passes.h` (`ComputeScaledPointRates`, `ComputeMomentumFromVelocity` and its `OnValues`
+form, `ComputePowerLostToViscosity`), `velocity_solve.h` (`ComputeVelocityDiagonal`, `SolveVelocity`),
+`solve_viscosity_and_pressure.h` (`SolveViscosityAndPressure` and the two test forms `...ReportingWrites`,
+`...ReportingSolves`), `viscous_push.h` (`ComputeViscousPushOnSolids` and its `OnValues` form),
+`viscosity_error_message.h`, `failure_mapping.h` (grid, buffer and processor failures) and `pressure_failure_mapping.h`
+(`ToViscosityFailure`, total over `PressureFailure`). Private loop headers: `velocity_solve_loop.h`,
+`solve_viscosity_and_pressure_loop.h`, `viscosity_pass_call.h`. GPU halves (`<name>_gpu.h` with `<name>_gpu.cu`):
+`rate_points`, `viscosity_passes`, `velocity_solve`, `solve_viscosity_and_pressure`, `viscous_push`, and
+`viscosity_stack_gpu.h` (`kViscosityStackBytes`, the largest of the five stack constants). Test support, in
+`testing/`: `viscosity_scenes.h` (every scene of section 7), `steps_of_scene.h`, `rate_point_fixture.h`,
+`gpu_rate_point_mirror.h`, `gpu_scene_run.h`, and the references the tests compare with:
+`nearby_face_positions_reference.h`, `rate_point_sets_reference.h`, `edge_rules_reference.h` (the hand cases of
+`tests/viscosity/data/edge_rule_cases.txt`), `coupled_terms_reference.h` (the dense step of the 2 x 2 x 2 coupled
+scene) and `viscosity_main_comparison_cases.h`.
+The exact-fraction reference of the fit is the Python program `reference/viscosity/fitted_change.py`, with its cases in
+`tests/viscosity/data/fitted_change_cases.txt`. The rule `viscosity-pressure-include` (`tools/check_rules.py`) holds
+the operator part to pressure's geometry headers; only the joint solve and the failure map include pressure's
+equations, buffers and solve headers.
+
+**What was built against the design.**
+- The operator `K = M + dt E^T W E` over the face velocities, as sections 5.1 to 5.6 give it: stretch points (one per
+  cell and axis with liquid, divisor the open volume, weight from the filled volume), edge shear points (rule (a) at
+  solids on the cell face planes with the slip coefficient `0.5 / sqrt(d (d + lambda))`, rule (b) elsewhere) and
+  fitted points in cells crossed by a solid or beside a size change (four positions from `NearbyFaceList`, the exact
+  choice of `fitted_change.h`, pinned by the Python reference). Coefficients are stored scaled by `sqrt(dt x W)`
+  (`rate_point_steps.h`); the two passes and every dot product are one partial for each cell block, then
+  `math::TreeSum` (`viscosity_passes_cpu.cc`, `velocity_solve_cpu.cc`).
+- The joint solve (`solve_viscosity_and_pressure_loop.h`, one loop for both processors): an outer pressure loop with
+  the diagonal direction (decision 36) around inner conjugate-gradient velocity solves with diagonal scaling (the
+  candidate, then one solve for each direction), acceptance by `pressure::CheckFlowImbalance`, outputs written only
+  after acceptance, the mark set last. Sealed gas blobs are unknowns `q_j` of the outer loop; near material faces are
+  unknowns `w`; the cancel flag is read before each inner solve (ledger Ruling 119).
+- Free solids: six unknowns each (`V`, `Omega` about the start origin, the centre of mass), the 6 x 6 block
+  `m I3`, `I_start` plus the solid's rate point terms, checked symmetric positive definite and factored once a call
+  (`velocity_solve_steps.h`). Their closed pieces, and since ledger Ruling 140 their partly blocked pieces, are
+  columns `R` of `E` (below). Tests: `tests/viscosity/solid_scenes.test.cc`, `coupled_scenes.test.cc`,
+  `operator_with_solids.test.cc`.
+- The force report and the push on solids: `ComputeViscousPushOnSolidsOnValues` (`viscous_push.h`) gives
+  `-dt R^T E_s^T W (E x + g)` for each solid of `RatePointInputs::solids`, one partial for each cell block and solid,
+  then `math::TreeSum`, from the stored `R` of every rate point that stores that solid. Checked by
+  `SolveViscosityAndPressure, FreeBox_PressurePlusViscousPushIsMomentumChange`, `ViscousPushOnSolids_OnePerSolidInOrder`
+  (the plate's and base's pushes against an independent stick-stress sum to 1.7e-15 and 1.9e-16 relative) and the
+  force tests of `liquid_force.test.cc`, `driven_solid.test.cc`, `inclined_solid.test.cc`.
+- CPU and GPU forms of every pass, the rate point build (count, integer prefix sum, write, then the grouping by face),
+  the inner solve, the joint loop (every coupling term: near faces, free solids, sealed blobs) and the push. The GPU
+  forms run the same shared steps; each `*_steps_in_every_thread_order.test.cc` runs a GPU launch's steps on the CPU in
+  launch order and in reverse and compares with the CPU call. The batched layout is not built
+  (`kSolveInBatchesNotSupported`, below).
+
+**Differences from sections 3 to 11.** Each can be checked in the code or test named.
+- Outer cadence (ledger Ruling 121): section 6's "per outer iteration the CPU receives one small record" binds
+  viscosity's own transfers (the 160-byte `InnerSolveControl`). The pressure pieces the loop calls on the GPU allocate
+  and read their own one-entry states, as pressure's forms do under decision 43. Also, the GPU call makes four small
+  reads in step 9, once a call, and the coupling outputs are copied to the caller's CPU spans after the pressure and
+  velocity, so a failed GPU copy can leave the pressure, the velocity and some coupling outputs written, with the mark 0
+  (`solve_viscosity_and_pressure.h`, last paragraph of Fails). Ledger Ruling 83: the GPU rate point build copies the
+  snapshot's solids, slip lengths and ingredient viscosities on each call (three pieces of 256 bytes at most); section
+  6's "the only transfers are" is untrue as written.
+- Sealed share in the joint loop (ledger Ruling 130): in each equation cell of a `kSealed` blob the volume error that
+  the correction works on is the error less that cell's share, by filled volume, of the blob's incompatible volume rate
+  (`pressure::ComputeErrorLessSealedShare`, stage `kErrorLessSealedShare`), exactly as `SolvePressure` keeps its error;
+  the check still reads the true error. Steps 10 and 11 of section 5 do not say it. Test
+  `SolveViscosityAndPressure, SealedBlobWithALeftoverRate_IsAcceptedAsBySolvePressure` and its every-thread-order twin;
+  without it the inclined scene's first step did not converge (a sliver cell of 3.6e-5 of its volume).
+- Stretch points store the `R` of fixed and driven solids (ledger Ruling 129, the A60 amendment): A60 stored `R` only
+  beside the stick term, so a tilted plate reported only its shear points' share of the stress, cos^2 (2 theta), a
+  quarter at 30 degrees. Now a stretch point whose piece has a blocked part adds `sign x blocked_area / open_volume`
+  times the blocking solid's velocity along the axis at the piece centre (with the arm) to its fixed-solid terms, for
+  the report only; `rate_from_solids` is unchanged (`ApplyFixedSolidStretchTerm`). The blocking solid is
+  `FindBlockingSolidOfPiece` (`rate_point_steps.h`): the nearest solid of finite slip length whose distance from the
+  piece centre at its start pose is at most `kBlockingSolidReach` = 1.5 cell widths; a domain box is never a
+  candidate, and a piece whose centre lies on a closed side of the domain box gets none; the lower index on a tie
+  (strict `<` in the scan). When the nearest is a free solid it is kept, and the piece goes to the free-solid path
+  below. Review note m-2 (Task 37): a point that reads a free solid stores it over a lower-index fixed solid, and
+  "outer planes" means the closed sides of the domain box. Tests
+  `BuildRatePoints, StretchPointBesideAFixedOrDrivenSolid_StoresItsCoefficients`,
+  `FindBlockingSolidOfPiece, EqualDistances_TakeTheLowerIndexOfFiniteSlip` (two equal boxes, a nearer box, a free-slip
+  box left out, the domain box never taken, out of reach -1).
+- Free solids in `E`, not lagged (ledger Rulings 115 and 140, overturning Ruling 90). Section 5 step 2 read a free
+  solid's blocked part at its motion before pressure, a source in `g`. As `mu` grew the drag stopped growing (a cube's
+  speed saturated: 0.1879 m/s at `mu` 1, 0.02403 at 1000). Ruling 115: a piece closed by a free solid adds
+  `sign x area / open_volume x R(piece centre)` to the point's free-solid coefficients; Ruling 140 does the same for a
+  piece the free solid blocks in part, `sign x blocked_area / open_volume` on `R xi`, with no known rate from the
+  motion before pressure (`ApplyOpenStretchPiece`; test `FreeBoxPartlyBlockedPiece_StretchPointStoresTheBoxMotion`).
+  Measured: the cube's mu ratio 0.5000007; the settling sphere 3.863e-3 m/s where the lagged form gave 1.409e-2. The
+  near material faces' blocked part also enters `E` through each blocking set's `w` (ledger Rulings 115, 117; the
+  record grew from 32 to 48 bytes with `blocked_area` and `coverage_volume_rate`). Ledger Ruling 116: the expected
+  value of `CubeSettlingInSyrup_StokesLinearity` comes from the discrete buoyancy `(n + 1) / n` of pressure's push.
+- Fitted solid point at the given flow (ledger Ruling 144): the solid point's component along the solid's normal takes
+  the given normal velocity of the face piece the surface point lies on (`FindGivenNormalVelocity`: the piece's
+  `solid_volume_rate` over its blocked area), carrying decision 47's "both arrays" into the fit. Before, a big cell
+  beside a sticking x end read the end at rest while the end face was given at the profile. Tests
+  `FindFittedSolidPoint, AtAGivenFaceOnEachAxis_TakesTheGivenNormalVelocityAlongThatAxis`,
+  `AnalyticScenes, LinearShearSizeChange_EndWallsTakeNoPushAlongXAtRatio1`. It moved the size-change channel's error
+  from 6.13e-3 to 1.35e-3 m/s.
+- Kept pairs (design step 11, as written): when `kept_response_count` pairs are held, all are dropped; the code sets
+  the count back to 0 so the next pair is written at index 0 with nothing before it to make it orthogonal to
+  (`ApplyPressureCorrection`). The outer direction takes the response's combination and both are divided by the
+  response's norm, as `main` does (ledger Ruling 58).
+- Edge rule (b), departures from `main` (ledger Rulings 68 to 71, 75): "shares an open connection" is the rebuild's
+  own: a face piece of open area above 0 joining two cells of filled volume above 0, the wet set of the weight (`main`
+  tests a link between two pressure cells and leaves 10 % of edges unconnected). A derivative with no usable pair
+  makes the whole edge no rate point (Ruling 75, amending Ruling 70's "drop the derivative", which gave a rigid
+  rotation a nonzero rate at a size-change surface edge); `kNoFacePairForShear` stays in `ViscosityError` and is never
+  returned. Ties take the lower `FacePlaceIndex` of the pair's lower face, which differs from `main`'s scan order on
+  about 11 % of ties (Ruling 71). A blocking material face also joins wet quarters (ledger Ruling 93; test
+  `ComputeIsOpenConnection, ClosedFace_IsAConnectionOnlyWithABlockingMaterialEntry`). The edge owner is the lowest
+  touching same-size `CellId` (Ruling 65).
+- Rate point sets: every cell with `filled_volume > 0` has a viscosity, `kAir` surface cells included (Ruling 66);
+  a fitted point of weight 0 is no rate point (Ruling 67); a border cell's viscosity is computed from the cell amounts
+  where an edge point reads it, never written (Ruling 74); `kTooFewNearbyFaces` stays a build failure (Rulings 76, 79).
+- Fitted points at a material (ledger Rulings 92, 101 to 104): a partly blocking near face crosses its cells, which
+  take fitted points (`PartlyBlockingNearFace_CrossesItsCellsAndMakesNoEdgePointThere`). A fitted cell is at a
+  material when any of its own faces is a near material face; each axis fit then takes the own near face of that axis
+  with the lowest face place as its material position (its centre and its `w`), no distance and no tolerance
+  (`FindNearFaceOfCellAxis`). The section's "the nearest near face of that axis" is replaced by this local rule.
+- The storing rule at a point reading two solids (ledger Ruling 110): the lowest-index solid with a nonzero
+  coefficient is stored (a side of slip length +infinity has coefficient 0 and is passed over), not simply the lower
+  index. A third free solid in one point is `kInternalFault` (no geometry gives it); a third fixed or driven solid of a
+  stretch point is not reported.
+- `D`'s name and sign (ledger Ruling 91): the code and paper keep pressure's flow imbalance, inflow minus outflow,
+  with the push `-dt D^T z`; section 5's "flow-imbalance operator `D`" in the `Velocity unknowns` and `Solvable`
+  equations reads as the divergence there. The 6 x 6 block assumes the origin at the centre of mass, `I_start` in
+  world axes about it.
+- Records and checks: `ViscousMaterialFace` is 48 bytes (above); the near faces' velocity before pressure and the free
+  solids' motion before pressure are stored in the buffers at `BuildRatePoints` (ledger Ruling 100); the one-source
+  check also compares `face_piece_index` (Ruling 109); a duplicate `solid_entry` is `kBadInput` (Ruling 99); solid,
+  ingredient and coefficient counts above the buffers' are `kBuffersTooSmall` on both processors (Ruling 83); blob
+  count above `max_sealed_gas_blobs` is `kBuffersTooSmall` (Ruling 96). The working vectors are 6 for each
+  near face and 5 of six values for each free solid (`kMaterialFaceVectors`, `kFreeSolidVectors`; Ruling 122).
+- Memory (section 6): the syrup figure is 1,317,114,112 bytes on the GPU and 1,287,005,952 on the CPU, the design's
+  table 1,238,996,324 (`ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure`): 3.75 face places a cell
+  by the block rule, nine face vectors, plus the order and sum buffers the sentence leaves out (1.09 GB in section 6).
+  The blob vectors are 70 pieces of 256 bytes (`max_sealed_gas_blobs` values each), not "70 x 8 B per blob" (Ruling 97).
+- Advice (ledger Ruling 60): `r` is an upper bound over the run (the cautious side), not a lower bound, at section 3's
+  advice comment, section 5's advice paragraph and section 8.
+- Scenes (section 7): channels two cells across (Ruling 34); channel ends given in both arrays (Ruling 43);
+  `ShearChannelSettings::ends_stick` for the exact linear-shear and shear-wave checks, since free-slip x ends leave
+  the first z-face column off (Rulings 85, 86); free-solid scenes hold the pose between steps (Ruling 33); scene solid
+  distances snapped to 0 within `kSolidPlaneTolerance x w` (Ruling 52); the layer-with-box scenes at 8 x 8 x 16 cells
+  of 0.025 m (Ruling 107); the scene stepper carries each near face's solved velocity (Ruling 111); tighter stop rules
+  where a miss was solve error (Rulings 112, 126). Ledger Ruling 135: the driven plate scene gives the plate's speed
+  at the X faces it covers (its fault gave the wrong sign). Ledger Ruling 141 E: the cylinder's given velocity is read
+  at the centroid of the blocked part of a cut face. The design rows met only on a changed scene or value (sheared
+  plate 15/16, floating box 625 kg/m3, cube density ratio 3, the Couette free-slip records, the neutral cube on a
+  0.24 m channel, the springy layer at 16 cells; ledger Rulings 112, 113, 116, 118) are listed with their numbers in
+  `docs/known-open-physics.md`, "Design tests of the viscosity module met only on a changed scene or value".
+- Test forms: two private test forms of the joint solve (`...ReportingWrites`, `...ReportingSolves` with
+  `OnInnerSolveStarting` and `OnInnerSolveFinished`; ledger Ruling 120); unit tests over 50 ms moved to functional
+  tests (Ruling 64).
+- The other plan decisions of sections 3 to 11 are delivered as written.
+
+**Capability flags** (`viscosity_capability.cc`, `viscosity_error.h`).
+- `kInclinedSolidNotSupported` lifted (no call returns it; the value is kept). `InclinedSolid,
+  ShearBetweenTiltedPlates_MiddleBoxPushIsMuUOverSpacing` (`tests/viscosity/inclined_solid.test.cc`): the middle box
+  of the upper plate tilted by 30 degrees reads 2.15598 Pa against 2 Pa, +7.8 %, within 10 %, 15.2 s release; flat
+  plates 2.06. It needed ledger Rulings 129 and 130.
+- `kSolidThroughCellsNotSupported` kept. Of the three driven plates (n 32, 10 steps) only `z_w` 0.53 meets 5 %
+  (`DrivenSolid, PlateAt053_PushIsMuUOverHeight`, 1.809 Pa, 4.1 % low); 0.51 reads +46.4 % and 0.515625 -63.1 %.
+  Measured causes (ledger Ruling 135): pressure's clip reads a crossed cell beside a closed side with half its liquid
+  (0.16 open where 0.32 is liquid at 0.51), the fitted point's weight covers the cell's whole liquid volume while its
+  rate spans half the layer, and 10 steps are far from steady. The base box is 3.4 % low and meets 5 %
+  (`ThreePlates_BaseBoxPushIsMuUOverHeight`). The rotating cylinder stays behind it too (ledger Ruling 138).
+- `kSizeChangeNotSupported` kept. Ten of twelve linear-shear cases meet 10 %; the ratio 1000 at n 16 misses at both
+  step durations (plate +62.7 % and +50.9 %). Cause A (ledger Ruling 145, a design limit): the viscosity jump lies on
+  the size change, so every shear point there is a fitted point of one cell's viscosity, and a big cell's fit reads
+  the secant across the kink (334 times the Couette rate above the change). Its reach grows with channel length: at
+  n 32 the case passes at 4 and 8 small cells along x and misses from 16 (0.108 to 0.475 at 64; ledger Ruling 147). With
+  the jump moved to z 0.75 all cases pass. The planar extension meets all twelve.
+- `kSolveInBatchesNotSupported` kept: `BuildViscosityBuffers` fails with it when `max_loaded_blocks` is above 0
+  (owner Q4, O7). A missing feature: pressure's batched GPU passes do not exist.
+- `kThinSolidNotSupported` kept: on the cell planes the build fails `kLiquidAtEdgeNotConnected`; off them a fitted
+  point reads shear across the solid. Two rate points per split edge is later work.
+
+**Measured counts and seconds** (release, CPU, as the tests print them; outer iterations, inner solves, inner
+iterations).
+- `JointSolve, OuterCountProbe`: syrup column 19, 39, 956 in 0.029 s; closed box n 20: 19, 39, 1,538 in 0.41 s;
+  3.3e-8 to 3.9e-8 s per operator use and cell.
+- Nearly inviscid against `SolvePressure`: 28 to 29 outer. The coupled dense comparison: at most 8 outer (pinned); a
+  three-pair case 63. The coupled scenes of Tasks 29 and 31: at most 57 and 54 outer, each under 20 s
+  (the decay test of `coupled_scenes.test.cc` 19.0 s).
+- Free solids: `CubeSettlingInSyrup_StokesLinearity` 1.3 s a run; `NeutralCubeInShear_TurnsAtHalfTheShearRate` 20.0 s;
+  the settling sphere 399, 818, 50,940 in 10.7 s (69.7 s debug).
+- Inclined plates 15.2 s (103 s debug, so its 60 s bound is release only). Driven plates at 10 steps: 140, 290, 1,860
+  (0.53, 0.017 s); 109, 228, 2,726 (0.51); 107, 224, 1,568 (0.515625).
+- Size change: the ratio 1000 n 16 cases 24 outer each, 1,899 and 1,566 inner iterations; the long n 32 channel 220 and
+  193 outer, 8.4 and 5.4 s; the size-change channel known open 72, 154, 996.
+- The cylinder at w 0.025, 0.0125 and 0.01: 178 / 366 / 4,912 (0.058 s), 350 / 710 / 51,096 (1.8 s), 560 / 1,130 /
+  120,955 (9.1 s); at w 0.005 the first step fails `kVelocitySolveDidNotConverge` in 0.221 s.
+- Stack (`ptxas`, bytes per thread): `kRatePointStackBytes` 7,776 (sm_120 `WriteFailureOfKey`; sm_86 and sm_89
+  `CountPointsOfRange` 7,736; CUDA check 8), `kViscosityPassStackBytes` 0, `kVelocitySolveStackBytes` 800 (measured at
+  51fda0c1), `kJointSolveStackBytes` 512 (measured at 16fc178d, no spills), `kViscousPushStackBytes` 512 (a first
+  value, the frame of `math::TreeSumOf`, never measured). `kViscosityStackBytes` is their largest, 7,776.
+- Not measured yet on the GPU: every figure above is CPU. The CUDA check of Tasks 35 to 43 is pending (the container's
+  disk was full; ledger Rulings 123, 125, 133, 148), so `kRatePointStackBytes` 7,776 and `kJointSolveStackBytes` 512
+  (after the stretch `R` and the sealed share), `kVelocitySolveStackBytes` 800 and `kViscousPushStackBytes` 512 are to
+  be re-measured; the launch count (about 5,898 launches an inner solve at 256 iterations), the seconds per outer
+  iteration, the buffer bytes per cell against 2,180 and the inner count at the syrup's 1.25 mm cells (bound 281 above
+  the limit 256) are the owner's run's.
+
+**Known open** (`docs/known-open-physics.md`; each `DISABLED_..._KnownOpen` test runs as a `WILL_FAIL` ctest entry).
+- `AnalyticScenes, ..._SticksToSolids_SizeChangeChannelKeepsTheLinearProfile_KnownOpen`: 1.35e-3 m/s against 1e-10;
+  the checkerboard where edge points meet fitted points (ledger Ruling 88).
+- `AnalyticScenes, ..._LinearShearSizeChange_ForceAtRatio1000N16_KnownOpen` and the two long-channel entries (n 16,
+  n 32): cause A above.
+- `AnalyticScenes, ..._StretchedLayerSizeChange_SurfaceJustOverTheChange_...` (fails `kTooFewNearbyFaces`, pinned by
+  `..._SurfaceInTheBigCellsOverTheChange_FailsTooFewNearbyFaces`) and `..._SurfaceInABigCell_...` (-0.12 and -0.16 Pa).
+- `AnalyticScenes, ..._StretchedLayer_SurfaceCellPressureIsMinusTwoViscosityRate_KnownOpen`: -0.104 Pa against -0.2;
+  a `kAir` cell with liquid keeps its stretch points and has no equation, so `p_T = outside - 2 mu a (f_T - f_above)`
+  (ledger Ruling 127); `StretchedLayer_PressureAndStretchAreTheDerivedDiscreteValues` pins the derived values.
+- `DrivenSolid, ..._PlateAt051_...` and `..._PlateAt0515625_...`: +46.4 % and -63.1 % (ledger Ruling 135).
+- `LiquidForce, ..._RotatingCylinder_TorquePerLength_KnownOpen`: does not converge at w 0.005 (the fit's
+  independence 1e-4 accepts nearly coplanar positions; ledger Ruling 141 B); 10.4 to 19.4 % on coarser cells.
+- `LiquidForce, ..._SettlingSphere_BalancesNetWeight_KnownOpen`: drag 9.135e-3 N against 4.109e-3 N, the discrete
+  buoyancy 12.2 % low at w 0.005 (ledger Ruling 141 C); `SettlingSphere_DynamicPressureOpposesMotion_...` passes.
+- `kSolveInBatchesNotSupported` and `kThinSolidNotSupported`: missing features, no test.
+- The pinned unsupported layout of ledger Task 27 N4: a material surface on a size change from the fine side fails
+  `kTooFewNearbyFaces` (`rate_points.h`, its test).
+
+**GPU: compiled, not run.** No viscosity device code has run on a GPU, and the GPU code changed since 51fda0c1 (the
+coupled joint solve, the GPU rate point build with records and `R`, the GPU push, the shared-header changes of
+ledger Rulings 129, 130, 140 and 144, the GPU test programs of Task 41 and the final fix 659c302c) has not passed
+nvcc: the last passing CUDA check is check 26 at e2a8a9ed; check 27 passed `ptxas` on three architectures at 51fda0c1
+and stopped at the container build. Commit subjects that touch GPU code end with "GPU: compiled, not run". The record
+in `docs/gpu-runs.md` lists nine programs for the owner's run: `rate_points_on_gpu` (7 tests), `viscous_push_on_gpu`
+(6), `velocity_solve_on_gpu` (5), `solve_viscosity_and_pressure_on_gpu` (10), `viscosity_passes_on_gpu` (8),
+`viscosity_stack_on_gpu` (3), `viscosity_scenes_on_gpu` (7: three scenes step by step against the CPU, the
+two-viscosity shear at n 16 and ratio 10, the settling cube and the settling sphere; and the design sizes the CPU
+does not reach: the cube in a 0.12 x 0.12 x 0.2 m box at w 0.0025, 80 steps, the sphere in a 0.2 m box at w 0.004, 40
+steps, a drag about 33 % high expected, and the cylinder at its design height 0.1 m), `repeat_runs_on_gpu` (2) and
+`syrup_sizing_on_gpu` (2, a column at rest standing in for the pour, since no pour builder exists). Its "Not written"
+list gives the section 7 tests with no GPU form yet: the analytic tests but the n 16 ratio 10 shear, the coupled-terms
+tests, the sticking and free-solid tests, the force, slip and memory tests and the comparison with `main` (ledger
+Ruling 150).
+
+**Open owner questions.**
+- Ledger Ruling 121: accept pressure's per-piece one-entry state allocations and reads inside the outer loop on the
+  GPU, or have pressure's forms take a held state so the loop reads one record only.
+- Ledger Ruling 124: a banned word (the stem "refus") in two commit messages (04e814b8, 8b895ed3), with c40ccfec's
+  "Lift", 96c96aab's "The other eleven" and 3b1b5a28's missing GPU line: approve one local rewrite of those messages
+  before the push, and widening the message hook.
+- Ledger Ruling 127: the free surface's normal stress is off by `2 mu a f_above`. Weight the stretch points of an air
+  cell by 0 (reverses decision 35), or give every cell with liquid a pressure weighted by its fill (design 05).
+- Ledger Ruling 129: confirm the A60 amendment (stretch points store the `R` of fixed and driven solids found by
+  `FindBlockingSolidOfPiece`), including the free solid kept over a lower-index fixed one (m-2).
+- Ledger Ruling 131: the inclined stress is still rising at 10 steps (1.94, 2.156, 2.253 Pa at 5, 10, 20): measure at
+  10 steps as the design asks, or from the discrete steady state; and slivers at 15 degrees: add a minimum fill or a
+  merge to the design, or leave 15 degrees unsupported.
+- Ledger Ruling 135: off-plane driven and fixed solids stay closed until one of: crossed cells away from closed sides
+  in the scene, a clip that reads each solid's field (design 05), a fitted weight over the volume between the solid
+  point and the face, or a measurement from the discrete steady profile.
+- Ledger Ruling 136 (with Ruling 79): the count of `kTooFewNearbyFaces` on a pour or splash step was not measured.
+  Choose a fallback for the fit (a wider window at a size change, a neighbour's face, the edge stick at `h / 2`) or keep
+  the failure; the same choice settles Task 27 N4.
+- Ledger Ruling 140: confirm the design change of section 5 step 2 (a free solid's partly blocked pieces on `R xi`),
+  and its edge cases: a piece blocked by a free and a fixed solid goes wholly to the nearer; a free solid of slip
+  length +infinity falls back to the old rule; a closed piece whose centre is outside the free solid keeps the old
+  path.
+- Ledger Ruling 141: keep the fit's independence threshold at `main`'s 1e-4 (the cylinder does not converge) or raise
+  it (1e-2 converges at 11.0 %, 149 s); and say what the sphere test should measure, since its 2 % on the drag is 0.2 %
+  on the discrete buoyancy.
+- Ledger Ruling 144: confirm the reading that the fitted solid point takes the face piece's given normal velocity.
+- Ledger Ruling 145: a fit per side of a viscosity jump, or a sizing rule that keeps one size across a change of cell
+  viscosity; and whether the size-change target is read at n 16 or n 32 (n 32 alone is no way out, ledger Ruling 147).
+- Ledger Ruling 147: the n 32 long-channel miss grows with the channel length between its sticking ends; the cause of
+  that reach is not found.
+- Ledger Rulings 69, 70 and 75: the open connection and the dropped no-pair edges are method beyond `main`; accept
+  them or return to `main`'s narrower test.
+- Ledger Ruling 86 (with 88): given open domain sides, and the fitted point at a size change beside them; and the
+  operator not holding a linear shear steady where edge points meet fitted points (pinned at 2e-2 and 2.5e-3).
+- Ledger Rulings 92 (a), 93, 102 and 103: a partly blocking material face crosses its cells; a blocking material face
+  joins wet quarters; the material stick reads the face centre, not the blocked part's.
+- Ledger Rulings 112 and 113: the design sizes of the dragged layer (4 cells along x miss 2 %) and of the neutral cube's
+  channel (0.12 m gives 0.1174 rad/s), both from the free-slip or given x ends.
+- Ledger Ruling 116: pressure's push gives a free solid a buoyancy of `(n + 1) / n` (50 % high at 2 cells across);
+  fixing it in pressure changes three expected values here.
+- Ledger Ruling 118: at a corner edge line where two stick solids meet, the lowest-index rule stores one and folds
+  the other at its known velocity, so its force is lost (the sheared plate's 15/16).
+- Ledger Ruling 150 and `docs/gpu-runs.md`: the GPU forms of the section 7 tests listed as not written; and the inner
+  limit (256) and outer direction (decision 36) to be decided on the pour's numbers or on the column's with that
+  caveat.
+- The owner notes of the ledger: the wall rules are new method beyond `main` (owner W1, ledger Ruling 42); AGENTS.md
+  names clang-format 19.1 while the repository pins 23.1.5 and the gate runs it; Task 0 m3, the 90-minute CUDA job
+  timeout to watch on the first CI run.
+
+**Doc pointers.** `docs/known-open-physics.md` (every known-open test above and the design rows met on a changed
+scene), `docs/gpu-runs.md` (the viscosity part of the first hardware run and the "Not written" list), and the method
+paper sections `<sec-viscosity-solve>` and `<sec-viscosity-coupled>` in `docs/method-paper/fluidity-method.typ`.
