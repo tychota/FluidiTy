@@ -1,0 +1,42 @@
+src/fluidity/viscosity/testing/gpu_scene_run.h
+  s_3c9d154010e85d::t_5271e04444eee2 1-123
+  s_3c9d154010e85d::t_bcfedbe032e082 124-134
+tests/viscosity/repeat_runs_on_gpu.test.cc
+  s_3c9d154010e85d::t_00ecb6389bb201 1-289
+tests/viscosity/syrup_sizing_on_gpu.test.cc
+  s_3c9d154010e85d::t_f688abe5122e0d 1-142
+tests/viscosity/viscosity_scenes_on_gpu.test.cc
+  s_3c9d154010e85d::t_4463068365d02b 1-670
+  s_3c9d154010e85d::t_6ae1b3b6c4d8c4 671-675
+src/fluidity/viscosity/testing/gpu_scene_run.cc
+  s_3c9d154010e85d::t_74dbf1db73e34e 1-212
+  s_3c9d154010e85d::t_265887ce97c633 213-220
+docs/gpu-runs.md
+  s_3c9d154010e85d::t_b445dc8851b6f8 570-603,628
+src/fluidity/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_45f139582adfe0 181
+src/fluidity/viscosity/testing/rate_point_fixture.cc
+  s_3c9d154010e85d::t_fda0938978d11b 93-105,240-251,294,300
+src/fluidity/viscosity/testing/rate_point_fixture.h
+  s_3c9d154010e85d::t_e9bb5517480075 14-17,46,112-124,251-256,305,307,317
+src/fluidity/viscosity/testing/viscosity_scenes.cc
+  s_3c9d154010e85d::t_80125bbb1c1acf 1914-1915
+tests/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_621a2a9abceeac 276-319
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2dfaaffb4b6a2c8b961135d5158714982530996c",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
