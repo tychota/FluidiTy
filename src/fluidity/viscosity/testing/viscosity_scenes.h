@@ -107,7 +107,9 @@ enum class ShearPlateKind : std::uint8_t {
 //   inside the plate, so no cell that holds liquid has its surface in it, and the cells above are air.
 // Each of `*fixed_boxes` is one more fixed solid after the plate, slip length 0.
 // The X faces at both x ends, which the domain box closes, are given at `profile` evaluated at the face's centre height
-//   (the velocity before pressure and the geometry's solid normal velocity). Every other velocity is 0.
+//   (the velocity before pressure and the geometry's solid normal velocity). With `plate` kDrivenBox, every other X
+//   face that reaches above `plate_bottom_height` is given `top_speed` in the geometry's solid normal velocity: the
+//   part of it that the plate covers moves with the plate. Every other velocity is 0.
 struct ShearChannelSettings {
   SceneLayout layout = SceneLayout::kSameSize;
   int n = 8;  // Cells across the height at the small size; at least 2, and a multiple of 4 for kSizeChange.

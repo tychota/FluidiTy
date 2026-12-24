@@ -138,22 +138,31 @@ double ComputeDistanceToLiquidBlock(Vec3 position, const void* context) {
   return std::max({along_x, along_y, along_z});
 }
 
-// The given velocity of a shear channel's x ends: `profile` at the height of a face at either end, 0 elsewhere.
+// The given velocity of a shear channel's X faces: `profile` at the height of a face at either x end; at any other X
+// face that reaches above `plate_bottom_height`, the plate's speed (the part of the face that a driven box covers moves
+// with it); 0 elsewhere.
 struct ShearEnds {
   const std::function<double(double)>* profile = nullptr;
   double low_end_x = 0;  // m.
   double high_end_x = 0;  // m.
-  double tolerance = 0;  // m.
+  double tolerance = 0;  // m, half a cell width: how far a face centre is from its plane, and half a face's height.
+  double plate_bottom_height = std::numeric_limits<double>::infinity();  // m; infinity: no driven box.
+  double plate_speed = 0;  // m/s along +x.
 };
 
 double ComputeShearEndVelocity(Vec3 face_position, Axis axis, const void* context) {
   const ShearEnds& ends = *static_cast<const ShearEnds*>(context);
-  if (axis != Axis::kX || ends.profile == nullptr || !*ends.profile) {
+  if (axis != Axis::kX) {
     return 0.0;
   }
+  const bool has_profile = ends.profile != nullptr && static_cast<bool>(*ends.profile);
   const bool is_at_end = std::abs(face_position.x - ends.low_end_x) <= ends.tolerance
       || std::abs(face_position.x - ends.high_end_x) <= ends.tolerance;
-  return is_at_end ? (*ends.profile)(face_position.z) : 0.0;
+  if (is_at_end) {
+    return has_profile ? (*ends.profile)(face_position.z) : 0.0;
+  }
+  const bool is_covered_by_plate = face_position.z + ends.tolerance > ends.plate_bottom_height;
+  return is_covered_by_plate ? ends.plate_speed : 0.0;
 }
 
 // The given velocity of the planar extension's box sides: the normal component of u = (x - 0.5, 0, 0.5 - z) on a face
@@ -1427,6 +1436,9 @@ SceneResult BuildViscousScene(const ShearChannelSettings& settings) {
       .low_end_x = 0.0,
       .high_end_x = high_corner.x,
       .tolerance = 0.5 * small_width,
+      .plate_bottom_height = settings.plate == ShearPlateKind::kDrivenBox ? settings.plate_bottom_height
+                                                                          : std::numeric_limits<double>::infinity(),
+      .plate_speed = settings.top_speed,
   };
   // Under a driven box the liquid ends `kDrivenPlateLiquidDepth` inside the plate, so no cell that holds liquid has
   // its surface in it, and the cells above are air. Under a flat solid the liquid fills the grid.

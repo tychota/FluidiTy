@@ -222,31 +222,33 @@ TEST(DrivenSolid, ThreePlates_BaseBoxPushIsMuUOverHeight) {
 // The plate's push over the area 1/256 m2 against mu U / z_w, within 5 %, for the plate through cell 16 at z_w 0.53,
 // 0.51 and 0.515625 (0.96, 0.32 and 0.5 of a cell of liquid in it). The channel is a strip of 2 x 2 x 32 cells of 1/32
 // m with the plate a driven box from z_w in place of the top FlatSolid, the base box fixed, each X face started at u_x
-// = min(z, z_w) / z_w and the X faces at both x ends given at that profile in both arrays (decision 47). Expected: the
-// steady shear of a liquid of viscosity 1 Pa s between a base at rest and a plate at 1 m/s a height z_w above it is
-// U / z_w of stress on each, 1 / z_w Pa (a 1D model of the fitted points gives the base 4.0 %, 0.8 % and 1.5 % low).
-//
-// KNOWN OPEN (docs/known-open-physics.md): the plate's push has the wrong sign (the liquid pushes the plate along +x)
-// and is 3.7, 566 and 109 times the expected one; the base box's push is 3.4 % low and passes (the test above). Where
-// it comes from, measured at z_w 0.51: the pressure geometry reads a cell that the plate crosses beside a closed side
-// of the domain as 0.16 of the face open where the liquid covers 0.32 (0.48 against 0.96 at z_w 0.53, 0.25 against 0.5
-// at 0.515625), and the liquid volume of such a cell is likewise half, so the stretch points of the crossed cells read
-// the plate with a weight and a coefficient that do not belong to the liquid there. In this strip of two cells in x
-// and in y every crossed cell is beside a closed side. The faces of the crossed cells end the first step at up to 1.74
-// of the plate's speed, and their stretch points, which store the plate, read rates of up to 346 1/s where the strip
-// has none. The mixed cells are the crossed cells beside a y side or an x end, whose fitted solid point is the plate's
-// (the domain box has slip length +infinity, so the search for a solid point leaves it out).
+// = min(z, z_w) / z_w and the X faces at both x ends given at that profile in both arrays (decision 47); the part of
+// every other X face that the plate covers is given the plate's speed. Expected: the steady shear of a liquid of
+// viscosity 1 Pa s between a base at rest and a plate at 1 m/s a height z_w above it is U / z_w of stress on each, 1 /
+// z_w Pa (a 1D model of the fitted points gives the base 4.0 %, 0.8 % and 1.5 % low). The mixed cells are the crossed
+// cells beside a y side or an x end, whose fitted solid point is the plate's (the domain box has slip length
+// +infinity, so the search for a solid point leaves it out).
 void CheckPlatePushIsMuUOverHeight(double plate_bottom_height) {
   EXPECT_EQ(ComputePushesAtSeveralSteps(plate_bottom_height).size(), 4U);
   const std::optional<PlateResult> result = ComputePlateResult(plate_bottom_height);
   ASSERT_TRUE(result.has_value());
   EXPECT_LT(result->plate_error, kRelativeLimit);
+  if constexpr (kIsReleaseBuild) {
+    EXPECT_LT(result->measurement.seconds, kSecondsLimit);
+  }
 }
 
-TEST(DrivenSolid, DISABLED_PlateAt053_PushIsMuUOverHeight_KnownOpen) {
+// z_w 0.53: 0.96 of cell 16 is liquid. Measured 1.809 Pa after 10 steps against 1.887 (4.1 % low); the edge point
+// beside a crossed cell, which a fitted point must replace, gives 1.778 Pa (5.8 % low) and fails this bound.
+TEST(DrivenSolid, PlateAt053_PushIsMuUOverHeight) {
   CheckPlatePushIsMuUOverHeight(0.53);
 }
 
+// KNOWN OPEN (docs/known-open-physics.md) at z_w 0.51 and 0.515625: the plate's push has the right sign but is 46 %
+// high and 63 % low after 10 steps, and still moving between 5, 10 and 20 steps. Two causes are
+// measured. Pressure's clip reads a cell that the plate crosses beside a closed side of the domain with half its liquid
+// (the mid X face 0.16 open where 0.32 is liquid at 0.51), which leaves a nearly dependent fit in cell (1,1,16). And
+// the weight of a fitted point covers the cell's whole liquid volume while its rate spans half the liquid layer.
 TEST(DrivenSolid, DISABLED_PlateAt051_PushIsMuUOverHeight_KnownOpen) {
   CheckPlatePushIsMuUOverHeight(0.51);
 }

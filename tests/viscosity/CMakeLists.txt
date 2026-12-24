@@ -346,21 +346,6 @@ if(BUILD_TESTING)
   )
 
   add_test(
-    NAME DrivenSolid.PlateAt053_PushIsMuUOverHeight_KnownOpen
-    COMMAND
-      driven_solid_functional_test
-      --gtest_filter=DrivenSolid.DISABLED_PlateAt053_PushIsMuUOverHeight_KnownOpen
-      --gtest_also_run_disabled_tests
-  )
-  set_tests_properties(
-    DrivenSolid.PlateAt053_PushIsMuUOverHeight_KnownOpen
-    PROPERTIES
-      WILL_FAIL TRUE
-      LABELS "cpu;viscosity;functional;known_open"
-      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
-  )
-
-  add_test(
     NAME DrivenSolid.PlateAt051_PushIsMuUOverHeight_KnownOpen
     COMMAND
       driven_solid_functional_test

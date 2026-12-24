@@ -262,6 +262,28 @@ TEST(BuildViscousScene, ShearChannelWithDrivenBox_PlateIsABoxFromItsBottom) {
   EXPECT_NEAR(compute_plate_distance({.x = -0.1, .y = 0.3, .z = 0.5}), 0.03, 1e-12);
   EXPECT_NEAR(compute_plate_distance({.x = 0.125, .y = 0.125, .z = 0.6}), -0.07, 1e-12);
   EXPECT_LT(compute_plate_distance({.x = 0.125, .y = 0.125, .z = 1.2}), 0.0);
+  // The solid normal velocity of an X face between the two x cells (x 0.125) is the plate's 0.3 where the plate covers
+  // part of the face (cells of 0.125 m: the faces from z 0.5 up) and 0 below it.
+  const grid::GridTables tables = FindTables(*scene);
+  const double* solid_normal_velocity = scene->pressure_scene->solid.stored->solid_normal_velocity.data();
+  int covered_face_count = 0;
+  int uncovered_face_count = 0;
+  for (std::uint32_t place = 0; place < ComputeFacePlaceCount(tables); ++place) {
+    const grid::FacePlaceIndex face{place};
+    if (!IsPiece(tables, place) || grid::ToAxis(face) != Axis::kX) {
+      continue;
+    }
+    const Vec3 position = grid::ComputeFacePosition(tables, face);
+    if (std::abs(position.x - 0.125) > 1e-12) {
+      continue;
+    }
+    const bool is_covered = position.z + 0.0625 > 0.53;
+    EXPECT_EQ(solid_normal_velocity[place], is_covered ? 0.3 : 0.0) << "face place " << place;
+    ++(is_covered ? covered_face_count : uncovered_face_count);
+  }
+  // Two y cells in each of the z cells above and below the plate's bottom: 4 cells at z 0.5 and up, 4 below.
+  EXPECT_EQ(covered_face_count, 2 * 4);
+  EXPECT_EQ(uncovered_face_count, 2 * 4);
   // A bottom that is not below the domain top, or not above the base, has no scene.
   for (const double plate_bottom_height : {1.0, 1.5, 0.0, -0.5}) {
     EXPECT_FALSE(
