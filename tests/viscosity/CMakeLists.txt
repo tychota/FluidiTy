@@ -327,6 +327,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  size_change_functional_test
+  SOURCES
+  size_change.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
   analytic_scenes_functional_test
   SOURCES
   analytic_scenes.test.cc
