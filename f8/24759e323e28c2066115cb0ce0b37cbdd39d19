@@ -1,0 +1,19 @@
+tests/viscosity/rate_points_solids.test.cc
+  s_3c9d154010e85d::t_3e9fa72dd1e31b 19,162-164,166,291-323
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f824759e323e28c2066115cb0ce0b37cbdd39d19",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
