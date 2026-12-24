@@ -43,6 +43,24 @@
 
 namespace fluidity::viscosity::testing {
 
+HeldAmounts& HeldAmounts::operator=(HeldAmounts&& other) noexcept {
+  if (this != &other) {
+    amounts = transfer::CellsFromParticles{};
+    run_memory = std::move(other.run_memory);
+    amounts = std::move(other.amounts);
+  }
+  return *this;
+}
+
+HeldBuffers& HeldBuffers::operator=(HeldBuffers&& other) noexcept {
+  if (this != &other) {
+    buffers.reset();
+    run_memory = std::move(other.run_memory);
+    buffers = std::move(other.buffers);
+  }
+  return *this;
+}
+
 std::optional<HeldAmounts> BuildHeldAmounts(const grid::StaggeredGrid& staggered_grid, std::uint64_t step_try) {
   constexpr std::uint32_t kIngredientCount = 1;
   const std::uint32_t room = std::max<std::uint32_t>(staggered_grid.counts().cell_blocks, 1);

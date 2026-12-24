@@ -57,8 +57,16 @@
 namespace fluidity::viscosity::testing {
 
 // The cell amounts of the tests: arrays bound to the grid, with the memory they live in. Declared first, so the memory
-// is destroyed after the arrays.
+// is destroyed after the arrays. The move assignment empties the old arrays before it lets the old memory go: the
+// member-wise one would free the memory while its pieces still live (RunMemory requires its pieces gone first).
 struct HeldAmounts {
+  HeldAmounts() = default;
+  HeldAmounts(const HeldAmounts&) = delete;
+  HeldAmounts& operator=(const HeldAmounts&) = delete;
+  HeldAmounts(HeldAmounts&& other) noexcept = default;
+  HeldAmounts& operator=(HeldAmounts&& other) noexcept;
+  ~HeldAmounts() = default;
+
   std::unique_ptr<RunMemory> run_memory;
   transfer::CellsFromParticles amounts;
 };
@@ -67,8 +75,16 @@ struct HeldAmounts {
 // memory or the binding fails.
 std::optional<HeldAmounts> BuildHeldAmounts(const grid::StaggeredGrid& staggered_grid, std::uint64_t step_try);
 
-// The viscosity buffers of the tests with the memory they live in.
+// The viscosity buffers of the tests with the memory they live in. As HeldAmounts, the move assignment lets the old
+// buffers go before the old memory.
 struct HeldBuffers {
+  HeldBuffers() = default;
+  HeldBuffers(const HeldBuffers&) = delete;
+  HeldBuffers& operator=(const HeldBuffers&) = delete;
+  HeldBuffers(HeldBuffers&& other) noexcept = default;
+  HeldBuffers& operator=(HeldBuffers&& other) noexcept;
+  ~HeldBuffers() = default;
+
   std::unique_ptr<RunMemory> run_memory;
   std::unique_ptr<ViscosityBuffers> buffers;
 };
