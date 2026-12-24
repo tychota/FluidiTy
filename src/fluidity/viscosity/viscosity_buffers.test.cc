@@ -118,6 +118,7 @@ std::vector<std::uint64_t> BuildArrayBytes(const ViscosityArrays& arrays) {
       ComputeBufferByteCount(arrays.solid_push_partials),
       ComputeBufferByteCount(arrays.push_on_solids),
       ComputeBufferByteCount(arrays.push_on_solids_cpu),
+      ComputeBufferByteCount(arrays.push_numbers_cpu),
       ComputeBufferByteCount(arrays.blocking_face_marks_cpu),
   };
   if (arrays.status_record.size() > 0) {
@@ -204,14 +205,15 @@ TEST(BuildViscosityBuffers, IntoRunMemory_HandsOutExactlyTheEstimate) {
   EXPECT_EQ(built->arrays().face_inertia.buffer().size(), 2400U);
   EXPECT_EQ(built->arrays().cell_viscosity.buffer().size(), 640U);
   EXPECT_EQ(built->arrays().push_on_solids_cpu.size(), 4U);
+  EXPECT_EQ(built->arrays().push_numbers_cpu.size(), 24U);
   EXPECT_EQ(built->arrays().blocking_face_marks_cpu.size(), 3U);
 
-  // Two blocks: the CPU copy of the push on solids and the blocking face marks come from the second one, every other
-  // piece from the first.
+  // Two blocks: the CPU copy and the CPU numbers of the push on solids and the blocking face marks come from the
+  // second one, every other piece from the first.
   const MemoryCounts no_counts = {};
   const std::uint64_t run_on_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kRunOn);
   const std::uint64_t cpu_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kCpu);
-  EXPECT_EQ(cpu_bytes, 512U);
+  EXPECT_EQ(cpu_bytes, 768U);
   EXPECT_EQ(run_on_bytes + cpu_bytes, bytes);
   std::expected<RunMemory, BufferError> run_block = BuildCpuBlock(run_on_bytes);
   std::expected<RunMemory, BufferError> cpu_block = BuildCpuBlock(cpu_bytes);
@@ -222,7 +224,7 @@ TEST(BuildViscosityBuffers, IntoRunMemory_HandsOutExactlyTheEstimate) {
   ASSERT_TRUE(two_blocks.has_value());
   EXPECT_EQ(run_block->unused_bytes(), 0U);
   EXPECT_EQ(cpu_block->unused_bytes(), 0U);
-  EXPECT_EQ(cpu_block->live_piece_count(), 2U);
+  EXPECT_EQ(cpu_block->live_piece_count(), 3U);
 }
 
 TEST(BuildViscosityBuffers, RunMemoryOneByteShort_IsOutOfMemory) {
@@ -441,6 +443,7 @@ TEST(BuildViscosityBuffers, NoSolidsOrGas_BuildsEmptyArrays) {
   }));
   EXPECT_EQ(built->arrays().push_on_solids.size(), 0U);
   EXPECT_EQ(built->arrays().push_on_solids_cpu.size(), 0U);
+  EXPECT_EQ(built->arrays().push_numbers_cpu.size(), 0U);
   EXPECT_EQ(built->arrays().blocking_face_marks_cpu.size(), 0U);
   EXPECT_EQ(built->arrays().solid_push_partials.size(), 0U);
 

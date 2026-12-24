@@ -63,7 +63,7 @@ ExpectedEntry BuildExpectedEntry(
   return {.name = name, .given_count = given_count, .bytes_each = bytes_each, .copies = copies, .where = where};
 }
 
-// The 32 entries that come before the sum buffers: one for each array or group of identical arrays.
+// The 33 entries that come before the sum buffers: one for each array or group of identical arrays.
 std::vector<ExpectedEntry> BuildExpectedEntries() {
   return {
       BuildExpectedEntry("viscosity: cell viscosity", 640, 8, 1, kInRunMemory),
@@ -97,6 +97,7 @@ std::vector<ExpectedEntry> BuildExpectedEntries() {
       BuildExpectedEntry("viscosity: solid viscous push partials", 240, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: viscous push on solids", 24, 8, 1, kInRunMemory),
       BuildExpectedEntry("viscosity: viscous push on solids, CPU copy", 24, 8, 1, MemoryWhere::kCpu),
+      BuildExpectedEntry("viscosity: viscous push numbers, CPU read", 24, 8, 1, MemoryWhere::kCpu),
       BuildExpectedEntry("viscosity: blocking face marks, CPU copy", 3, 1, 1, MemoryWhere::kCpu),
   };
 }
@@ -244,8 +245,9 @@ TEST(ComputeViscosityBufferBytes, EqualsSumOfMemoryEstimate) {
     const MemoryCounts no_counts = {};
     const std::uint64_t run_on_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kRunOn);
     const std::uint64_t cpu_bytes = ComputeRunMemoryBytes(estimate, no_counts, MemoryWhere::kCpu);
-    // The CPU copy of the push on solids (24 doubles) and the blocking face marks (3 bytes): two pieces of 256 bytes.
-    EXPECT_EQ(cpu_bytes, 512U);
+    // The CPU copy and the CPU numbers of the push on solids (24 doubles each) and the blocking face marks (3 bytes):
+    // three pieces of 256 bytes.
+    EXPECT_EQ(cpu_bytes, 768U);
     EXPECT_EQ(ComputeViscosityBufferBytes(settings), run_on_bytes + cpu_bytes);
     // Every piece rounds up to 256 bytes, so the sum cannot sit below the unrounded bytes.
     EXPECT_GE(run_on_bytes + cpu_bytes, ComputeMemoryBytes(estimate, no_counts));
@@ -280,21 +282,21 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
   //   nine face vectors, 8 each                                           1,875,120 x 72         135,008,640
   //   first use of face, 4 each                                           1,875,121 x 4            7,500,484
   //   grouping destination and item order, 4 each                         13,000,000 x 8         104,000,000
-  //   push partials (7,813 x 1 x 6), push on solids and its CPU copy      (46,878 + 6 + 6) x 8       375,120
+  //   push partials (7,813 x 1 x 6), push on solids, CPU copy, CPU numbers (46,878 + 18) x 8        375,168
   //   first point of block, 4 each                                        7,814 x 4                   31,256
   //   power lost partials, 8 each                                         7,813 x 8                   62,504
-  //   sum                                                                                        1,234,995,412
+  //   sum                                                                                        1,234,995,460
   // On the GPU the table has two more arrays, the first point and the first coefficient of each cell (cells + 1 =
   // 500,033 entries of 4 bytes each, the scan of the rate point build): 4,000,264 bytes, and the GPU copies of the
   // caller's spans: one solid (200 bytes), its slip length (8) and one ingredient viscosity (8): 216 bytes.
   // and the failure scratch of 24 coefficients (384 bytes; the near face and free solid copies have no entry here, as
-  // the scene has none): 1,238,996,276 in all.
+  // the scene has none): 1,238,996,324 in all.
   // Beyond the table: the status record (40), the solve control record (160), the sum buffers (14 x 7,813 + 128 =
-  // 109,510) and the order buffers (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,806 bytes, 1,317,109,698
+  // 109,510) and the order buffers (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,806 bytes, 1,317,109,746
   // unrounded. Each piece rounds up to 256 bytes (the first point of block rounds 31,256 up to 31,488, the power lost
   // partials 62,504 up to 62,720, each scan array 2,000,132 up to 2,000,384, each of the three copies of spans up to
-  // 256, the control record up to 256, the failure scratch up to 512), which gives 1,317,113,856. On the
-  // CPU, which has no scan array, the order buffers take 4 bytes an item: 1,287,005,696.
+  // 256, the control record up to 256, the failure scratch up to 512, the CPU numbers of the push up to 256), which
+  // gives 1,317,114,112. On the CPU, which has no scan array, the order buffers take 4 bytes an item: 1,287,005,952.
   constexpr std::int64_t kBlockCount = 7813;
   ViscosityBufferSettings settings = {
       .run_on = RunOn::kGpu,
@@ -310,10 +312,10 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
       .max_ingredients = 1,
   };
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
-  EXPECT_EQ(ComputeTableBytes(estimate), 1238996276U);
-  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1317113856U);
+  EXPECT_EQ(ComputeTableBytes(estimate), 1238996324U);
+  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1317114112U);
   settings.run_on = RunOn::kCpu;
-  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1287005696U);
+  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1287005952U);
 
   // The kept directions and responses are 512 bytes a cell of it: 32 + 32 vectors of 8 bytes.
   const MemoryEstimateEntry* const kept = FindEntry(estimate, "viscosity: kept directions");
@@ -383,8 +385,9 @@ TEST(ViscosityStack, EntryIsAtLeastTheFrameOfEveryGpuFile) {
   const std::vector<MeasuredFileFrame> frames = {
       {.file = "rate_points_gpu", .constant_bytes = kRatePointStackBytes, .measured_bytes = 7776},
       {.file = "viscosity_passes_gpu", .constant_bytes = kViscosityPassStackBytes, .measured_bytes = 0},
-      // Not measured yet: 0 until the first CUDA check gives the figure for the push (viscous_push_gpu.h).
-      {.file = "viscous_push_gpu", .constant_bytes = kViscousPushStackBytes, .measured_bytes = 0},
+      // The push takes the tree sum of ComputeSolidPushValue: 512 bytes, as the record momentum's. The coordinator's
+      // CUDA check measures the figure (viscous_push_gpu.h).
+      {.file = "viscous_push_gpu", .constant_bytes = kViscousPushStackBytes, .measured_bytes = 512},
       // The frames of the two solve files are measured with ptxas for sm_86, sm_89 and sm_120: 800 bytes for the inner
       // solve (RunInnerSolveStage, after the near face and free solid steps) and 512 for the joint steps.
       {.file = "velocity_solve_gpu", .constant_bytes = kVelocitySolveStackBytes, .measured_bytes = 800},

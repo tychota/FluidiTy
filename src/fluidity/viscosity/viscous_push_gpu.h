@@ -15,10 +15,10 @@
 //   `#if defined(FLUIDITY_HAS_GPU)`.
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container) gives each GPU function of
-//   viscosity/viscous_push_gpu.cu a stack frame for each thread. kViscousPushStackBytes is the largest. The first value
-//   is 0, set before the first CUDA check; the check measures it, and the stack test of this file fails when a function
-//   keeps more, which names the figure to put here. viscosity/viscosity_stack_gpu.h takes the largest of the constants
-//   of the module's GPU files for the stack it reserves once at setup.
+//   viscosity/viscous_push_gpu.cu a stack frame for each thread. kViscousPushStackBytes is the largest. The value
+//   is 512, from the frame of the tree sum; the coordinator's CUDA check measures it, and the stack test of this file
+//   fails when a function keeps more, which names the figure to put here. viscosity/viscosity_stack_gpu.h takes the
+//   largest of the constants of the module's GPU files for the stack it reserves once at setup.
 //
 // Owns:    kViscousPushStackBytes, ReadViscousPushStackOnGpu, ApplyPushBlocksOnGpu, ApplyPushValuesOnGpu,
 //          WritePushFailureOnGpu
@@ -39,8 +39,10 @@
 namespace fluidity::viscosity {
 
 // The local bytes per thread that the stack paragraph of this file's header states: the largest local memory any GPU
-// function of the push keeps. Bytes. Not yet measured: 0 until the first CUDA check gives the figure.
-inline constexpr std::uint64_t kViscousPushStackBytes = 0;
+// function of the push keeps. Bytes. 512 is the frame of math::TreeSumOf (64 doubles) that ComputeSolidPushValue
+// takes; the coordinator's CUDA check measures it with ptxas, and the stack test of this file fails when a function
+// keeps more.
+inline constexpr std::uint64_t kViscousPushStackBytes = 512;
 
 // Raises *largest_bytes to the local bytes per thread of every GPU function of the push that exceed it, as the driver
 // reports them. Gives kDone, or the status of the first function the driver could not read.

@@ -151,8 +151,8 @@ struct ViscosityBufferSettings {
 std::uint64_t ComputeViscosityBufferBytes(const ViscosityBufferSettings& settings);
 
 // The arrays of the viscosity buffers, one per entry of the memory estimate and in its order. Sizes are fixed when
-// the buffers are built. Every array lives on the buffers' processor except push_on_solids_cpu and
-// blocking_face_marks_cpu.
+// the buffers are built. Every array lives on the buffers' processor except push_on_solids_cpu,
+// push_numbers_cpu and blocking_face_marks_cpu.
 struct ViscosityArrays {
   grid::CellValues<double> cell_viscosity;  // Pa s.
   grid::CellValues<double> pressure_candidate;
@@ -237,6 +237,9 @@ struct ViscosityArrays {
   Buffer<double> push_on_solids;
   // The CPU copy of the push on solids: one entry for each solid (kPushValues doubles, 48 bytes), always in CPU memory.
   Buffer<ViscousPushOnSolid> push_on_solids_cpu;
+  // kPushValues doubles for each solid, always in CPU memory: the GPU push is read into it as plain numbers, then
+  // written to push_on_solids_cpu, so a call allocates nothing. Solid s at s x kPushValues (force, then torque).
+  Buffer<double> push_numbers_cpu;
   // One byte for each material face (max_material_faces), always in CPU memory: the one-source check of the near faces
   // (the caller's spans are CPU memory, so the check is made on the host for either processor) marks each blocking
   // face that a near face points at, then reads the marks. Written by the check of every call that has near faces.

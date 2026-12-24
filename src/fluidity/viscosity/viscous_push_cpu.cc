@@ -18,7 +18,6 @@
 #include "fluidity/viscosity/viscous_solid_types.h"
 
 #if defined(FLUIDITY_HAS_GPU)
-#include <vector>
 
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/viscosity/failure_mapping.h"
@@ -154,10 +153,11 @@ std::expected<void, ViscosityFailure> ComputePushOnGpu(
     }
     return std::unexpected(again->failure);
   }
-  // Step 4: the numbers to CPU memory, six for each solid, force then torque.
-  std::vector<double> numbers(std::size_t{solid_count} * kPushValuesOfSolid);
+  // Step 4: the numbers to the CPU numbers array of the buffers (taken at the build, so nothing is allocated here),
+  // six for each solid, force then torque.
+  const std::span<double> numbers(arrays.push_numbers_cpu.data(), std::size_t{solid_count} * kPushValuesOfSolid);
   if (!numbers.empty()) {
-    const std::expected<void, BufferError> read = ReadBuffer<double>(arrays.push_on_solids, std::span<double>(numbers));
+    const std::expected<void, BufferError> read = ReadBuffer<double>(arrays.push_on_solids, numbers);
     if (!read.has_value()) {
       return std::unexpected(ToViscosityFailure(read.error(), numbers.size() * sizeof(double)));
     }

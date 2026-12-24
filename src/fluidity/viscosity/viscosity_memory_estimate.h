@@ -53,8 +53,8 @@ namespace fluidity::viscosity {
 //     free solid entries (free solids, 4 bytes).
 //   5 solid index of each rate point (points, 4 bytes) and solid point coefficients (points x 6 doubles): the 52
 //     bytes beside every rate point; solid push partials (blocks x solids x 6 doubles); push on solids (solids x 6
-//     doubles) and, MemoryWhere::kCpu, its CPU copy (solids x 6 doubles); blocking face marks (material faces, 1 byte,
-//     also MemoryWhere::kCpu).
+//     doubles) and, MemoryWhere::kCpu, its CPU copy and its CPU numbers (solids x 6 doubles each); blocking face marks
+//     (material faces, 1 byte, also MemoryWhere::kCpu).
 //   6 only when settings.run_on is RunOn::kGpu: the two work arrays of the GPU build, first point of cell and first
 //     coefficient of cell (cells + 1 entries, 4 bytes each); the GPU copies of the caller's spans: input solids
 //     (solids, sizeof(contact::Solid) = 200 bytes), input solid slip lengths (solids, 8) and input ingredient

@@ -187,6 +187,13 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
           MemoryWhere::kCpu
       ),
       BuildEntry(
+          "viscosity: viscous push numbers, CPU read",
+          std::uint64_t{settings.max_solids} * kPushValues,
+          kDoubleBytes,
+          1,
+          MemoryWhere::kCpu
+      ),
+      BuildEntry(
           "viscosity: blocking face marks, CPU copy",
           settings.max_material_faces,
           kElementBytes<std::uint8_t>,
