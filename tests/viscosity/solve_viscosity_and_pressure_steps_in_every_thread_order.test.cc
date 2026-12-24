@@ -402,7 +402,8 @@ TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, InnerSolveThatFailsWithou
 // The two failures of the direction step, with the keys the step offers and the failure FindJointFailureOfKey finds
 // again from the smallest key: a cell whose diagonal is 0 with a volume error that is not 0 is
 // kPressureSolveDidNotConverge with its volume error, and a volume error that is NaN is kNotFinite with the direction
-// it gave, as the CPU's loop reports them. The smaller cell wins whichever thread ran first.
+// it gave, as the CPU's loop reports them. The smaller cell wins whichever thread ran first. The NaN case's key is the
+// key that cell 2's thread offered, not a number written by hand.
 TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, DirectionStepFailures_AreFoundAgainFromTheSmallestKey) {
   constexpr std::size_t kCells = 6;
   std::array<double, kCells> imbalance = {0.5, 0.25, std::numeric_limits<double>::quiet_NaN(), 0.0, 0.5, 0.0};
@@ -418,10 +419,12 @@ TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, DirectionStepFailures_Are
   args.output = direction.data();
   for (const grid::LaunchOrder order : grid::kLaunchOrders) {
     control = InnerSolveControl{};
+    std::array<std::uint64_t, kCells> offered_keys = {};
     const grid::ReplayLaunch launch = {.order = order, .thread_count = 0};
     grid::ApplyEveryThreadOfLaunch(kCells, launch, [&](std::size_t item) {
       const std::uint64_t key =
           ApplyJointStageAt(state, JointStage::kDirection, args, static_cast<std::uint32_t>(item));
+      offered_keys[item] = key;
       control.status.failure_key = std::min(control.status.failure_key, key);
       return true;
     });
@@ -432,11 +435,107 @@ TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, DirectionStepFailures_Are
     EXPECT_EQ(first.magnitude, 0.25);
     EXPECT_EQ(first.face_piece_index.value, grid::kNoIndex);
     // Cell 2: the NaN volume error divided by a diagonal above 0 is not finite.
-    const ViscosityFailure not_finite =
-        FindJointFailureOfKey(state, direction.data(), ToViscosityFailureKey(kPassJointDirection, 2, 1, 2));
+    ASSERT_NE(offered_keys[2], kNoFailureKey);
+    const ViscosityFailure not_finite = FindJointFailureOfKey(state, direction.data(), offered_keys[2]);
     EXPECT_EQ(not_finite.error, ViscosityError::kNotFinite);
     EXPECT_EQ(not_finite.cell_index.value, 2U);
     EXPECT_TRUE(std::isnan(not_finite.magnitude));
+  }
+}
+
+// The failure of the move step: the pressure of a cell minus the step times its direction that is not finite is
+// kNotFinite at that cell with the moved value, as the CPU's ApplyPressureCorrection reports it (the first cell by
+// place). Cells 1 and 3 overflow; the smaller cell wins in every launch order, and the key it offered is the one that
+// FindJointFailureOfKey finds again, with the moved pressure as its magnitude. A cell that does not overflow is moved.
+TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, MoveStepFailure_IsTheFirstCellWhoseMovedPressureIsNotFinite) {
+  constexpr std::size_t kCells = 5;
+  constexpr double kHuge = 1.0e308;
+  const std::array<double, kCells> start_pressure = {1.0, 2.0, 3.0, 4.0, 5.0};
+  const std::array<double, kCells> direction = {1.0, kHuge, 1.0, kHuge, 1.0};
+  for (const grid::LaunchOrder order : grid::kLaunchOrders) {
+    std::array<double, kCells> pressure = start_pressure;
+    InnerSolveControl control;
+    control.pressure_step = 10.0;  // 10 x 1e308 overflows to infinity.
+    JointState state;
+    state.inner.control = &control;
+    state.pressure_candidate = pressure.data();
+    state.cell_place_count = kCells;
+    JointStageArgs args;
+    args.output = const_cast<double*>(direction.data());  // NOLINT(cppcoreguidelines-pro-type-const-cast)
+    std::array<std::uint64_t, kCells> offered_keys = {};
+    const grid::ReplayLaunch launch = {.order = order, .thread_count = 0};
+    grid::ApplyEveryThreadOfLaunch(kCells, launch, [&](std::size_t item) {
+      const std::uint64_t key =
+          ApplyJointStageAt(state, JointStage::kMovePressure, args, static_cast<std::uint32_t>(item));
+      offered_keys[item] = key;
+      control.status.failure_key = std::min(control.status.failure_key, key);
+      return true;
+    });
+    ASSERT_NE(control.status.failure_key, kNoFailureKey);
+    EXPECT_EQ(control.status.failure_key, offered_keys[1]);
+    EXPECT_NE(offered_keys[3], kNoFailureKey);
+    EXPECT_EQ(offered_keys[0], kNoFailureKey);
+    const ViscosityFailure found = FindJointFailureOfKey(state, direction.data(), control.status.failure_key);
+    EXPECT_EQ(found.error, ViscosityError::kNotFinite);
+    EXPECT_EQ(found.cell_index.value, 1U);
+    EXPECT_EQ(found.face_piece_index.value, grid::kNoIndex);
+    // The CPU's ApplyPressureCorrection reports the moved value it computed: 2 - 10 x 1e308 = -infinity.
+    const double cpu_moved_pressure = start_pressure[1] - (control.pressure_step * direction[1]);
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(found.magnitude), std::bit_cast<std::uint64_t>(cpu_moved_pressure));
+    // The cells that did not overflow were moved by the step; the others keep their pressure.
+    EXPECT_EQ(pressure[0], 1.0 - 10.0);
+    EXPECT_EQ(pressure[1], start_pressure[1]);
+  }
+}
+
+// The failure of the norm step: a response of norm 0 or a norm that is not finite is kPressureSolveDidNotConverge with
+// the norm as its magnitude, written by the step itself (the CPU's ApplyOrthonormalPair gives the same error and
+// magnitude, with no cell). The partials of the dot are those of kCellDotBlocks over a response of zeros, and over a
+// response that holds a NaN; the step reads them in every launch order the same. The kept norm stays unset.
+TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, NormStepFailure_IsTheCpuFailureOfAZeroOrNotFiniteNorm) {
+  constexpr std::uint32_t kBlocks = 2;
+  constexpr std::size_t kCells = kBlocks * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+  for (const grid::LaunchOrder order : grid::kLaunchOrders) {
+    for (const double bad_entry : {0.0, std::numeric_limits<double>::quiet_NaN()}) {
+      std::array<double, kBlocks> partials = {};
+      std::vector<double> response(kCells, 0.0);
+      response[kCells - 1] = bad_entry;
+      InnerSolveControl control;
+      JointState state;
+      state.inner.control = &control;
+      state.inner.partials = partials.data();
+      state.inner.block_count = kBlocks;
+      state.cell_place_count = kCells;
+      JointStageArgs dot_args;
+      dot_args.first = response.data();
+      dot_args.second = response.data();
+      const grid::ReplayLaunch launch = {.order = order, .thread_count = 0};
+      grid::ApplyEveryThreadOfLaunch(kBlocks, launch, [&](std::size_t item) {
+        static_cast<void>(
+            ApplyJointStageAt(state, JointStage::kCellDotBlocks, dot_args, static_cast<std::uint32_t>(item))
+        );
+        return true;
+      });
+      const JointStageArgs no_args;
+      static_cast<void>(ApplyJointStageAt(state, JointStage::kNormOfResponse, no_args, 0));
+      EXPECT_EQ(control.is_failed, 1U);
+      EXPECT_EQ(control.status.failure.error, ViscosityError::kPressureSolveDidNotConverge);
+      EXPECT_EQ(control.status.failure.cell_index.value, grid::kNoIndex);
+      EXPECT_EQ(control.status.failure.face_piece_index.value, grid::kNoIndex);
+      const double cpu_norm = std::sqrt(
+          ComputeCellDotOfBlock(response.data(), response.data(), 0)
+          + ComputeCellDotOfBlock(response.data(), response.data(), 1)
+      );
+      if (std::isnan(bad_entry)) {
+        EXPECT_TRUE(std::isnan(control.status.failure.magnitude));
+      } else {
+        EXPECT_EQ(
+            std::bit_cast<std::uint64_t>(control.status.failure.magnitude),
+            std::bit_cast<std::uint64_t>(cpu_norm)
+        );
+      }
+      EXPECT_EQ(control.norm, 0.0);
+    }
   }
 }
 

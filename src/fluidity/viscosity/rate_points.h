@@ -313,6 +313,7 @@ RatePointsSnapshot ReadRatePoints(const ViscosityBuffers& buffers);
 // Requires: a build with GPU code and buffers on the GPU; `values` is an array of those buffers.
 // Fails: kBuffersTooSmall  the total overflows 32 bits; the failure of the buffer otherwise (mapped as
 // ToViscosityFailure)
+//        kInternalFault    the buffers hold no order buffers (a state no input produces)
 ViscosityFailure ApplyRatePointPrefixSumForTest(
     Buffer<std::uint32_t>& values,
     std::size_t count,
