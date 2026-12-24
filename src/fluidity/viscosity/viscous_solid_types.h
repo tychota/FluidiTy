@@ -35,7 +35,6 @@
 
 #pragma once
 
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -116,17 +115,17 @@ FLUIDITY_CPU_AND_GPU inline std::uint64_t ComputeWordOfMass(double face_mass) {
 #if defined(__CUDA_ARCH__)
   return static_cast<std::uint64_t>(__double_as_longlong(face_mass));
 #else
-  return std::bit_cast<std::uint64_t>(face_mass);
+  return __builtin_bit_cast(std::uint64_t, face_mass);
 #endif
 }
 
 // The face mass (kg) of the material face whose second word is `second_word`: the same 64 bits read as a double. The
-// GPU reads them with the CUDA intrinsic, the CPU with std::bit_cast; both give the same double.
+// GPU reads them with the CUDA intrinsic, the CPU with the compiler's bit cast; both give the same double.
 FLUIDITY_CPU_AND_GPU inline double FindMassOfMaterialFace(std::uint64_t second_word) {
 #if defined(__CUDA_ARCH__)
   return __longlong_as_double(static_cast<long long>(second_word));
 #else
-  return std::bit_cast<double>(second_word);
+  return __builtin_bit_cast(double, second_word);
 #endif
 }
 

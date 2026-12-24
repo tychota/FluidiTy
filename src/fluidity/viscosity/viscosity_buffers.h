@@ -18,10 +18,9 @@
 //   memory estimate  the list of entries of a module: every array it will allocate
 //   failure key      the number whose smallest value names the first failure of a GPU call
 // Owns:    ViscosityBufferSettings, ComputeViscosityBufferBytes, ViscosityBuffers, ViscosityArrays,
-// BuildViscosityBuffers, kKeptDirectionCount,
-//          kSealedGasBlobVectors, the kBlob...Vector positions, kMaterialFaceVectors, kFreeSolidVectors, the
-//          kMaterial...Vector and kFreeSolid...Vector positions of the inner solve, kFreeSolidBlockLength,
-//          kFreeSolidMotionValues, kSolidPointValues, kPushValues
+//          BuildViscosityBuffers, kKeptDirectionCount, kSealedGasBlobVectors, the kBlob...Vector positions,
+//          kMaterialFaceVectors, kFreeSolidVectors, the kMaterial...Vector and kFreeSolid...Vector positions of the
+//          inner solve, kFreeSolidBlockLength, kFreeSolidMotionValues, kSolidPointValues, kPushValues
 // Uses:    CPU-only guard (base/cpu_only.h), RunMemory (base/run_memory.h), RunOn (base/run_on.h), Buffer
 //          (base/buffer.h), SumBuffers (base/ordered_sums.h), OrderBuffers (base/stable_order.h), CellValues and
 //          FaceValues (grid/grid_values.h), DeformationRatePoint and FaceCoefficient (viscosity/deformation_rate.h),

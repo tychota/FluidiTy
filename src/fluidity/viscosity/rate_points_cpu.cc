@@ -247,6 +247,7 @@ void ApplyRecordsToBuffers(const RatePointInputs& inputs, ViscosityArrays& array
   }
 }
 
+// Whether the range lies inside the grid's blocks.
 bool IsRangeInsideGrid(const RatePointInputs& inputs) {
   const std::uint64_t end_block =
       std::uint64_t{inputs.block_range.first_block} + std::uint64_t{inputs.block_range.block_count};
@@ -656,18 +657,17 @@ ViscosityFailure
 ApplyCoefficientScales(const RatePointInputs& inputs, ViscosityBuffers& buffers, const WrittenCounts& written) {
   const grid::GridTables tables = inputs.grid->tables(RunOn::kCpu);
   ViscosityArrays& arrays = buffers.arrays();
+  // The step the GPU build runs for each point: it scales the point's coefficients and its stored solid coefficients R
+  // by the same factor, so the CPU calls it rather than repeating the loops.
+  RatePointBuildCall call;
+  call.step_duration = inputs.step_duration;
+  call.points = arrays.points.data();
+  call.coefficients = arrays.coefficients.data();
+  call.solid_point_coefficients = arrays.solid_point_coefficients.data();
   for (std::int32_t point_number = 0; point_number < written.point_count; ++point_number) {
-    const DeformationRatePoint& point = arrays.points.data()[point_number];
-    const RatePointItemResult item = ApplyCoefficientScale(point, arrays.coefficients.data(), inputs.step_duration);
+    const RatePointItemResult item = ApplyCoefficientScaleAt(call, static_cast<std::uint32_t>(point_number));
     if (item.error != ViscosityError::kNone) {
-      return ToItemFailure(item, grid::FindCellPlace(tables, point.cell));
-    }
-    // The stored solid coefficients R carry the same scale.
-    const double scale = std::sqrt(inputs.step_duration * point.point_weight);
-    double* solid_coefficients = arrays.solid_point_coefficients.data()
-        + (static_cast<std::size_t>(point_number) * static_cast<std::size_t>(kSolidCoefficientCount));
-    for (int value = 0; value < kSolidCoefficientCount; ++value) {
-      solid_coefficients[value] *= scale;
+      return ToItemFailure(item, grid::FindCellPlace(tables, arrays.points.data()[point_number].cell));
     }
   }
   return {};

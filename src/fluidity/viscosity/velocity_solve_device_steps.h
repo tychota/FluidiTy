@@ -150,8 +150,8 @@ enum class InnerSolveStage : std::uint8_t {
   kDirection,  // A thread for each value: the fresh or the next direction.
   kCheckProduct,  // 1 thread: starts an iteration, checks the error product.
   kPointRates,  // A thread for each rate point: the point pass of the operator args.which names.
-  kSolidPartials,  // A thread for each (cell block, free solid): the partials of the free solids' rows.
-  kFaceMomentum,  // A thread for each face place, near face and free solid row: the face pass and the record pass.
+  kSolidPartials,  // A thread for each (cell block, free solid): the partials of the free solids' matrix rows.
+  kFaceMomentum,  // A thread for each face place, near face and free solid value: the face pass and the record pass.
   kCurvature,  // 1 thread: the curvature from the partials and the records' dot, and the step.
   kStep,  // A thread for each value: moves the velocity and the error.
   kAfterStep,  // 1 thread: whether the true error is wanted.

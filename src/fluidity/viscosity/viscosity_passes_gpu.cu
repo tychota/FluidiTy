@@ -54,7 +54,8 @@ __global__ void ApplyFaceMomentumOfFaces(const ViscosityPassCall call, Viscosity
   }
 }
 
-// The partials of the free solids' rows: one thread for each (cell block, free solid) pair writes its six numbers.
+// The partials of the free solids' matrix rows: one thread for each (cell block, free solid) pair writes its six
+// numbers.
 __global__ void ApplySolidPartialsOfPairs(const ViscosityPassCall call) {
   const GridStride stride = ComputeGridStride();
   const std::uint64_t pair_count = std::uint64_t{call.block_count} * call.free_solid_count;
@@ -65,8 +66,8 @@ __global__ void ApplySolidPartialsOfPairs(const ViscosityPassCall call) {
   }
 }
 
-// The record pass: one thread for each near face and each row of each free solid writes its momentum and offers the key
-// of one that is not finite.
+// The record pass: one thread for each near face and each of the six values of each free solid writes its momentum and
+// offers the key of one that is not finite.
 __global__ void
 ApplyRecordMomentumOfRecords(const ViscosityPassCall call, std::uint32_t thread_count, ViscosityStatusRecord* record) {
   const GridStride stride = ComputeGridStride();

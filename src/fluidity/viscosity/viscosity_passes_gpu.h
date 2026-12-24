@@ -67,7 +67,7 @@ RunOnCallStatus ApplyFaceMomentumOnGpu(const ViscosityPassCall& call, ViscosityS
 // point_rate written. Launches nothing when the call has no free solid. Fails as ApplyPointRatesOnGpu.
 RunOnCallStatus ApplySolidPartialsOnGpu(const ViscosityPassCall& call);
 
-// Writes the momentum of every near face and of the six rows of every free solid (ApplyRecordMomentumAt), and offers
+// Writes the momentum of every near face and of the six values of every free solid (ApplyRecordMomentumAt), and offers
 // the key of one that is not finite to `record`. Needs point_rate and, for the free solids, the partials written.
 // Launches nothing when the call has neither. Fails and Requires as ApplyPointRatesOnGpu.
 RunOnCallStatus ApplyRecordMomentumOnGpu(const ViscosityPassCall& call, ViscosityStatusRecord* record);

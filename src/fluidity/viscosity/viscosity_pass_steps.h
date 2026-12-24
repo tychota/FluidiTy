@@ -30,7 +30,7 @@
 //   given face    a face whose inertia is 0: it is not solved, and its momentum is 0
 // Owns:    kPassPointRates, kPassFaceMomentum, kPassMaterialFaceMomentum, kPassFreeSolidMomentum,
 //          kPassPowerBlocks, ComputeFreeSolidBlockPartial, ComputeFreeSolidMomentum, ApplySolidPartialAt,
-//          ComputeFreeSolidMomentumFromPartials, ApplyMaterialFaceMomentumAt, ApplyFreeSolidRowAt,
+//          ComputeFreeSolidMomentumFromPartials, ApplyMaterialFaceMomentumAt, ApplyFreeSolidValueAt,
 //          ApplyRecordMomentumAt, ComputeRecordMomentumFailureKey,
 //          ComputeMaterialFaceMomentumFailureKey, ComputeFreeSolidMomentumFailureKey,
 //          ComputeScaledPointRate, ComputeMomentumOfFace,
@@ -223,9 +223,9 @@ struct ViscosityPassCall {
   double* point_rate = nullptr;  // Written by ApplyPointRateAt: point_count entries.
   double* momentum = nullptr;  // Written by ApplyFaceMomentumAt: face_place_count entries.
   double* material_face_momentum = nullptr;  // Written by ApplyMaterialFaceMomentumAt: material_face_count entries.
-  double* free_solid_momentum = nullptr;  // Written by ApplyFreeSolidRowAt: 6 per free solid.
-  // The partials of the free solids' rows over the cell blocks, written by ApplySolidPartialAt: the six numbers of
-  // free solid s in block b are at ((b x solid_stride) + s) x 6. Null when the call has no free solid.
+  double* free_solid_momentum = nullptr;  // Written by ApplyFreeSolidValueAt: 6 per free solid.
+  // The partials of the free solids' matrix rows over the cell blocks, written by ApplySolidPartialAt: the six numbers
+  // of free solid s in block b are at ((b x solid_stride) + s) x 6. Null when the call has no free solid.
   double* solid_partials = nullptr;
   std::uint32_t solid_stride = 0;  // Solids that one block's partials have room for: the buffers' max_solids.
   // Solids the caller's push array holds, for the push only: a rate point that stores a solid at or above it fails the
@@ -404,7 +404,7 @@ FLUIDITY_CPU_AND_GPU inline bool ApplyMaterialFaceMomentumAt(const ViscosityPass
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: the free solid and the matrix row are different indexes that the call sites name.
 FLUIDITY_CPU_AND_GPU inline bool
-ApplyFreeSolidRowAt(const ViscosityPassCall& call, std::uint32_t free_solid, int matrix_row) {
+ApplyFreeSolidValueAt(const ViscosityPassCall& call, std::uint32_t free_solid, int matrix_row) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
   const double value = ComputeFreeSolidMomentumFromPartials(call, free_solid, matrix_row);
   call.free_solid_momentum[(std::uint64_t{free_solid} * 6U) + static_cast<std::uint64_t>(matrix_row)] = value;
@@ -412,13 +412,13 @@ ApplyFreeSolidRowAt(const ViscosityPassCall& call, std::uint32_t free_solid, int
 }
 
 // Runs thread `thread` of the record momentum launch: the threads [0, material_face_count) are the near faces, and the
-// threads from there on are the six rows of each free solid, solid after solid. Says whether the value is finite.
+// threads from there on are the six values of each free solid, solid after solid. Says whether the value is finite.
 FLUIDITY_CPU_AND_GPU inline bool ApplyRecordMomentumAt(const ViscosityPassCall& call, std::uint32_t thread) {
   if (thread < call.material_face_count) {
     return ApplyMaterialFaceMomentumAt(call, thread);
   }
-  const std::uint32_t row_number = thread - call.material_face_count;
-  return ApplyFreeSolidRowAt(call, row_number / 6U, static_cast<int>(row_number % 6U));
+  const std::uint32_t value_number = thread - call.material_face_count;
+  return ApplyFreeSolidValueAt(call, value_number / 6U, static_cast<int>(value_number % 6U));
 }
 
 // Writes the power partial of cell block `block` to call.block_power: ComputePowerOfBlock over the block's points.
@@ -465,8 +465,8 @@ ComputeRecordMomentumFailureKey(const ViscosityPassCall& call, std::uint32_t thr
   if (thread < call.material_face_count) {
     return ComputeMaterialFaceMomentumFailureKey(thread);
   }
-  const std::uint32_t row_number = thread - call.material_face_count;
-  return ComputeFreeSolidMomentumFailureKey(row_number / 6U, row_number % 6U);
+  const std::uint32_t value_number = thread - call.material_face_count;
+  return ComputeFreeSolidMomentumFailureKey(value_number / 6U, value_number % 6U);
 }
 
 // The failure of rate point `point_index` whose scaled rate `rate` is not finite: kNotFinite at the point's cell place,
@@ -498,7 +498,7 @@ FLUIDITY_CPU_AND_GPU inline ViscosityFailure BuildFaceNotFiniteFailure(std::uint
 }
 
 // Finds again the failure of the item whose key is `failure_key`, from the arrays the passes wrote: the point whose
-// stored rate is not finite, the face, the near face or the free solid row whose stored momentum is not finite. Gives
+// stored rate is not finite, the face, the near face or the free solid value whose stored momentum is not finite. Gives
 // kInternalFault when the key names no such item: another pass, an item at or past the count, or an item whose value
 // is finite.
 //

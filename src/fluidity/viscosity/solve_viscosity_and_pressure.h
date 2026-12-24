@@ -283,7 +283,10 @@ std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressure(
 );
 
 // Called by the private form after each array of step 9 is written, with the number of the array: 1 the pressure, 2
-// the velocity after pressure, 3 the sealed gas pressures (only when the equations hold a blob).
+// the velocity after pressure, 3 the sealed gas pressures (only when the equations hold a blob). Array 3 is told after
+// the other coupling outputs (the blocking faces' velocity, the near faces' w and the free solids' motion) have been
+// read into the caller's spans, so when that read fails the call returns with those outputs written, no callback of
+// array 3 and the mark 0.
 using OnOutputArrayWritten = std::function<void(int array_number)>;
 
 // The private form of SolveViscosityAndPressure: the same solve, calling `on_output_array_written` after each array of

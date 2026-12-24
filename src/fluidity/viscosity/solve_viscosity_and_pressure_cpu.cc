@@ -1451,6 +1451,8 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
   if (!read.has_value()) {
     return std::unexpected(read.error());
   }
+  // Array 3 is told after every coupling output is written (the callback order of the GPU's joint solve, see
+  // OnOutputArrayWritten); a failed read above returned before it.
   if (on_output_array_written && context.blobs->count > 0) {
     on_output_array_written(3);
   }
