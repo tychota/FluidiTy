@@ -40,6 +40,8 @@
 #include "fluidity/pressure/testing/pressure_scenes.h"
 #include "fluidity/pressure/testing/sealed_gas_box_scene.h"
 #include "fluidity/pressure/testing/snow_layer_scene.h"
+#include "fluidity/pressure/viscosity_geometry.h"
+#include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity::testing {
@@ -2520,6 +2522,51 @@ double ComputeCylinderGivenVelocity(Vec3 face_position, Axis axis, const void* c
   return math::ComputeAlongAxis(velocity, axis);
 }
 
+// Gives each face piece of `scene` that the cylinder of `given` blocks in part, and whose centre lies within
+// given.reach of the cylinder's surface, the cylinder's velocity along the piece's axis at the centroid of its blocked
+// part, (A c - A_open c_open) / A_blocked, in both arrays (the solid normal velocity and the velocity before pressure),
+// and the geometry's solid_volume_rate A_blocked times that velocity. A piece blocks in part when its open area is
+// above 0 and its blocked area above kSolidPlaneTolerance of its area; a closed piece keeps the velocity at its centre,
+// the centroid of its blocked part.
+// Why: a turn's velocity is linear in position, so the flow through the blocked part is A_blocked times the velocity at
+//   the part's centroid exactly. Read at the piece's centre, it is off by A_blocked omega x (centroid - centre), which
+//   leaves a solid inflow in the cells the cylinder cuts where the exact one is 0.
+// Requires: the scene's geometry is built and its equations are not (they read the solid_volume_rate).
+void ApplyCylinderBlockedPartVelocity(ViscousScene& scene, const CylinderGivenVelocity& given) {
+  pressure::EquationScene& pressure_scene = *scene.pressure_scene;
+  const grid::GridTables tables = pressure_scene.test_grid.grid.tables(RunOn::kCpu);
+  const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  pressure::FacePieceGeometry* pieces =
+      pressure::ToPressureArrays(*pressure_scene.held.buffers).face_piece_geometry.data();
+  const pressure::FacePieceCentre* centres = pressure_scene.geometry.face_piece_centres->data();
+  double* solid_normal_velocity = pressure_scene.solid.stored->solid_normal_velocity.data();
+  double* velocity_before_pressure = pressure_scene.arrays.velocity_before_pressure.data();
+  const contact::Solid& cylinder = given.cylinder;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece) {
+      continue;
+    }
+    const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+    const Vec3 centre = grid::ComputeFacePosition(tables, face);
+    const double distance = contact::ComputeDistanceToSolid(cylinder, cylinder.pose_at_step_start, centre).distance;
+    const bool is_in_reach = distance <= given.reach;
+    const double piece_area = grid::ComputeFaceArea(tables, face);
+    const double open_area = pieces[place].open_area;
+    const double blocked_area = piece_area - open_area;
+    const bool is_blocked_in_part = open_area > 0.0 && blocked_area > kSolidPlaneTolerance * piece_area;
+    if (!is_in_reach || !is_blocked_in_part) {
+      continue;
+    }
+    const Vec3 open_centre = centres[place].liquid_covered_open_centre;
+    const Vec3 blocked_centroid = (1.0 / blocked_area) * ((piece_area * centre) - (open_area * open_centre));
+    const Vec3 velocity = contact::ComputeSolidVelocity(cylinder, cylinder.pose_at_step_start, blocked_centroid);
+    const double velocity_along_axis = math::ComputeAlongAxis(velocity, grid::ToAxis(face));
+    solid_normal_velocity[place] = velocity_along_axis;
+    velocity_before_pressure[place] = velocity_along_axis;
+    pieces[place].solid_volume_rate = blocked_area * velocity_along_axis;
+  }
+}
+
 // The fixed box with corners `low` and `high` (m, world), axes the world's.
 contact::Box BuildBoxBetween(Vec3 low, Vec3 high) {
   return {
@@ -2614,6 +2661,10 @@ SceneResult BuildRotatingCylinderScene(const RotatingCylinderSettings& settings)
           },
       .step_duration = settings.dt,
       .gravity = 0.0,
+      .prepare_equation_inputs = [&given](ViscousScene& built) -> std::expected<void, pressure::PressureFailure> {
+        ApplyCylinderBlockedPartVelocity(built, given);
+        return {};
+      },
   };
   return BuildAssembledScene(std::move(parts));
 }

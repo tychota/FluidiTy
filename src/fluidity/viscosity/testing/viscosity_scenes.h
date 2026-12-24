@@ -392,8 +392,12 @@ inline constexpr std::size_t kSettlingSphereEntry = 1;
 //     `cylinder_half_height`, driven at `angular_speed` about +z, slip length 0.
 // Given velocity: every face whose centre lies within one cell width of the cylinder's surface has the cylinder's
 //   surface velocity along its axis (omega x r, so an X face reads -omega y, a Y face omega x and a Z face 0) as its
-//   solid normal velocity and as its velocity before pressure; a test sets the liquid's own field on the faces that
-//   have an open part. Every other velocity is 0.
+//   solid normal velocity and as its velocity before pressure, r the face's centre; for a face the cylinder blocks in
+//   part (an open area above 0, a blocked area above kSolidPlaneTolerance of the area), r is the centroid of the
+//   blocked part, (A c - A_open c_open) / A_blocked, with A the face's area, c its centre and c_open the centre of its
+//   open part, and the face's solid_volume_rate is A_blocked times that velocity. A turn's velocity is linear in r, so
+//   the flow through each blocked part is then exact. A test sets the liquid's own field on the faces that have an
+//   open part. Every other velocity is 0.
 // The mixed cells (decision 46): the cylinder's cells in the bottom and top layers also touch the domain box's closed
 //   end, and their fitted solid point is the cylinder's (the domain box has slip length +infinity); cells at the
 //   square's corners hold only the two fixed boxes, on the cell planes (0.1 m with w 0.005 m lies on them within

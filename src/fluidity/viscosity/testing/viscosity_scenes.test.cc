@@ -26,6 +26,8 @@
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/testing/held_values.h"
 #include "fluidity/pressure/testing/pressure_scenes.h"
+#include "fluidity/pressure/viscosity_geometry.h"
+#include "fluidity/viscosity/deformation_rate.h"
 
 namespace fluidity::viscosity::testing {
 namespace {
@@ -605,7 +607,10 @@ double ComputeSpeedAlongAxis(const RotatingCylinderSettings& settings, Vec3 posi
 // The rotating cylinder scene on cells of 0.025 m (8 x 8 x 2 cells, the cylinder 2 cells in radius): the solids in
 // order, and the solid normal velocity and the velocity before pressure of every face the cylinder blocks, on all three
 // axes: the cylinder's surface velocity omega x r along the axis (-omega y on an X face, omega x on a Y face, 0 on a Z
-// face), not 0. A face that reads 0 where the cylinder moves it pushes the liquid the wrong way.
+// face), not 0. A face that reads 0 where the cylinder moves it pushes the liquid the wrong way. On a face the cylinder
+// blocks in part, r is the centroid of the blocked part, (A c - A_open c_open) / A_blocked, not the face's centre, and
+// the face's solid_volume_rate is A_blocked times that velocity: the flow of the turn through the blocked part. Some of
+// those faces read a value other than the centre's, so a scene that reads the centre fails.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(BuildViscousScene, RotatingCylinder_BlockedFacesReadTheCylinderSpeed) {
   const RotatingCylinderSettings settings = {.cell_width = 0.025};
@@ -629,8 +634,10 @@ TEST(BuildViscousScene, RotatingCylinder_BlockedFacesReadTheCylinderSpeed) {
   const double* solid_normal_velocity = pressure_scene.solid.stored->solid_normal_velocity.data();
   const double* velocity_before_pressure = pressure_scene.arrays.velocity_before_pressure.data();
   const pressure::FacePieceGeometry* face_pieces = pressure_scene.geometry.face_pieces->data();
+  const pressure::FacePieceCentre* face_piece_centres = pressure_scene.geometry.face_piece_centres->data();
   int blocked_x_count = 0;
   int blocked_y_count = 0;
+  int centroid_moved_count = 0;
   for (std::uint32_t place = 0; place < ComputeFacePlaceCount(tables); ++place) {
     if (!IsPiece(tables, place)) {
       continue;
@@ -641,6 +648,25 @@ TEST(BuildViscousScene, RotatingCylinder_BlockedFacesReadTheCylinderSpeed) {
     const Axis axis = grid::ToAxis(face);
     const double speed_along_axis = ComputeSpeedAlongAxis(settings, position, axis);
     const bool is_beside_cylinder = radius - settings.inner_radius <= settings.cell_width;
+    const double piece_area = grid::ComputeFaceArea(tables, face);
+    const double open_area = face_pieces[place].open_area;
+    const double blocked_area = piece_area - open_area;
+    const bool is_blocked_in_part = open_area > 0.0 && blocked_area > kSolidPlaneTolerance * piece_area;
+    if (is_beside_cylinder && is_blocked_in_part) {
+      const Vec3 open_centre = face_piece_centres[place].liquid_covered_open_centre;
+      const Vec3 blocked_centroid = {
+          .x = ((piece_area * position.x) - (open_area * open_centre.x)) / blocked_area,
+          .y = ((piece_area * position.y) - (open_area * open_centre.y)) / blocked_area,
+          .z = ((piece_area * position.z) - (open_area * open_centre.z)) / blocked_area,
+      };
+      const double centroid_speed = ComputeSpeedAlongAxis(settings, blocked_centroid, axis);
+      const double tolerance = 1e-15 + (1e-13 * std::abs(centroid_speed));
+      EXPECT_NEAR(solid_normal_velocity[place], centroid_speed, tolerance) << "face place " << place;
+      EXPECT_NEAR(face_pieces[place].solid_volume_rate, blocked_area * centroid_speed, tolerance * blocked_area)
+          << "face place " << place;
+      centroid_moved_count += std::abs(centroid_speed - speed_along_axis) > 1e-6 ? 1 : 0;
+      continue;
+    }
     EXPECT_EQ(solid_normal_velocity[place], is_beside_cylinder ? speed_along_axis : 0.0) << "face place " << place;
     const bool is_blocked_inside = face_pieces[place].open_area == 0.0 && radius < settings.inner_radius;
     if (is_blocked_inside) {
@@ -651,6 +677,7 @@ TEST(BuildViscousScene, RotatingCylinder_BlockedFacesReadTheCylinderSpeed) {
   }
   EXPECT_GT(blocked_x_count, 0);
   EXPECT_GT(blocked_y_count, 0);
+  EXPECT_GT(centroid_moved_count, 0);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
