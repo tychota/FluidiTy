@@ -1911,6 +1911,8 @@ SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
           },
       .step_duration = settings.dt,
       .gravity = settings.gravity,
+      // A cube of 8 cells across pushes through 6 x 64 = 384 cell faces, more than the default room of 128.
+      .max_free_solid_pushes = 1024,
       .prepare_equation_inputs =
           [settings, cube_entry = settings.is_in_shear_channel ? 3U : 1U](ViscousScene& scene) {
             const std::vector<FreeCubeProperties> cubes = BuildFreeCubeList(settings, cube_entry);

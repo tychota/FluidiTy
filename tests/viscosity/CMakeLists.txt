@@ -274,6 +274,50 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  viscosity_scenes_on_gpu_functional_test
+  SOURCES
+  viscosity_scenes_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  repeat_runs_on_gpu_functional_test
+  SOURCES
+  repeat_runs_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
+  syrup_sizing_on_gpu_functional_test
+  SOURCES
+  syrup_sizing_on_gpu.test.cc
+  LABEL
+  gpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+# The design sizes run many steps of scenes of up to a million cells, so these two programs get 4 hours in place of the
+# default time of a functional test.
+foreach(long_gpu_test viscosity_scenes_on_gpu_functional_test syrup_sizing_on_gpu_functional_test)
+  if(TEST ${long_gpu_test})
+    set_tests_properties(${long_gpu_test} PROPERTIES TIMEOUT 14400)
+  endif()
+endforeach()
+
+fluidity_add_test(
   joint_solve_functional_test
   SOURCES
   joint_solve.test.cc

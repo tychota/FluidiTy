@@ -90,6 +90,19 @@ std::optional<HeldAmounts> BuildHeldAmounts(const grid::StaggeredGrid& staggered
   return held;
 }
 
+HeldBufferLimits ComputeBufferLimitsOfRoom(const grid::StaggeredGrid& staggered_grid, RatePointRoom room) {
+  HeldBufferLimits limits;
+  if (room.rate_points_per_cell <= 0) {
+    return limits;
+  }
+  const std::int64_t block_count = std::max<std::int64_t>(staggered_grid.counts().cell_blocks, 1);
+  limits.max_rate_point_count = room.rate_points_per_cell * block_count * grid::kCellPlacesPerBlock;
+  if (room.coefficients_per_rate_point > 0) {
+    limits.max_coefficient_count = limits.max_rate_point_count * room.coefficients_per_rate_point;
+  }
+  return limits;
+}
+
 std::optional<HeldBuffers> BuildHeldBuffers(const grid::StaggeredGrid& staggered_grid, HeldBufferLimits limits) {
   const std::int64_t block_count = std::max<std::int64_t>(staggered_grid.counts().cell_blocks, 1);
   const std::int64_t cell_count = block_count * grid::kCellPlacesPerBlock;
@@ -224,6 +237,18 @@ void ApplyNearFaceCarry(ViscousScene& scene, std::span<const double> last_materi
 
 }  // namespace
 
+pressure::EquationInputs BuildStepEquationInputs(ViscousScene& scene) {
+  pressure::EquationInputs inputs = scene.pressure_scene->inputs();
+  inputs.blocking_material_faces = std::span<const pressure::BlockingMaterialFace>(scene.blocking_faces);
+  if (scene.sealed_gas_blob_of_cell.has_value() && scene.gas_pressure_above_background.has_value()) {
+    inputs.sealed_gas_blobs = std::span<const pressure::SealedGasBlob>(scene.sealed_gas_blobs);
+    inputs.sealed_gas_blob_of_cell = &scene.sealed_gas_blob_of_cell->values;
+    inputs.gas_pressure_above_background = &scene.gas_pressure_above_background->values;
+  }
+  inputs.free_solid_motion_before_pressure = std::span<const double>(scene.free_solid_motion_before_pressure);
+  return inputs;
+}
+
 std::expected<void, ViscosityFailure> ApplyStepStart(
     RatePointFixture& fixture,
     const grid::FaceValues<double>* last_velocity,
@@ -266,18 +291,13 @@ std::expected<void, ViscosityFailure> ApplyStepStart(
   ApplyNearFaceCarry(scene, last_material_face_velocity);
   // The geometry carries the free cubes' flow at their new motion before pressure (a scene with no cube: nothing).
   ApplyFreeSolidFlows(scene);
-  pressure::EquationInputs inputs = scene.pressure_scene->inputs();
-  inputs.blocking_material_faces = std::span<const pressure::BlockingMaterialFace>(scene.blocking_faces);
+  // The carried pressure of each blob is the one the step before solved.
   if (scene.sealed_gas_blob_of_cell.has_value() && scene.gas_pressure_above_background.has_value()) {
-    // The carried pressure of each blob is the one the step before solved.
     for (std::size_t blob = 0; blob < last_sealed_gas_pressure.size(); ++blob) {
       scene.sealed_gas_blobs[blob].pressure_above_atmosphere = last_sealed_gas_pressure[blob];
     }
-    inputs.sealed_gas_blobs = std::span<const pressure::SealedGasBlob>(scene.sealed_gas_blobs);
-    inputs.sealed_gas_blob_of_cell = &scene.sealed_gas_blob_of_cell->values;
-    inputs.gas_pressure_above_background = &scene.gas_pressure_above_background->values;
   }
-  inputs.free_solid_motion_before_pressure = std::span<const double>(scene.free_solid_motion_before_pressure);
+  const pressure::EquationInputs inputs = BuildStepEquationInputs(scene);
   const std::expected<pressure::PressureEquations, pressure::PressureFailure> equations =
       pressure::BuildPressureEquations(inputs, *scene.pressure_scene->held.buffers);
   if (!equations.has_value()) {

@@ -178,6 +178,7 @@ fluidity_add_test_library(
   testing/coupled_terms_reference.cc
   testing/edge_rules_reference.cc
   testing/gpu_rate_point_mirror.cc
+  testing/gpu_scene_run.cc
   testing/nearby_face_positions_reference.cc
   testing/rate_point_fixture.cc
   testing/rate_point_sets_reference.cc

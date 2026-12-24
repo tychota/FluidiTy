@@ -11,9 +11,10 @@
 //   ToStepInputs builds with the viscosity the scene states for every cell.
 //   Example: BuildRatePointFixture(ClosedBoxSettings{.n = 4}) is 4^3 cells of 0.01 m full of liquid at rest.
 //
-// Owns:    HeldAmounts, HeldBuffers, HeldBufferLimits, FindCoefficientOfPoint, RatePointFixture, BuildHeldAmounts,
-//          BuildHeldBuffers, BuildRatePointFixture, ApplyRatePointsAndWorkArrays, HeldSolvedArrays,
-//          BuildHeldSolvedArrays, ApplyLiquidViscosity, ApplyStepStart, RunViscousSceneSteps
+// Owns:    HeldAmounts, HeldBuffers, HeldBufferLimits, RatePointRoom, ComputeBufferLimitsOfRoom,
+//          FindCoefficientOfPoint, RatePointFixture, BuildHeldAmounts, BuildHeldBuffers, BuildRatePointFixture,
+//          ApplyRatePointsAndWorkArrays, HeldSolvedArrays, BuildHeldSolvedArrays, ApplyLiquidViscosity,
+//          BuildStepEquationInputs, ApplyStepStart, RunViscousSceneSteps
 // Uses:    CPU-only guard (base/cpu_only.h), ViscousScene and the settings structs
 //          (viscosity/testing/viscosity_scenes.h), RatePointInputs (viscosity/rate_points.h), EdgeShearInputs
 //          (viscosity/rate_point_steps.h), ViscosityBuffers (viscosity/viscosity_buffers.h), HeldFaceValues
@@ -42,6 +43,7 @@
 #include "fluidity/pressure/flow_imbalance.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/pressure_buffers.h"
+#include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/testing/held_values.h"
@@ -106,6 +108,19 @@ struct HeldBufferLimits {
 
 // Builds buffers for `staggered_grid` with the room `limits` give. Empty when the memory or the buffers fail.
 std::optional<HeldBuffers> BuildHeldBuffers(const grid::StaggeredGrid& staggered_grid, HeldBufferLimits limits = {});
+
+// How much room the buffers of a big scene keep for rate points: rate points for each cell place and coefficients for
+// each rate point. 0 keeps the most the module allows, kMaxRatePointsPerCell and kMaxFacesPerRatePoint, which takes
+// about 7 kB for each cell place and is too much for a scene of a million cells. A scene that needs more than it gives
+// fails BuildRatePoints with kBuffersTooSmall, so a count that is too small shows at once.
+struct RatePointRoom {
+  std::int64_t rate_points_per_cell = 0;
+  std::int64_t coefficients_per_rate_point = 0;
+};
+
+// The counts `room` gives for the cell places of `staggered_grid`, as the two counts of HeldBufferLimits; both are 0
+// (the default room) for a room of 0.
+HeldBufferLimits ComputeBufferLimitsOfRoom(const grid::StaggeredGrid& staggered_grid, RatePointRoom room);
 
 // The coefficient of entry `entry` of `point` in `coefficients` (the plain ones of a snapshot).
 inline const FaceCoefficient& FindCoefficientOfPoint(
@@ -233,6 +248,12 @@ std::unique_ptr<HeldSolvedArrays> BuildHeldSolvedArrays(const RatePointFixture& 
 // every cell that holds liquid. For the scenes of one liquid; BuildRatePointFixture gives 1 Pa s.
 void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity);
 
+// The equations' inputs of the held scene at the start of a step: the scene's own inputs with its blocking-material
+// faces, its sealed gas blobs (when it has them) and the motion of its free solids before pressure. The spans and the
+// pointers view `scene`, which must outlive the result. ApplyStepStart builds the scene's equations from them, and a
+// test that copies the scene to the GPU copies them.
+pressure::EquationInputs BuildStepEquationInputs(ViscousScene& scene);
+
 // Starts one step of the held scene, which keeps the pose and the geometry it was built with: the velocity before
 // pressure of each solved face (face inertia above 0) becomes `last_velocity` there (null: its own value) plus gravity
 // x step duration along -z on a z face; a given face keeps its value. Then rebuilds the scene's equations from the held
@@ -281,8 +302,9 @@ std::expected<std::vector<ViscosityResult>, ViscosityFailure> RunViscousSceneSte
 
 // Builds a fixture for `settings`: one ingredient of 1 Pa s, a particle volume equal to the filled volume in every
 // cell, and the face inertia of the scene's equations. Gives null when a piece does not build.
+// `room` limits the rate point buffers (RatePointRoom).
 template <typename Settings>
-std::unique_ptr<RatePointFixture> BuildRatePointFixture(const Settings& settings) {
+std::unique_ptr<RatePointFixture> BuildRatePointFixture(const Settings& settings, RatePointRoom room = {}) {
   std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> scene = BuildViscousScene(settings);
   if (!scene.has_value()) {
     return nullptr;
@@ -292,7 +314,7 @@ std::unique_ptr<RatePointFixture> BuildRatePointFixture(const Settings& settings
   const grid::StaggeredGrid& staggered_grid = fixture->staggered_grid();
   fixture->geometry = fixture->scene->pressure_scene->geometry;
   std::optional<HeldAmounts> amounts = BuildHeldAmounts(staggered_grid, fixture->geometry.step_try);
-  HeldBufferLimits limits;
+  HeldBufferLimits limits = ComputeBufferLimitsOfRoom(staggered_grid, room);
   limits.max_solids = static_cast<std::uint32_t>(fixture->scene->solids.size());
   limits.max_material_faces = static_cast<std::uint32_t>(fixture->scene->material_faces.size());
   limits.max_free_solids = static_cast<std::uint32_t>(fixture->scene->free_solids.size());
