@@ -76,6 +76,13 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
 - Ruling 118: at a corner edge line where two stick solids meet, A60 stores one solid and folds the other at its
   known velocity, so the other's force there is lost (the sheared plate reads 15/16); for a free solid it lags.
 - Ruling 113: free-slip x ends spoil 1D profiles within about 3 cells; several design sizes miss (Tasks 31, 32).
+- Ruling 121: design 06 section 6's "one small record per outer iteration" holds for viscosity's own transfers only.
+  Pressure's GPU pieces add about 6-8 one-entry allocations and about 15 small reads per outer iteration (decision
+  43). Owner: accept it, or have pressure's forms take the held solve_launch_state.
+- Ruling 124: the commit message check misses "refusal" (04e814b8 subject, 8b895ed3 body). Reword both in one local
+  rewrite before the push, copying the notes; widen the hook to catch "refus".
+- Host disk full (2026-12-24, 5.4 GiB free): colima's data disk journal aborted, so its store is read-only and the
+  CUDA checks cannot run. Owner frees space and runs `colima restart` (fsck /dev/vdb1 if needed).
 
 ## Rules that are easy to get wrong
 
@@ -202,3 +209,9 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   checks to 23 pass. Task 33 (errors and cancel) implementer running, BASE c9bd4e3b. Carry file: Tasks 34, 35
   (incl. the GPU failure scratch size, Ruling 117), 38. For the final review: free-solid drag magnitude is checked
   by ratios only. Rulings to 118.
+- 2026-12-24 (session 3, handover 15): Tasks 0-35 reviewed. 33: c9bd4e3b..ff473f0f; 34: ff473f0f..e2a8a9ed
+  (GPU joint solve, 2 fix rounds, CUDA check 26 pass, stacks measured 512); 35: e2a8a9ed..3c7ed4f5 (coupled GPU,
+  three implementer parts, 1 fix round, re-review clean). Task 35 closes only after a CUDA check passes: the last,
+  27, compiled part 1 on three architectures (inner stack 800 B) and then hit the full disk. HEAD 3c7ed4f5, LOCAL,
+  NOT PUSHED (origin/rebuild c4f976ff). Task 36 (analytic tests, CPU) implementer running from 3c7ed4f5 (Ruling
+  125). Carry file: Task 38 (Ruling 79). Rulings to 125.
