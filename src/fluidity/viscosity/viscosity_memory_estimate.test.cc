@@ -20,6 +20,7 @@
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_passes_gpu.h"
 #include "fluidity/viscosity/viscosity_stack_gpu.h"
+#include "fluidity/viscosity/viscous_push_gpu.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -381,6 +382,8 @@ TEST(ViscosityStack, EntryIsAtLeastTheFrameOfEveryGpuFile) {
   const std::vector<MeasuredFileFrame> frames = {
       {.file = "rate_points_gpu", .constant_bytes = kRatePointStackBytes, .measured_bytes = 7776},
       {.file = "viscosity_passes_gpu", .constant_bytes = kViscosityPassStackBytes, .measured_bytes = 0},
+      // Not measured yet: 0 until the first CUDA check gives the figure for the push (viscous_push_gpu.h).
+      {.file = "viscous_push_gpu", .constant_bytes = kViscousPushStackBytes, .measured_bytes = 0},
       // The frames of the two solve files are measured with ptxas for sm_86, sm_89 and sm_120: 800 bytes for the inner
       // solve (RunInnerSolveStage, after the near face and free solid steps) and 512 for the joint steps.
       {.file = "velocity_solve_gpu", .constant_bytes = kVelocitySolveStackBytes, .measured_bytes = 800},

@@ -67,7 +67,8 @@ namespace fluidity::viscosity {
 // Fails: kBadInput          a record array is not the size the rate points hold; `push_on_solids` holds more entries
 //                           than the buffers' max_solids, or fewer than a rate point's stored solid index needs
 //                           (checked after the mark and the grid)
-//        kRunOnCallFailed   `buffers` or `velocity` is not on the CPU
+//        kRunOnCallFailed   `buffers` and `velocity` are not on one processor, or are on the GPU where no GPU code is
+//                           compiled in, or a GPU launch or copy failed
 //        kWrongStageOrder   the rate point mark of `buffers` is 0
 //        kWrongGridVersion  `velocity` is not bound to the grid version and block count of the rate points
 //        kNotFinite         the rate of a point that stores a solid is not finite (cell_index the point's cell,
@@ -89,6 +90,11 @@ std::expected<void, ViscosityFailure> ComputeViscousPushOnSolids(
 // Method, Units, Order and Fails: as ComputeViscousPushOnSolids, with `push_on_solids` the solids of the call, one
 //   entry for each (its size is the number of solids), and a span for each Buffer. A record span is right when its size
 //   is the number of values the rate points hold for its kind: empty when they hold none.
+// On the GPU (`buffers` and `velocity` on the GPU, GPU code compiled in): one launch gives each cell block's partials
+// and one the six numbers of each solid, with the same sums in the same order, the same bits and the same failures as
+// the CPU; the record spans are GPU memory and `push_on_solids` is CPU memory, written by one copy after the launches
+// when nothing failed. The rate point build has checked each stored solid against settings().max_solids, and the
+// caller's `push_on_solids` holds every solid (the CPU's check of the stored solids against its size is not made).
 // Requires: as ComputeViscousPushOnSolids; `push_on_solids` does not overlap a record span.
 std::expected<void, ViscosityFailure> ComputeViscousPushOnSolidsOnValues(
     ViscosityBuffers& buffers,

@@ -20,11 +20,14 @@
 //                                    sqrt(step duration x weight) x rate_from_solids, as the power lost adds them
 //   partial                          the six numbers one cell block adds for one solid
 // Owns:    kPushValuesOfSolid, kNoPointFound, ComputePointRateWithKnownPart, ApplySolidPushPartialsOfBlock,
-//          ComputeSolidPushValue
+//          ComputeSolidPushValue, kPassPushPoint, kPassPushValue, ApplyPushBlockAt, ApplyPushValueAt,
+//          FindPushFailureOfKey
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::Sqrt and math::IsFinite (base/scalar_math.h),
 //          math::TreeSumOf (base/tree_sum.h), ViscosityPassCall, ComputeScaledPointRate, FindPointSolidInputs
-//          (viscosity/viscosity_pass_steps.h)
-// Used by: ComputeViscousPushOnSolids (viscosity/viscous_push_cpu.cc) and the tests of the steps
+//          (viscosity/viscosity_pass_steps.h), ViscosityFailure (viscosity/viscosity_error.h), kNoFailureKey,
+//          ToViscosityFailureKey (viscosity/viscosity_status_record.h)
+// Used by: ComputeViscousPushOnSolids (viscosity/viscous_push_cpu.cc), its GPU half (viscosity/viscous_push_gpu.cu) and
+//          the tests of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-coupled>
 
 #pragma once
@@ -35,7 +38,9 @@
 #include "fluidity/base/cpu_and_gpu.h"
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/base/tree_sum.h"
+#include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_pass_steps.h"
+#include "fluidity/viscosity/viscosity_status_record.h"
 
 namespace fluidity::viscosity {
 
@@ -114,6 +119,85 @@ FLUIDITY_CPU_AND_GPU inline double ComputeSolidPushValue(
     return partials[(((std::uint64_t{block} * solid_stride) + solid) * kPushValuesOfSolid) + value];
   });
   return 0.0 - total;
+}
+
+// The pass numbers of the push's failure keys: a rate point that is not finite comes before a push value that is not,
+// as the CPU's blocks come before its values. The item of the first is the point, the item of the second is the solid
+// times kPushValuesOfSolid plus the value.
+inline constexpr std::uint32_t kPassPushPoint = 1;
+inline constexpr std::uint32_t kPassPushValue = 2;
+
+// Zeroes the partials of cell block `block` (call.solid_stride x kPushValuesOfSolid numbers) and adds its points into
+// them (ApplySolidPushPartialsOfBlock). Gives the failure key of the first point whose rate is not finite, else
+// kNoFailureKey. The block's own partials are the only numbers written.
+//
+// Requires: as ApplySolidPushPartialsOfBlock, with `block_partials` at ((block x call.solid_stride) x
+// kPushValuesOfSolid)
+//   of the partials array; call.solid_stride is the stride of that array.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t
+ApplyPushBlockAt(const ViscosityPassCall& call, std::uint32_t block, double* block_partials) {
+  const std::uint64_t block_length = std::uint64_t{call.solid_stride} * kPushValuesOfSolid;
+  for (std::uint64_t value = 0; value < block_length; ++value) {
+    block_partials[value] = 0.0;
+  }
+  const std::uint32_t bad_point = ApplySolidPushPartialsOfBlock(call, block, block_partials);
+  if (bad_point == kNoPointFound) {
+    return kNoFailureKey;
+  }
+  return ToViscosityFailureKey(kPassPushPoint, bad_point, 0, 1);
+}
+
+// Writes number `thread` of the push, solid thread / kPushValuesOfSolid, value thread % kPushValuesOfSolid, to
+// push_values[thread]: minus the tree sum of that value's partials in block order. Gives the failure key of a value
+// that is not finite (the value is written all the same), else kNoFailureKey.
+//
+// Units: N s for a force, N m s for a torque.
+// Requires: `partials` as for ComputeSolidPushValue with call.block_count and call.solid_stride; push_values holds
+//   thread + 1 numbers.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t
+ApplyPushValueAt(const ViscosityPassCall& call, const double* partials, double* push_values, std::uint32_t thread) {
+  const std::uint32_t solid = thread / kPushValuesOfSolid;
+  const std::uint32_t value = thread % kPushValuesOfSolid;
+  const double push_value = ComputeSolidPushValue(partials, call.block_count, call.solid_stride, solid, value);
+  push_values[thread] = push_value;
+  if (math::IsFinite(push_value)) {
+    return kNoFailureKey;
+  }
+  return ToViscosityFailureKey(kPassPushValue, thread, 0, 1);
+}
+
+// The failure of the item whose key is `failure_key`: kNotFinite at the cell of a point whose rate is not finite
+// (magnitude the rate), or kNotFinite with the push value as its magnitude, or kInternalFault when the key names no
+// such item or its value is finite.
+//
+// Requires: `partials` holds what the launches wrote; the call's counts as for the push. Nothing is written.
+FLUIDITY_CPU_AND_GPU inline ViscosityFailure
+FindPushFailureOfKey(const ViscosityPassCall& call, const double* partials, std::uint64_t failure_key) {
+  const auto pass = static_cast<std::uint32_t>(failure_key >> 56U);
+  const std::uint64_t item = failure_key & (kFailureKeyItemLimit - 1);
+  if (pass == kPassPushPoint && item < call.point_count) {
+    const auto point = static_cast<std::uint32_t>(item);
+    const double rate = ComputePointRateWithKnownPart(call, point);
+    if (!math::IsFinite(rate)) {
+      return BuildPointNotFiniteFailure(call, point, rate);
+    }
+  }
+  if (pass == kPassPushValue) {
+    const auto solid = static_cast<std::uint32_t>(item / kPushValuesOfSolid);
+    const auto value = static_cast<std::uint32_t>(item % kPushValuesOfSolid);
+    if (solid < call.solid_stride) {
+      const double push_value = ComputeSolidPushValue(partials, call.block_count, call.solid_stride, solid, value);
+      if (!math::IsFinite(push_value)) {
+        ViscosityFailure failure;
+        failure.error = ViscosityError::kNotFinite;
+        failure.magnitude = push_value;
+        return failure;
+      }
+    }
+  }
+  ViscosityFailure fault;
+  fault.error = ViscosityError::kInternalFault;
+  return fault;
 }
 
 }  // namespace fluidity::viscosity

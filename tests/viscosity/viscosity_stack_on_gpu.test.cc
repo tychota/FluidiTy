@@ -27,6 +27,7 @@
 #include "fluidity/viscosity/viscosity_memory_estimate.h"
 #include "fluidity/viscosity/viscosity_passes_gpu.h"
 #include "fluidity/viscosity/viscosity_stack_gpu.h"
+#include "fluidity/viscosity/viscous_push_gpu.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -43,6 +44,7 @@ std::vector<FileFrame> BuildFileFrames() {
       {.name = "passes", .read_largest_bytes = ReadViscosityPassStackOnGpu},
       {.name = "velocity solve", .read_largest_bytes = ReadVelocitySolveStackOnGpu},
       {.name = "joint solve", .read_largest_bytes = ReadJointSolveStackOnGpu},
+      {.name = "viscous push", .read_largest_bytes = ReadViscousPushStackOnGpu},
   };
 }
 

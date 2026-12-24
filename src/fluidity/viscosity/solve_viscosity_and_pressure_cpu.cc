@@ -1387,21 +1387,18 @@ std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
   }
   // The buffers' push array holds max_solids entries, and the BuildRatePoints of step 2 failed with kBuffersTooSmall
   // for more solids than that, so the array holds an entry for every solid here.
-  // The GPU solve gives no push on the solids until the coupling task: its result's span is empty.
-  const bool is_gpu = buffers.run_on() == RunOn::kGpu;
-  const std::size_t solid_count = is_gpu ? 0 : inputs.rate_point_inputs.solids.size();
+  // On the GPU the push is found by the GPU and copied to the buffers' CPU array (ComputeViscousPushOnSolidsOnValues).
+  const std::size_t solid_count = inputs.rate_point_inputs.solids.size();
   const std::span<ViscousPushOnSolid> push_on_solids(arrays.push_on_solids_cpu.data(), solid_count);
-  if (!is_gpu) {
-    const std::expected<void, ViscosityFailure> push_found = ComputeViscousPushOnSolidsOnValues(
-        buffers,
-        arrays.candidate_velocity,
-        near_face_velocity,
-        free_solid_motion,
-        push_on_solids
-    );
-    if (!push_found.has_value()) {
-      return std::unexpected(push_found.error());
-    }
+  const std::expected<void, ViscosityFailure> push_found = ComputeViscousPushOnSolidsOnValues(
+      buffers,
+      arrays.candidate_velocity,
+      near_face_velocity,
+      free_solid_motion,
+      push_on_solids
+  );
+  if (!push_found.has_value()) {
+    return std::unexpected(push_found.error());
   }
   const std::expected<void, ViscosityFailure> offset_applied = MapPressureResult(
       pressure::ApplyPressureOffset(*context.equations, arrays.pressure_candidate, *context.pressure_buffers)

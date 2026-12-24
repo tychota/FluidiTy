@@ -9,7 +9,8 @@
 // output untouched and the mark 0. The stack of the joint steps' GPU function is pinned: kJointSolveStackBytes is at
 // least what the compiler sized.
 //
-// The GPU solve has no push on the solids yet: its result's viscous_push_on_solids is empty.
+// The GPU solve gives the push on the solids as the CPU solve does: the same count of entries, each number within the
+// velocity bound.
 
 #include <gtest/gtest.h>
 
@@ -47,6 +48,7 @@
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -251,7 +253,29 @@ TEST(SolveViscosityAndPressure, OnGpu_MatchesCpu) {
   EXPECT_EQ(gpu.result->pressure_iteration_count, cpu.result->pressure_iteration_count);
   EXPECT_EQ(gpu.result->velocity_solve_count, cpu.result->velocity_solve_count);
   EXPECT_EQ(gpu.result->velocity_iteration_count, cpu.result->velocity_iteration_count);
-  EXPECT_TRUE(gpu.result->viscous_push_on_solids.empty());
+  ASSERT_EQ(gpu.result->viscous_push_on_solids.size(), cpu.result->viscous_push_on_solids.size());
+  for (std::size_t solid = 0; solid < cpu.result->viscous_push_on_solids.size(); ++solid) {
+    const ViscousPushOnSolid& cpu_push = cpu.result->viscous_push_on_solids[solid];
+    const ViscousPushOnSolid& gpu_push = gpu.result->viscous_push_on_solids[solid];
+    EXPECT_NEAR(gpu_push.push.x, cpu_push.push.x, 1.0e-9 + (1.0e-7 * std::abs(cpu_push.push.x)));
+    EXPECT_NEAR(gpu_push.push.y, cpu_push.push.y, 1.0e-9 + (1.0e-7 * std::abs(cpu_push.push.y)));
+    EXPECT_NEAR(gpu_push.push.z, cpu_push.push.z, 1.0e-9 + (1.0e-7 * std::abs(cpu_push.push.z)));
+    EXPECT_NEAR(
+        gpu_push.turning_push.x,
+        cpu_push.turning_push.x,
+        1.0e-9 + (1.0e-7 * std::abs(cpu_push.turning_push.x))
+    );
+    EXPECT_NEAR(
+        gpu_push.turning_push.y,
+        cpu_push.turning_push.y,
+        1.0e-9 + (1.0e-7 * std::abs(cpu_push.turning_push.y))
+    );
+    EXPECT_NEAR(
+        gpu_push.turning_push.z,
+        cpu_push.turning_push.z,
+        1.0e-9 + (1.0e-7 * std::abs(cpu_push.turning_push.z))
+    );
+  }
   EXPECT_EQ(gpu.step_try, cpu.step_try);
   const double velocity_bound = 1.0e-9 + (1.0e-7 * FindLargestMagnitude(cpu.velocity));
   const double pressure_bound = 1.0e-6 + (1.0e-6 * FindLargestMagnitude(cpu.pressure));

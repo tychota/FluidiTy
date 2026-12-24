@@ -20,6 +20,9 @@ __global__ void ComputeWithEverySharedPushStep(const ViscosityPassCall call, dou
   output[0] = ComputePointRateWithKnownPart(call, 0);
   output[1] = static_cast<double>(ApplySolidPushPartialsOfBlock(call, 0, partials));
   output[2] = ComputeSolidPushValue(partials, call.block_count, 1, 0, 0);
+  output[3] = static_cast<double>(ApplyPushBlockAt(call, 0, partials));
+  output[4] = static_cast<double>(ApplyPushValueAt(call, partials, output, 0));
+  output[5] = static_cast<double>(FindPushFailureOfKey(call, partials, 0).error);
 }
 
 TEST(ComputeWithEverySharedPushStep, BuiltForTheGpu_HasAnAddress) {

@@ -29,6 +29,7 @@ fluidity_add_headers(
   viscosity_stack_gpu.h
   viscosity_status_record.h
   viscous_push.h
+  viscous_push_gpu.h
   viscous_push_steps.h
   viscous_solid_types.h
 )
@@ -53,6 +54,7 @@ fluidity_add_gpu_sources(
   velocity_solve_gpu.cu
   viscosity_passes_gpu.cu
   viscosity_stack_gpu.cu
+  viscous_push_gpu.cu
 )
 # ptxas prints the stack frame and the spills of each GPU function for each architecture, so every compile of the file
 # with CUDA shows the stack the GPU functions keep against the driver's default (rate_points_gpu.h,
@@ -63,6 +65,7 @@ set_source_files_properties(
   solve_viscosity_and_pressure_gpu.cu
   velocity_solve_gpu.cu
   viscosity_passes_gpu.cu
+  viscous_push_gpu.cu
   TARGET_DIRECTORY fluidity
   PROPERTIES COMPILE_OPTIONS "-Xptxas=-v"
 )

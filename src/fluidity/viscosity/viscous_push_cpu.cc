@@ -12,9 +12,19 @@
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_pass_steps.h"
+#include "fluidity/viscosity/viscosity_status_record.h"
 #include "fluidity/viscosity/viscous_push.h"
 #include "fluidity/viscosity/viscous_push_steps.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
+
+#if defined(FLUIDITY_HAS_GPU)
+#include <vector>
+
+#include "fluidity/base/run_on_call.h"
+#include "fluidity/viscosity/failure_mapping.h"
+#include "fluidity/viscosity/rate_points_gpu.h"
+#include "fluidity/viscosity/viscous_push_gpu.h"
+#endif
 
 namespace fluidity::viscosity {
 
@@ -81,6 +91,89 @@ bool IsStoredSolidOutOfRange(const ViscosityBuffers& buffers, std::size_t solid_
   return false;
 }
 
+#if defined(FLUIDITY_HAS_GPU)
+
+// For this file only: the failure of a GPU call that did not end as kDone. A launch asks for no memory.
+ViscosityFailure ToGpuFailure(RunOnCallStatus status) {
+  return ToViscosityFailure(ToBufferError(status), 0);
+}
+
+// For this file only: reads the status record of the buffers. The copy waits for the GPU, so it also reports an error
+// of the launches before it.
+std::expected<ViscosityStatusRecord, ViscosityFailure> ReadStatusRecord(const ViscosityArrays& arrays) {
+  ViscosityStatusRecord on_cpu;
+  const std::expected<void, BufferError> read =
+      ReadBuffer<ViscosityStatusRecord>(arrays.status_record, std::span(&on_cpu, 1));
+  if (!read.has_value()) {
+    return std::unexpected(ToViscosityFailure(read.error(), sizeof(ViscosityStatusRecord)));
+  }
+  return on_cpu;
+}
+
+// For this file only: the push on the GPU. The status record is reset, one launch adds the partials of the blocks and
+// one takes the tree sums, then the one read of the record gives the failure of the smallest key (the first rate that
+// is not finite before any value, as on the CPU). On success the numbers are copied to `push_on_solids`, which is CPU
+// memory: the one copy waits for the GPU. Gives the failure, else the push is written. `call` is built from the
+// buffers' GPU arrays and `velocity` and the record spans are GPU memory.
+std::expected<void, ViscosityFailure> ComputePushOnGpu(
+    ViscosityBuffers& buffers,
+    const ViscosityPassCall& call,
+    std::span<ViscousPushOnSolid> push_on_solids
+) {
+  ViscosityArrays& arrays = buffers.arrays();
+  ViscosityStatusRecord* record = arrays.status_record.data();
+  double* partials = arrays.solid_push_partials.data();
+  double* push_values = arrays.push_on_solids.data();
+  const auto solid_count = static_cast<std::uint32_t>(push_on_solids.size());
+  if (const RunOnCallStatus reset = ResetRatePointStatusOnGpu(record); reset != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(reset));
+  }
+  if (const RunOnCallStatus launched = ApplyPushBlocksOnGpu(call, partials, record);
+      launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(launched));
+  }
+  if (const RunOnCallStatus launched = ApplyPushValuesOnGpu(call, partials, push_values, solid_count, record);
+      launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(launched));
+  }
+  const std::expected<ViscosityStatusRecord, ViscosityFailure> found = ReadStatusRecord(arrays);
+  if (!found.has_value()) {
+    return std::unexpected(found.error());
+  }
+  if (found->failure_key == kInternalFaultFailureKey) {
+    return std::unexpected(BuildFailure(ViscosityError::kInternalFault));
+  }
+  if (found->failure_key != kNoFailureKey) {
+    const RunOnCallStatus written = WritePushFailureOnGpu(call, partials, found->failure_key, record);
+    if (written != RunOnCallStatus::kDone) {
+      return std::unexpected(ToGpuFailure(written));
+    }
+    const std::expected<ViscosityStatusRecord, ViscosityFailure> again = ReadStatusRecord(arrays);
+    if (!again.has_value()) {
+      return std::unexpected(again.error());
+    }
+    return std::unexpected(again->failure);
+  }
+  // Step 4: the numbers to CPU memory, six for each solid, force then torque.
+  std::vector<double> numbers(std::size_t{solid_count} * kPushValuesOfSolid);
+  if (!numbers.empty()) {
+    const std::expected<void, BufferError> read = ReadBuffer<double>(arrays.push_on_solids, std::span<double>(numbers));
+    if (!read.has_value()) {
+      return std::unexpected(ToViscosityFailure(read.error(), numbers.size() * sizeof(double)));
+    }
+  }
+  for (std::uint32_t solid = 0; solid < solid_count; ++solid) {
+    const double* values = numbers.data() + (std::size_t{solid} * kPushValuesOfSolid);
+    push_on_solids[solid] = {
+        .push = {.x = values[0], .y = values[1], .z = values[2]},
+        .turning_push = {.x = values[3], .y = values[4], .z = values[5]},
+    };
+  }
+  return {};
+}
+
+#endif  // defined(FLUIDITY_HAS_GPU)
+
 }  // namespace
 
 std::expected<void, ViscosityFailure> ComputeViscousPushOnSolidsOnValues(
@@ -97,7 +190,13 @@ std::expected<void, ViscosityFailure> ComputeViscousPushOnSolidsOnValues(
   if (is_record_wrong || is_output_too_long) {
     return std::unexpected(BuildFailure(ViscosityError::kBadInput));
   }
-  if (buffers.run_on() != RunOn::kCpu || velocity.run_on() != RunOn::kCpu) {
+#if defined(FLUIDITY_HAS_GPU)
+  constexpr bool kIsGpuCompiledIn = true;
+#else
+  constexpr bool kIsGpuCompiledIn = false;
+#endif
+  const bool is_processor_available = buffers.run_on() == RunOn::kCpu || kIsGpuCompiledIn;
+  if (buffers.run_on() != velocity.run_on() || !is_processor_available) {
     return std::unexpected(BuildFailure(ViscosityError::kRunOnCallFailed));
   }
   if (buffers.rate_point_step_try() == 0) {
@@ -107,26 +206,28 @@ std::expected<void, ViscosityFailure> ComputeViscousPushOnSolidsOnValues(
   if (!IsBoundToRatePoints(velocity, arrays)) {
     return std::unexpected(BuildFailure(ViscosityError::kWrongGridVersion));
   }
-  if (IsStoredSolidOutOfRange(buffers, push_on_solids.size())) {
+  // The stored solids are host memory only on the CPU; on the GPU the rate point build has checked them against
+  // settings().max_solids, and `push_on_solids` must hold every solid (the caller's solid count).
+  if (buffers.run_on() == RunOn::kCpu && IsStoredSolidOutOfRange(buffers, push_on_solids.size())) {
     return std::unexpected(BuildFailure(ViscosityError::kBadInput));
   }
 
   // Step 2: the partials of each cell block, in block order, so the first rate that is not finite is the first in
-  // point order. A block's partials start at +0.0.
-  const ViscosityPassCall call = BuildPushCall(buffers, velocity.data(), material_face_velocity, free_solid_motion);
+  // point order. A block's partials start at +0.0 (ApplyPushBlockAt).
+  ViscosityPassCall call = BuildPushCall(buffers, velocity.data(), material_face_velocity, free_solid_motion);
   const auto solid_stride = static_cast<std::uint32_t>(buffers.settings().max_solids);
+  call.solid_stride = solid_stride;
+#if defined(FLUIDITY_HAS_GPU)
+  if (buffers.run_on() == RunOn::kGpu) {
+    return ComputePushOnGpu(buffers, call, push_on_solids);
+  }
+#endif
   const std::size_t block_length = std::size_t{solid_stride} * kPushValuesOfSolid;
   double* partials = arrays.solid_push_partials.data();
   for (std::uint32_t block = 0; block < call.block_count; ++block) {
-    double* block_partials = partials + (std::size_t{block} * block_length);
-    for (std::size_t value = 0; value < block_length; ++value) {
-      block_partials[value] = 0.0;
-    }
-    const std::uint32_t bad_point = ApplySolidPushPartialsOfBlock(call, block, block_partials);
-    if (bad_point != kNoPointFound) {
-      return std::unexpected(
-          BuildPointNotFiniteFailure(call, bad_point, ComputePointRateWithKnownPart(call, bad_point))
-      );
+    const std::uint64_t failure_key = ApplyPushBlockAt(call, block, partials + (std::size_t{block} * block_length));
+    if (failure_key != kNoFailureKey) {
+      return std::unexpected(FindPushFailureOfKey(call, partials, failure_key));
     }
   }
 

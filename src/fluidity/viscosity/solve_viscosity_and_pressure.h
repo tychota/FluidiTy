@@ -151,8 +151,8 @@ struct ViscosityResult {
   // The push the liquid's viscosity gives each solid at the accepted velocity: -dt R^T E_s^T W (E x + g), one entry for
   // each of rate_point_inputs.solids in that order, every motion kind (ComputeViscousPushOnSolids); 0 for a solid no
   // rate point stores. N s and N m s about the solid's origin at the start of the step, world axes. A span over the
-  // buffers' CPU array: valid until the next call on these buffers, and set only on success. On the GPU the span is
-  // empty until the coupling task.
+  // buffers' CPU array: valid until the next call on these buffers, and set only on success. On the GPU the push is
+  // found by the GPU (ComputeViscousPushOnSolidsOnValues) and copied to that array.
   std::span<const ViscousPushOnSolid> viscous_push_on_solids;
 };
 
