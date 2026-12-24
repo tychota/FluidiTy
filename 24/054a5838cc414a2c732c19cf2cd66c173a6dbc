@@ -1,0 +1,23 @@
+docs/known-open-physics.md
+  s_3c9d154010e85d::t_0bd6451e45605c 25-33
+tests/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_7474d4606ea933 305-316,348-392
+tests/viscosity/driven_solid.test.cc
+  s_3c9d154010e85d::t_587136f16074c3 1-256
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "24054a5838cc414a2c732c19cf2cd66c173a6dbc",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
