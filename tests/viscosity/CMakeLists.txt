@@ -303,6 +303,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  driven_solid_functional_test
+  SOURCES
+  driven_solid.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
   analytic_scenes_functional_test
   SOURCES
   analytic_scenes.test.cc
@@ -327,6 +339,51 @@ if(BUILD_TESTING)
   )
   set_tests_properties(
     AnalyticScenes.SticksToSolids_SizeChangeChannelKeepsTheLinearProfile_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;viscosity;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
+
+  add_test(
+    NAME DrivenSolid.PlateAt053_PushIsMuUOverHeight_KnownOpen
+    COMMAND
+      driven_solid_functional_test
+      --gtest_filter=DrivenSolid.DISABLED_PlateAt053_PushIsMuUOverHeight_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    DrivenSolid.PlateAt053_PushIsMuUOverHeight_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;viscosity;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
+
+  add_test(
+    NAME DrivenSolid.PlateAt051_PushIsMuUOverHeight_KnownOpen
+    COMMAND
+      driven_solid_functional_test
+      --gtest_filter=DrivenSolid.DISABLED_PlateAt051_PushIsMuUOverHeight_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    DrivenSolid.PlateAt051_PushIsMuUOverHeight_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;viscosity;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
+
+  add_test(
+    NAME DrivenSolid.PlateAt0515625_PushIsMuUOverHeight_KnownOpen
+    COMMAND
+      driven_solid_functional_test
+      --gtest_filter=DrivenSolid.DISABLED_PlateAt0515625_PushIsMuUOverHeight_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    DrivenSolid.PlateAt0515625_PushIsMuUOverHeight_KnownOpen
     PROPERTIES
       WILL_FAIL TRUE
       LABELS "cpu;viscosity;functional;known_open"
