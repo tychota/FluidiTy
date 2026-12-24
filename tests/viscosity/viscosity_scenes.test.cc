@@ -624,6 +624,65 @@ TEST(ViscousScenesFunctional, BoxInLiquidBlock_BodyOutsideTheLiquidIsBadInput) {
   EXPECT_EQ(built.error().error, pressure::PressureError::kBadInput);
 }
 
+// The stretched layer, 16 x 2 x 16 cells of 1/16 m with liquid up to z 0.53: 8 whole layers of liquid cells and a ninth
+// layer filled to (0.53 - 0.5) / (1 / 16) = 0.48, whose cells are the surface. The X faces at x 0 and x 1 are given at
+// u_x = 0.1 x, in both arrays, so the flow through a given piece is its area times 0 and times 0.1 m/s.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, StretchedLayer_HasTheStatedCellsAndGivenEnds) {
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(StretchedLayerSettings{});
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->solids.size(), 1U);
+  EXPECT_EQ(scene->solid_slip_length[0], std::numeric_limits<double>::infinity());
+  const contact::ClosedSides closed = scene->solids[0].closed;
+  EXPECT_TRUE(closed.left && closed.right && closed.front && closed.back && closed.bottom);
+  EXPECT_FALSE(closed.top);
+  EXPECT_EQ(scene->step_duration, pressure::kEquationStepDuration);
+  EXPECT_EQ(scene->gravity, 0.0);
+  EXPECT_EQ(FindCellCountOfContent(*scene, pressure::CellContent::kLiquid), 16U * 2U * 8U);
+  const grid::GridTables tables = FindTables(*scene);
+  const pressure::EquationScene& pressure_scene = *scene->pressure_scene;
+  const pressure::CellGeometry* cells = pressure_scene.geometry.cells->data();
+  const pressure::FacePieceGeometry* face_pieces = pressure_scene.geometry.face_pieces->data();
+  double filled_total = 0.0;
+  std::uint32_t surface_cell_count = 0;
+  for (std::uint32_t place = 0; place < ComputeCellPlaceCount(tables); ++place) {
+    if (!grid::ComputeIsActiveCellPlace(tables, grid::CellPlaceIndex{place})) {
+      continue;
+    }
+    filled_total += cells[place].filled_volume;
+    const double cell_volume = cells[place].open_volume;
+    if (cells[place].filled_volume > 0.0 && cells[place].filled_volume < cell_volume) {
+      ++surface_cell_count;
+      EXPECT_NEAR(cells[place].filled_volume / cell_volume, 0.48, 1e-12) << "cell place " << place;
+    }
+    EXPECT_EQ(scene->cell_viscosity[place], cells[place].filled_volume > 0.0 ? 1.0 : 0.0);
+  }
+  EXPECT_EQ(surface_cell_count, 16U * 2U);
+  EXPECT_NEAR(filled_total, 1.0 * (1.0 / 8.0) * 0.53, 1e-12);
+  const double* velocity_before_pressure = pressure_scene.arrays.velocity_before_pressure.data();
+  const double* solid_normal_velocity = pressure_scene.solid.stored->solid_normal_velocity.data();
+  std::uint32_t given_count = 0;
+  for (std::uint32_t place = 0; place < ComputeFacePlaceCount(tables); ++place) {
+    const grid::FacePlaceIndex face{place};
+    if (!IsPiece(tables, place)) {
+      continue;
+    }
+    const Vec3 position = grid::ComputeFacePosition(tables, face);
+    const bool is_given = grid::ToAxis(face) == Axis::kX && (position.x == 0.0 || position.x == 1.0);
+    if (!is_given) {
+      EXPECT_EQ(velocity_before_pressure[place], 0.0) << "face place " << place;
+      continue;
+    }
+    ++given_count;
+    const double given_velocity = 0.1 * position.x;
+    EXPECT_EQ(velocity_before_pressure[place], given_velocity) << "face place " << place;
+    EXPECT_EQ(solid_normal_velocity[place], given_velocity) << "face place " << place;
+    EXPECT_NEAR(face_pieces[place].solid_volume_rate, grid::ComputeFaceArea(tables, face) * given_velocity, 1e-15)
+        << "face place " << place;
+  }
+  EXPECT_EQ(given_count, 2U * 16U * 2U);
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(ViscousScenesFunctional, ShearedPlate_HasTheStatedCellsAndGivenEnds) {
   const std::unique_ptr<ViscousScene> scene = BuildOrFail(ShearedPlateSettings{});

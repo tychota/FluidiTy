@@ -159,6 +159,23 @@ double ComputeExtensionVelocity(Vec3 face_position, Axis axis, const void* conte
   return 0.0;
 }
 
+// The given velocity of the stretched layer's x ends: u_x = rate x on an X face at x 0 or at `high_end_x`, 0 elsewhere.
+struct StretchEnds {
+  double rate = 0;  // 1/s.
+  double high_end_x = 0;  // m.
+  double tolerance = 0;  // m.
+};
+
+double ComputeStretchEndVelocity(Vec3 face_position, Axis axis, const void* context) {
+  const StretchEnds& ends = *static_cast<const StretchEnds*>(context);
+  if (axis != Axis::kX) {
+    return 0.0;
+  }
+  const bool is_at_end =
+      std::abs(face_position.x) <= ends.tolerance || std::abs(face_position.x - ends.high_end_x) <= ends.tolerance;
+  return is_at_end ? ends.rate * face_position.x : 0.0;
+}
+
 // Everything the one assembly needs: the grid, the solids and what the liquid is.
 struct SceneParts {
   grid::TestGrid test_grid;
@@ -1529,6 +1546,60 @@ SceneResult BuildViscousScene(const SyrupColumnSettings& settings) {
           },
       .step_duration = settings.dt,
       .gravity = settings.gravity,
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+SceneResult BuildViscousScene(const StretchedLayerSettings& settings) {
+  const bool is_valid = settings.viscosity > 0.0 && settings.density > 0.0 && settings.dt > 0.0
+      && std::isfinite(settings.stretch_rate) && settings.surface_height > 0.0 && settings.surface_height <= 1.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  constexpr int kCellsAlongX = 16;
+  constexpr int kCellsAlongY = 2;
+  constexpr int kCellsAlongZ = 16;
+  constexpr double kCellWidth = 1.0 / kCellsAlongX;
+  const GridCells cells = {.x = kCellsAlongX, .y = kCellsAlongY, .z = kCellsAlongZ};
+  const Vec3 high_corner = ToBoxCorner(cells, kCellWidth);
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, kCellWidth, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  // The domain box closes every side but the top, at slip length +infinity: the layer slides on the sides and the
+  // bottom, and the air above it is open.
+  const contact::ClosedSides open_top = {
+      .left = true,
+      .right = true,
+      .front = true,
+      .back = true,
+      .bottom = true,
+      .top = false,
+  };
+  const double surface_height = settings.surface_height;
+  const double viscosity = settings.viscosity;
+  const StretchEnds ends = {
+      .rate = settings.stretch_rate,
+      .high_end_x = high_corner.x,
+      .tolerance = 0.5 * kCellWidth,
+  };
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(high_corner, open_top)},
+      .solid_slip_length = {kInfinity},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceBelowHeight,
+      .surface_context = &surface_height,
+      .given_velocity = ComputeStretchEndVelocity,
+      .given_velocity_context = &ends,
+      .density = settings.density,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = settings.dt,
+      .gravity = 0.0,
   };
   return BuildAssembledScene(std::move(parts));
 }

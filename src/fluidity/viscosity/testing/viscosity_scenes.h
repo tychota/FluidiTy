@@ -27,11 +27,11 @@
 //   size change    the scene's grid has two size levels: cells of 1/n m and cells of 2/n m, the change at z 0.5
 //                  (at x 0.5 in the planar extension)
 // Owns:    SceneLayout, ShearChannelSettings, PlanarExtensionSettings, LiquidBlockInAirSettings,
-//          SyrupColumnSettings, ClosedBoxSettings, CubePlacement, CubeDensities, FloatingCubeSettings,
-//          CoupledTermsSceneSettings, SpringyLayerSettings, BathLayerSettings, GasColumnSettings, HeatedPocketSettings,
-//          DraggedLayerSettings, BoxInLiquidBlockSettings, ShearedPlateSettings, FreeCubeShape, ViscousScene,
-//          BuildViscousScene (fourteen overloads), ApplyDraggedLayerEnds, ApplyFreeSolidFlows, SnapSolidDistance,
-//          SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
+//          SyrupColumnSettings, StretchedLayerSettings, ClosedBoxSettings, CubePlacement, CubeDensities,
+//          FloatingCubeSettings, CoupledTermsSceneSettings, SpringyLayerSettings, BathLayerSettings, GasColumnSettings,
+//          HeatedPocketSettings, DraggedLayerSettings, BoxInLiquidBlockSettings, ShearedPlateSettings, FreeCubeShape,
+//          ViscousScene, BuildViscousScene (fifteen overloads), ApplyDraggedLayerEnds, ApplyFreeSolidFlows,
+//          SnapSolidDistance, SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, Solid, Box, ClosedSides (contact/solid_shapes.h),
 //          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
 //          PressureEquations, PressureFailure (pressure/testing/pressure_scenes.h and the pressure headers it
@@ -157,6 +157,22 @@ struct SyrupColumnSettings {
 
 // n^3 cells of `w` m full of liquid at rest. Solids: 1 the domain box, closed on every side, slip length 0; no other
 // solid. No gravity.
+// A layer of liquid that is stretched along X and thinned along Z, with a free surface on top.
+//
+// Grid: 16 x 2 x 16 cells of 1/16 m over [0, 1] x [0, 1/8] x [0, 1]. Liquid: `density` and `viscosity` up to z
+//   `surface_height` (in a layer of partly filled cells when that is not on a cell plane), air above, no gravity.
+// Solids: 1 the domain box, closed on every side but the top, slip length +infinity. The X faces on its sides at x 0
+// and
+//   x 1 are given at u_x = `stretch_rate` x, in both arrays. Every other velocity before pressure is 0: a test sets the
+//   stretched field u = (a x, 0, -a z) in the liquid.
+struct StretchedLayerSettings {
+  double stretch_rate = 0.1;  // 1/s: a, the rate of u_x = a x.
+  double viscosity = 1;  // Pa s.
+  double density = 1000;  // kg/m3.
+  double surface_height = 0.53;  // m, above 0 and at most 1.
+  double dt = pressure::kEquationStepDuration;  // s.
+};
+
 struct ClosedBoxSettings {
   int n = 4;
   double w = 0.01;  // m, the cell width.
@@ -539,6 +555,9 @@ std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildVis
 );
 std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
     const SyrupColumnSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const StretchedLayerSettings& settings
 );
 std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
     const ClosedBoxSettings& settings

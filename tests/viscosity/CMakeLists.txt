@@ -320,6 +320,21 @@ if(BUILD_TESTING)
       LABELS "cpu;viscosity;functional;known_open"
       TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
   )
+
+  add_test(
+    NAME AnalyticScenes.StretchedLayer_SurfaceCellPressureIsMinusTwoViscosityRate_KnownOpen
+    COMMAND
+      analytic_scenes_functional_test
+      --gtest_filter=AnalyticScenes.DISABLED_StretchedLayer_SurfaceCellPressureIsMinusTwoViscosityRate_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    AnalyticScenes.StretchedLayer_SurfaceCellPressureIsMinusTwoViscosityRate_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;viscosity;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
 endif()
 
 fluidity_add_test(
