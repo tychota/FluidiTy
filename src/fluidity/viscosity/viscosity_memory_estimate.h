@@ -47,19 +47,23 @@ namespace fluidity::viscosity {
 //     vectors: velocity diagonal, base momentum, momentum, candidate velocity, error, scaled error, direction and
 //     operator output (faces, 8, copies 8).
 //   4 sealed gas blob vectors (blobs, 8 bytes, copies 70: 70 arrays of one value for each blob); material face vectors
-//     (material faces x 12 doubles), material face records (material faces, 16 bytes) and material face velocities
-//     before pressure (material faces, 8 bytes); free solid vectors (free solids x 72 doubles), free solid blocks and
-//     factors (free solids x 36 doubles, copies 2), free solid motions before pressure (free solids x 6 doubles) and
-//     free solid entries (free solids, 4 bytes).
+//     (material faces x 6 doubles, kMaterialFaceVectors), material face words (material faces, 16 bytes), material
+//     face velocities before pressure (material faces, 8 bytes) and material face blocking indices (material faces, 4
+//     bytes); free solid vectors (free solids x 30 doubles, kFreeSolidVectors), free solid blocks and factors (free
+//     solids x 36 doubles, copies 2), free solid motions before pressure (free solids x 6 doubles) and free solid
+//     entries (free solids, 4 bytes); material face joint vectors (material faces, 8 bytes, copies 4) and free solid
+//     joint vectors (free solids x 6 doubles, copies 3).
 //   5 solid index of each rate point (points, 4 bytes) and solid point coefficients (points x 6 doubles): the 52
 //     bytes beside every rate point; solid push partials (blocks x solids x 6 doubles); push on solids (solids x 6
-//     doubles) and, MemoryWhere::kCpu, its CPU copy and its CPU numbers (solids x 6 doubles each); blocking face marks
-//     (material faces, 1 byte, also MemoryWhere::kCpu).
+//     doubles) and, MemoryWhere::kCpu, its CPU copy and the viscous push numbers of the CPU read (solids x 6 doubles
+//     each); blocking face marks (material faces, 1 byte, also MemoryWhere::kCpu).
 //   6 only when settings.run_on is RunOn::kGpu: the two work arrays of the GPU build, first point of cell and first
 //     coefficient of cell (cells + 1 entries, 4 bytes each); the GPU copies of the caller's spans: input solids
-//     (solids, sizeof(contact::Solid) = 200 bytes), input solid slip lengths (solids, 8) and input ingredient
-//     viscosities (ingredients, 8); then the status record (1, sizeof(ViscosityStatusRecord) = 40 bytes) and the solve
-//     control record (1, sizeof(InnerSolveControl) = 160 bytes).
+//     (solids, sizeof(contact::Solid) = 200 bytes), input solid slip lengths (solids, 8), input ingredient viscosities
+//     (ingredients, 8), input material faces (material faces, sizeof(ViscousMaterialFace) = 48 bytes) and input free
+//     solids (free solids, sizeof(FreeSolidForViscousSolve)); the failure scratch coefficients (the most face pieces of
+//     a cell, grid::kMaxCellFacePieces, plus material faces; 16 bytes each); then the status record (1, 40 bytes,
+//     sizeof(ViscosityStatusRecord)) and the solve control record (1, 160 bytes, sizeof(InnerSolveControl)).
 //   7 the sum buffers and the order buffers of settings.run_on, one entry each: kGivenCount, bytes_each 1, given_count
 //     the bytes of ComputeSumBuffersSize at one value for each cell block and of ComputeOrderBuffersSize at one item
 //     for each coefficient or face place, whichever is more.

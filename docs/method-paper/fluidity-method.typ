@@ -5577,7 +5577,7 @@ velocity of the liquid would match the solid's (the Navier condition [45], a str
 speed). A slip length of 0 is sticking, and $+infinity$ is a free slip, with no shear force at all.
 Each solid has one slip length, `solid_slip_length` in m; the domain box is one solid with one value for all its closed
 sides, and a side that needs another value is its own fixed solid with its own entry. Free solids and blocking
-materials always stick, and their velocities are unknowns of the joint solve (@sec-coupled-solve).
+materials always stick, and their velocities are unknowns of the joint solve (@sec-viscosity-coupled).
 
 *A cell crossed by a solid.* A cell is *crossed by a solid* when the share of its volume that is open,
 `open_volume / cell_volume`, or the share of the open area of one of its face pieces, lies strictly between
@@ -5601,8 +5601,8 @@ air with no liquid at either end, or inside a fixed or driven solid).
 
 If one face of a pair is missing, a near material face (m2) takes the material's surface on the face plane between the
 pair, at the distance $h \/ 2$ from the read face: the coefficients are $minus.plus 1 \/ h$ on the read face and
-$plus.minus 1 \/ h$ on the unknown velocity of the material's face (@sec-coupled-solve). A face missing by (m1), (m3) or
-(m4) takes rule (a) and then rule (b) (@sec-viscosity-surface). If both faces are missing, rule (b) applies.
+$plus.minus 1 \/ h$ on the unknown velocity of the material's face (@sec-viscosity-coupled). A face missing by (m1),
+(m3) or (m4) takes rule (a) and then rule (b) (@sec-viscosity-surface). If both faces are missing, rule (b) applies.
 
 *Rule (a): a solid on the face plane.* Let $P$ be the read face of the pair, $F$ the missing face, $h$ the distance of
 the pair (the cell width) and $Q$ the middle of $P$ and $F$, a point of the plane between them. No cell at the edge is
@@ -5618,9 +5618,9 @@ When no face counts, rule (b) applies.
 The solid's surface is at the distance $d = h \/ 2$ from $P$, always. The coefficient on $P$ is $ minus.plus thin 0.5
 / sqrt(d (d + lambda)), $ <eq:slip-coefficient> with $lambda$ the slip length of the solid; and, for a fixed or driven
 solid or the domain box, the velocity $v$ of the solid at $Q$ times the opposite coefficient goes to
-`rate_from_solids` (the velocity of a free solid at $Q$ is the unknown $R xi$ of @sec-coupled-solve). For a solid that
-sticks, $lambda = 0$ and the coefficient is $0.5 \/ d = 1 \/ h$: with $h = 0.01$ m, $u_P = 0.2$ m/s and $v = 0$ the
-rate is $(u_P - v) \/ h = 20$ 1/s, which is half of the velocity change over the distance $d = 0.005$ m, as
+`rate_from_solids` (the velocity of a free solid at $Q$ is the unknown $R bold(xi)$ of @sec-viscosity-coupled). For a
+solid that sticks, $lambda = 0$ and the coefficient is $0.5 \/ d = 1 \/ h$: with $h = 0.01$ m, $u_P = 0.2$ m/s and
+$v = 0$ the rate is $(u_P - v) \/ h = 20$ 1/s, which is half of the velocity change over the distance $d = 0.005$ m, as
 @eq:deformation-rate wants.
 
 *Why the root.* The weight of the point holds the liquid volume $V = A d$ between $P$ and the surface, with $A$ the area
@@ -5654,7 +5654,7 @@ among the candidates by its surface point before the move, so that a large slip 
 chosen positions; the fit and its tests read the moved point. The centre of the covered surface is not used for the
 point itself, because in an edge or a corner cell it lies off every solid. The fit with a finite slip length is first
 order, and its force is not the exact one above. The known velocities of the fit go to `rate_from_solids`; the velocity
-of a free solid at the solid point is the unknown $R xi$ of @sec-coupled-solve.
+of a free solid at the solid point is the unknown $R bold(xi)$ of @sec-viscosity-coupled.
 
 == The liquid surface and other materials <sec-viscosity-surface>
 
@@ -5763,7 +5763,9 @@ $Delta t$.
     (`kVelocitySolveDidNotConverge`, step 9), the outer loop out of iterations or without a usable direction
     (`kPressureSolveDidNotConverge`, step 11); a cancel (`kCancelled`); a failed GPU call, an internal fault or no
     memory (`kRunOnCallFailed`, `kInternalFault`, `kOutOfMemory`); and the failures of the pressure pieces it calls,
-    mapped one to one. On failure no output is written and the mark stays 0.],
+    mapped one to one. On failure the mark stays 0, and no output is written, except that a failed copy or read on
+    the GPU (`kRunOnCallFailed`, `kOutOfMemory`) can leave the pressure, the velocity and some coupling outputs
+    written.],
   ("6", [Diagonals], [Set the `velocity_diagonal` of each face to its `face_inertia` plus the sum of the squares of its
     stored coefficients. Set the pressure diagonal of each cell by `pressure::ComputeOwnWeight` with
     $"connection_scale" = "face_inertia" \/ "velocity_diagonal"$. No ladder is built.]),
@@ -5786,8 +5788,11 @@ $Delta t$.
     with no base momentum. Take the response as its `flow_imbalance` with the given terms left out, make it orthogonal
     to the kept responses in the order they were kept (the direction takes the same combination), divide both by the
     norm of the response, and lower the pressure by the dot product of the volume error with the response, times the
-    direction. Keep the pair, and drop all pairs when `kept_response_count` are held. A response of norm 0 or not
-    finite, or `max_pressure_iterations` iterations, fail with `kPressureSolveDidNotConverge`. Go back to step 9.]),
+    direction. The direction and that dot product read the volume error less each `kSealed` cell's share of its
+    blob's error (`pressure::ComputeErrorLessSealedShare`, as the solve of pressure does), so that a sealed blob with a
+    volume error no pressure can remove still lets the loop end; the check of step 10 reads the raw error. Keep the
+    pair, and drop all pairs when `kept_response_count` are held. A response of norm 0 or not finite, or
+    `max_pressure_iterations` iterations, fail with `kPressureSolveDidNotConverge`. Go back to step 9.]),
   ("12", [Write], [Apply `pressure::ApplyPressureOffset`. Copy the accepted velocity and the pressure into
     `pressure::SolvedArrays`, the values of the coupled terms into their spans, and the push of the viscous drag on
     every solid (@sec-viscosity-coupled). Set the power lost to viscosity from one partial for each cell block, then
@@ -5991,7 +5996,8 @@ coefficients, and the six-by-six block of each solid, which is factored once; th
 face by $"face_mass" \/ "velocity_diagonal"$ and leaves the solids out. Step 7 takes the base momentum with the blob
 form of the push at $p = 0$, $q = 0$. Step 8 starts $q$ at its carried value. Step 9 adds the push of the pressures on
 the materials and solids. Steps 10 and 11 take the volume errors and responses of cells and blobs, and every dot
-product adds the cell part, the blob part and the part of the solids, each by `math::TreeSum`, in that order. Step 12
+product adds the cell part and the blob part, each by `math::TreeSum`, in that order; the part of the solids belongs to
+the dot products of the inner loop. Step 12
 writes the velocity of each material face after the solve, the motion of each free solid, the push of the drag on every
 solid and $q$ as the `sealed_gas_pressure`. The velocity of a blocking material's face is the solved $w$ of the near
 face that points at it, and the elimination of @sec-coupled-solve is not called. Nothing here reads sealed gas one step

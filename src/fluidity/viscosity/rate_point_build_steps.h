@@ -103,7 +103,7 @@ struct RatePointBuildCall {
   std::uint32_t* first_point_of_cell = nullptr;
   std::uint32_t* first_coefficient_of_cell = nullptr;
   std::uint32_t* first_point_of_block = nullptr;  // Cell blocks of the grid + 1 entries.
-  // The solid stored beside each rate point (A60): max_point_count entries of the solid index (-1: none) and
+  // The solid stored beside each rate point: max_point_count entries of the solid index (-1: none) and
   // kSolidCoefficientCount coefficients R each, plain. Null: not written.
   std::int32_t* solid_index_of_point = nullptr;
   double* solid_point_coefficients = nullptr;
@@ -518,7 +518,8 @@ ApplyPointUseAt(const RatePointBuildCall& call, std::uint32_t point_count, std::
 }
 
 // Finds again the failure of the item whose failure key is `failure_key`, for the thread that writes it. `point_count`
-// is the number of rate points the scan counted. Reads the arrays the passes left and writes none of them. A pass does
+// is the number of rate points the scan counted. Reads the arrays the passes left and writes none of them, except that
+// a scale key whose point now scales cleanly (the fault case, kInternalFault) leaves that point scaled. A pass does
 // change an array before it fails: the write pass has written a cell's stretch points when the step that folds in the
 // given stretch faces fails. So the stretch failure is found again from scratch copies of the points, never from the
 // cell's own places, which hold the half-written points. The scale failure is found again in place, because

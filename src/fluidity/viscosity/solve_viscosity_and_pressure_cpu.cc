@@ -861,11 +861,12 @@ void ApplyBlobCopy(const double* source, std::uint32_t count, Buffer<double>& ta
 
 // Steps 6 and 7 for one outer iteration that was not accepted: the direction, its inner solve, its response, the
 // orthonormal pair and the move of the pressure and of the blob pressures. `kept_count` is the number of pairs held and
-// gives the kept index; when every kept index is in use it goes back to 0, and the new pair replaces the first one and
-// is made orthogonal to none of the others. The blob entries go the same way as the cells: the direction
-// E_j / diagonal_j, the push with the far end of each blob connection at the direction's blob entry (given terms left
-// out), the response by the blob form of ComputeVolumeError (given terms left out), the same pair made orthonormal
-// with the cells, and q_j moves by the same step.
+// gives the kept index; when every kept index is in use, all kept pairs are dropped (design 06 step 11): kept_count
+// goes back to 0, the new pair goes to index 0 and is made orthogonal to none, and each pair after it only to those
+// kept since. The pairs above kept_count are not read again before they are overwritten. The blob entries go the same
+// way as the cells: the direction E_j / diagonal_j, the push with the far end of each blob connection at the
+// direction's blob entry (given terms left out), the response by the blob form of ComputeVolumeError (given terms left
+// out), the same pair made orthonormal with the cells, and q_j moves by the same step.
 std::expected<void, ViscosityFailure> ApplyPressureCorrection(
     const SolveContext& context,
     const ViscositySettings& settings,

@@ -6,16 +6,16 @@
 //   code share one layout.
 //
 // Idea: a snow or springy-solid set that blocks a face of the liquid has its own velocity there: the face is a velocity
-//   unknown of the joint solve, a ViscousMaterialFace. A free solid is a rigid solid that the liquid pushes: its six
-//   motions (V, then Omega) are unknowns too, and its mass and inertia are the ones pressure's FreeSolidInertia holds,
-//   one solids call filling both. What the viscous drag gives a solid over the step is a ViscousPushOnSolid. The
-//   records are plain data (no pointer, no host container), so the CPU and the GPU read the same bytes. Each has its
-//   padding at the end only: a record that left padding in the middle could be copied to the GPU with another layout
-//   than the CPU's.
-//   A free solid has slip length 0 (it sticks to the liquid) and no solid-flow face: the liquid at a point Q
-//   of its surface has the rigid velocity V + Omega x (Q - origin) of its motion. A rate point reads that velocity, not
-//   a slip length. Example: a free cube of 0.2 kg and 0.1 m side at the origin: mass 0.2, inertia 3.33e-4 kg m^2 on the
-//   diagonal (0.2 x 0.1^2 / 6), origin (0, 0, 0), solid_entry its index in the rate point inputs' solids.
+//   unknown of the joint solve, a ViscousMaterialFace. A free solid is a solid that the liquid pushes and that moves
+//   with six values of its own: its motions (V, then Omega) are unknowns too, and its mass and inertia are the ones
+//   pressure's FreeSolidInertia holds, one solids call filling both. What the viscous drag gives a solid over the step
+//   is a ViscousPushOnSolid. The records are plain data (no pointer, no host container), so the CPU and the GPU read
+//   the same bytes. Each has its padding at the end only: a record that left padding in the middle could be copied to
+//   the GPU with another layout than the CPU's. A free solid has slip length 0 (it sticks to the liquid) and no
+//   solid-flow face: the liquid at a point Q of its surface has the rigid velocity V + Omega x (Q - origin) of its
+//   motion. A rate point reads that velocity, not a slip length. Example: a free cube of 0.2 kg and 0.1 m side at the
+//   origin: mass 0.2, inertia 3.33e-4 kg m^2 on the diagonal (0.2 x 0.1^2 / 6), origin (0, 0, 0), solid_entry its index
+//   in the rate point inputs' solids.
 //
 // Sizes and offsets (static_assert below): ViscousMaterialFace 48 bytes (face_piece_index 0, material_set 4,
 //   face_mass 8, velocity_before_pressure 16, blocked_area 24, coverage_volume_rate 32, blocking_face_index 40, 4
@@ -93,7 +93,7 @@ struct ViscousPushOnSolid {
   Vec3 turning_push{};  // N m s.
 };
 
-// 16 bytes of the material face entry (A26): the record of one material face that the later stages fill. Plain
+// 16 bytes of the material face entry: the record of one material face that the later stages fill. Plain
 // words, so that the array has its 16 bytes before the stage that gives them names.
 //
 // BuildRatePoints writes each entry from the material face of RatePointInputs::material_faces at the same index:

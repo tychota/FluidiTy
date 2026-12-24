@@ -36,8 +36,8 @@ std::string_view ToMessage(ViscosityError error) {
       return "The pressure loop of the viscous solve reached its largest number of iterations, or found no usable "
              "direction. Shorten the step and try again.";
     case ViscosityError::kBuffersTooSmall:
-      return "The scene needs more shear points or coefficients than the buffers were built for. Build the buffers "
-             "again for the scene.";
+      return "The scene needs more room than the viscosity buffers were built for. Build the buffers again for the "
+             "scene.";
     case ViscosityError::kRunOnCallFailed:
       return "The chosen processor cannot run here, or a call to it failed. Check the GPU and its driver, or choose "
              "the CPU.";

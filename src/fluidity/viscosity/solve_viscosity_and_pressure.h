@@ -246,9 +246,7 @@ struct ViscosityResult {
 //                           pressure is the other, the equations' velocity before pressure or an array of the
 //                           viscosity buffers
 //        kRunOnCallFailed   the buffers, the grid or an array is on another processor than the buffers, or the GPU
-//                           cannot run, or a GPU call failed; on the GPU also any call with a sealed gas blob, a
-//                           blocking-material face, a push on a free solid, a near material face or a free solid
-//                           (stopped before any launch: every output keeps its bytes and the mark is 0)
+//                           cannot run, or a GPU call failed
 //        kWrongGridVersion  the equations or an array of `outputs` is bound to another grid version or block count than
 //                           the grid
 //        kWrongStageOrder   the geometry and the equations do not carry one step try (the cell amounts are checked by
@@ -274,8 +272,9 @@ struct ViscosityResult {
 //        0; for the first, cell_index the worst cell, magnitude its rate in 1/s and limit max_volume_error_rate; for
 //        the others cell_index is kNoIndex when no cell is to blame, as for a blob and for the norm), kNotFinite,
 //        kCancelled (cancel_requested was read set before an inner solve).
-// On the GPU the pressure is copied to `outputs` before the velocity, so a failed copy of the velocity (a failure of
-// the GPU, as kRunOnCallFailed or kOutOfMemory) can leave the pressure already written; the mark stays 0.
+// On the GPU the pressure is copied to `outputs` before the velocity, and the coupling outputs are read into the
+// caller's CPU spans after both, so a failed copy or read on the GPU (a failure of the GPU, as kRunOnCallFailed or
+// kOutOfMemory) can leave the pressure, the velocity and some coupling outputs written; the mark stays 0.
 std::expected<ViscosityResult, ViscosityFailure> SolveViscosityAndPressure(
     const ViscosityInputs& inputs,
     const ViscositySettings& settings,

@@ -12,7 +12,10 @@
 //   torque about the solid's origin at the start of the step (a free solid's centre of mass), in world axes: R holds
 //   the arm from that origin to the rate point itself, so the force acts where the liquid touches the solid and not at
 //   the solid's centre. A point stores the lowest-index solid that has a coefficient other than 0 (a solid at slip
-//   length +infinity is read by no rate point), so the other solid gets nothing from that point. Each cell block adds
+//   length +infinity is read by no rate point), so the other solid gets nothing from that point. A fixed or driven
+//   solid of slip length +infinity stores no R at the stretch points of the pieces it blocks either
+//   (FindBlockingSolidOfPiece takes finite slip lengths only), so its report holds no viscous normal push: a free-slip
+//   driven box pushing into liquid reports none, though the stretch rate at its face is not 0. Each cell block adds
 //   its own points in ascending order into one partial for each solid, and math::TreeSum adds the partials in block
 //   order. Example: a plate of area A over liquid of viscosity mu at the linear profile of speed U over the height H,
 //   moving at U along +x: the push on the plate is -dt mu A U / H along +x, and the turning push is the arm of the

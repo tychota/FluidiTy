@@ -69,7 +69,8 @@ checked. Quick leaves it out. The message of the commit being made is checked be
 --only <step> runs that step at any speed; a step that quick leaves out runs in full when named.
 
 The exit code (EXIT_* below):
-  0  commit or full speed, and no check failed. Only this code satisfies the commit rule. A step can still read
+  0  commit, gpu or full speed, and no check failed. At commit or full speed only, this code satisfies the commit
+     rule; gpu runs only the cuda step and is not the commit gate. A step can still read
      `NOT RUN message (uncommitted changes)` under 0: that message step is the hook's job, and `--only message` fails.
   1  a check failed (FAIL), a step named by --only could not run, or git could not be read.
   3  quick speed, and every check that ran read PASS. This is not the commit gate: the last line printed is

@@ -63,7 +63,7 @@ namespace fluidity::viscosity {
 // The kept search directions of the outer loop, and as many kept responses: 32 cell vectors each.
 inline constexpr int kKeptDirectionCount = 32;
 
-// Doubles of one sealed gas blob: 70 (design 06 section 6, A24).
+// Doubles of one sealed gas blob: 70 (design 06 section 6).
 inline constexpr int kSealedGasBlobVectors = 70;
 
 // Where each blob vector sits among the kSealedGasBlobVectors of ViscosityArrays::sealed_gas_blob_vectors: six single
@@ -78,10 +78,10 @@ inline constexpr int kFirstBlobKeptDirectionVector = 6;
 inline constexpr int kFirstBlobKeptResponseVector = kFirstBlobKeptDirectionVector + kKeptDirectionCount;
 static_assert(kFirstBlobKeptResponseVector + kKeptDirectionCount == kSealedGasBlobVectors);
 
-// Doubles of one material face: 6 vectors (A26).
+// Doubles of one material face: 6 vectors.
 inline constexpr int kMaterialFaceVectors = 6;
 
-// Doubles of one free solid's vectors: 5 vectors of 6 (A27).
+// Doubles of one free solid's vectors: 5 vectors of 6.
 inline constexpr int kFreeSolidVectors = 5 * 6;
 
 // Where the inner velocity solve keeps its vectors among the kMaterialFaceVectors of ViscosityArrays::
@@ -104,17 +104,17 @@ inline constexpr int kFreeSolidOperatorOutputVector = 3;
 // of the rate points that store it.
 inline constexpr int kFreeSolidBaseMomentumVector = 4;
 
-// Doubles of one free solid's 6 x 6 block, and of its factor (A27).
+// Doubles of one free solid's 6 x 6 block, and of its factor.
 inline constexpr int kFreeSolidBlockLength = 36;
 
 // Doubles of one free solid's motion: V (3, m/s) then Omega (3, rad/s).
 inline constexpr int kFreeSolidMotionValues = 6;
 
-// Doubles beside every rate point for the solid it reads: the six coefficients R (A60). With the 4-byte solid index
+// Doubles beside every rate point for the solid it reads: the six coefficients R. With the 4-byte solid index
 // they are the 52 bytes beside a rate point.
 inline constexpr int kSolidPointValues = 6;
 
-// Doubles of the push on one solid: force and torque, 6 numbers (A60). 48 bytes.
+// Doubles of the push on one solid: force and torque, 6 numbers. 48 bytes.
 inline constexpr int kPushValues = 6;
 
 // The limits every viscosity buffer is built for.

@@ -2144,6 +2144,9 @@ FLUIDITY_CPU_AND_GPU inline GivenNormalVelocity FindGivenNormalVelocity(
     const pressure::FacePieceGeometry& piece = inputs.geometry.face_pieces[face.value];
     const double piece_area = grid::ComputeFaceArea(inputs.tables, face);
     const double blocked_area = piece_area - piece.open_area;
+    // Any blocked area above 0 counts, not only one above kSolidPlaneTolerance of the area as the stretch terms ask:
+    // pressure writes solid_volume_rate as (area - open area) x the solid's normal velocity from the same open area,
+    // so the ratio below is that velocity up to rounding even for a blocked area of a few ulp.
     if (!(blocked_area > 0.0)) {
       continue;
     }

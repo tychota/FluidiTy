@@ -171,12 +171,11 @@ std::expected<void, ViscosityFailure> ComputeVelocityDiagonal(ViscosityBuffers& 
 //   is the passes of ComputeMomentumFromVelocityOnValues. The mixed units of the entries make "largest momentum entry"
 //   a number without one meaning: the tolerance is read the same on every unknown.
 // Requires: `buffers`, `momentum` and `velocity` are on one processor, the CPU or the GPU, and the rate points were
-//   built (BuildRatePoints) for the grid `momentum` is bound to. On the GPU the material face and free solid arrays are
-//   null (the GPU rate points hold neither). The buffers' face_inertia holds the inertia the rate points were built
-//   with (see ComputeMomentumFromVelocity), and face_inertia, velocity_diagonal, error, scaled_error, direction and
-//   operator_output are bound to that grid too. `velocity` and `momentum` are two arrays of the same grid and neither
-//   is one of those six arrays (the buffers' momentum, base_momentum and candidate_velocity are allowed). The four
-//   material face and free solid arrays are null where the rate points hold none of the kind (BuildRatePoints'
+//   built (BuildRatePoints) for the grid `momentum` is bound to. The buffers' face_inertia holds the inertia the rate
+//   points were built with (see ComputeMomentumFromVelocity), and face_inertia, velocity_diagonal, error, scaled_error,
+//   direction and operator_output are bound to that grid too. `velocity` and `momentum` are two arrays of the same grid
+//   and neither is one of those six arrays (the buffers' momentum, base_momentum and candidate_velocity are allowed).
+//   The four material face and free solid arrays are null where the rate points hold none of the kind (BuildRatePoints'
 //   material_faces, free_solids), else at least one value for each near face and six for each free solid (the first
 //   values are read and written; the joint solve's arrays hold room for the limits of the run), on the CPU; the two
 //   momentum arrays are not their velocity arrays, and none of the four is one of the buffers' material_face_vectors,
