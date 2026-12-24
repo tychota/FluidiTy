@@ -20,8 +20,8 @@
 //                                    sqrt(step duration x weight) x rate_from_solids, as the power lost adds them
 //   partial                          the six numbers one cell block adds for one solid
 // Owns:    kPushValuesOfSolid, kNoPointFound, ComputePointRateWithKnownPart, ApplySolidPushPartialsOfBlock,
-//          ComputeSolidPushValue, kPassPushPoint, kPassPushValue, ApplyPushBlockAt, ApplyPushValueAt,
-//          FindPushFailureOfKey
+//          ComputeSolidPushValue, kPassPushSolid, kPassPushPoint, kPassPushValue, FindPointOfUnheldSolid,
+//          ApplyPushBlockAt, ApplyPushValueAt, FindPushFailureOfKey
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::Sqrt and math::IsFinite (base/scalar_math.h),
 //          math::TreeSumOf (base/tree_sum.h), ViscosityPassCall, ComputeScaledPointRate, FindPointSolidInputs
 //          (viscosity/viscosity_pass_steps.h), ViscosityFailure (viscosity/viscosity_error.h), kNoFailureKey,
@@ -121,14 +121,28 @@ FLUIDITY_CPU_AND_GPU inline double ComputeSolidPushValue(
   return 0.0 - total;
 }
 
-// The pass numbers of the push's failure keys: a rate point that is not finite comes before a push value that is not,
-// as the CPU's blocks come before its values. The item of the first is the point, the item of the second is the solid
-// times kPushValuesOfSolid plus the value.
+// The pass numbers of the push's failure keys: a stored solid that the caller's array does not hold comes first (the
+// CPU checks the span before any sum), then a rate point that is not finite, then a push value that is not, as the
+// CPU's blocks come before its values. The item of the first two is the point, the item of the last is the solid times
+// kPushValuesOfSolid plus the value.
+inline constexpr std::uint32_t kPassPushSolid = 0;
 inline constexpr std::uint32_t kPassPushPoint = 1;
 inline constexpr std::uint32_t kPassPushValue = 2;
 
+// The first point of cell block `block` whose stored solid is at or above call.push_solid_count, else kNoPointFound.
+FLUIDITY_CPU_AND_GPU inline std::uint32_t FindPointOfUnheldSolid(const ViscosityPassCall& call, std::uint32_t block) {
+  for (std::uint32_t point = call.first_point_of_block[block]; point < call.first_point_of_block[block + 1]; ++point) {
+    const std::int32_t solid = call.solid_index_of_point[point];
+    if (solid >= 0 && solid >= call.push_solid_count) {
+      return point;
+    }
+  }
+  return kNoPointFound;
+}
+
 // Zeroes the partials of cell block `block` (call.solid_stride x kPushValuesOfSolid numbers) and adds its points into
-// them (ApplySolidPushPartialsOfBlock). Gives the failure key of the first point whose rate is not finite, else
+// them (ApplySolidPushPartialsOfBlock). Gives the failure key of the first point whose stored solid is not below
+// call.push_solid_count (nothing is written then), else of the first point whose rate is not finite, else
 // kNoFailureKey. The block's own partials are the only numbers written.
 //
 // Requires: as ApplySolidPushPartialsOfBlock, with `block_partials` at ((block x call.solid_stride) x
@@ -136,6 +150,10 @@ inline constexpr std::uint32_t kPassPushValue = 2;
 //   of the partials array; call.solid_stride is the stride of that array.
 FLUIDITY_CPU_AND_GPU inline std::uint64_t
 ApplyPushBlockAt(const ViscosityPassCall& call, std::uint32_t block, double* block_partials) {
+  const std::uint32_t point_of_unheld_solid = FindPointOfUnheldSolid(call, block);
+  if (point_of_unheld_solid != kNoPointFound) {
+    return ToViscosityFailureKey(kPassPushSolid, point_of_unheld_solid, 0, 1);
+  }
   const std::uint64_t block_length = std::uint64_t{call.solid_stride} * kPushValuesOfSolid;
   for (std::uint64_t value = 0; value < block_length; ++value) {
     block_partials[value] = 0.0;
@@ -166,7 +184,8 @@ ApplyPushValueAt(const ViscosityPassCall& call, const double* partials, double* 
   return ToViscosityFailureKey(kPassPushValue, thread, 0, 1);
 }
 
-// The failure of the item whose key is `failure_key`: kNotFinite at the cell of a point whose rate is not finite
+// The failure of the item whose key is `failure_key`: kBadInput for a point whose stored solid the caller's array does
+// not hold, kNotFinite at the cell of a point whose rate is not finite
 // (magnitude the rate), or kNotFinite with the push value as its magnitude, or kInternalFault when the key names no
 // such item or its value is finite.
 //
@@ -175,6 +194,14 @@ FLUIDITY_CPU_AND_GPU inline ViscosityFailure
 FindPushFailureOfKey(const ViscosityPassCall& call, const double* partials, std::uint64_t failure_key) {
   const auto pass = static_cast<std::uint32_t>(failure_key >> 56U);
   const std::uint64_t item = failure_key & (kFailureKeyItemLimit - 1);
+  if (pass == kPassPushSolid && item < call.point_count) {
+    const std::int32_t solid = call.solid_index_of_point[item];
+    if (solid >= 0 && solid >= call.push_solid_count) {
+      ViscosityFailure bad_input;
+      bad_input.error = ViscosityError::kBadInput;
+      return bad_input;
+    }
+  }
   if (pass == kPassPushPoint && item < call.point_count) {
     const auto point = static_cast<std::uint32_t>(item);
     const double rate = ComputePointRateWithKnownPart(call, point);

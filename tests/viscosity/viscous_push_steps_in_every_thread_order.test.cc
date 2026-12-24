@@ -52,6 +52,9 @@ using testing::RatePointFixture;
 // The threads of a replay: the GPU's own number (0), and 7, so that each thread takes several items.
 constexpr std::size_t kSmallThreadCount = 7;
 
+// The push array holds every solid of the scene.
+constexpr std::size_t kAllSolids = std::numeric_limits<std::size_t>::max();
+
 // The push or its failure.
 struct PushResult {
   std::optional<ViscosityFailure> failure;
@@ -92,10 +95,14 @@ std::optional<pressure::HeldFaceValues<double>> BuildVelocity(const RatePointFix
   return velocity;
 }
 
-PushResult
-ComputeOnCpu(RatePointFixture& fixture, const grid::FaceValues<double>& velocity, const SceneRecords& records) {
+PushResult ComputeOnCpu(
+    RatePointFixture& fixture,
+    const grid::FaceValues<double>& velocity,
+    const SceneRecords& records,
+    std::size_t held_solid_count = kAllSolids
+) {
   PushResult result;
-  std::vector<ViscousPushOnSolid> push(fixture.scene->solids.size());
+  std::vector<ViscousPushOnSolid> push(std::min(held_solid_count, fixture.scene->solids.size()));
   const std::expected<void, ViscosityFailure> found = ComputeViscousPushOnSolidsOnValues(
       fixture.buffers(),
       velocity,
@@ -120,7 +127,8 @@ PushResult ComputeOnReplay(
     RatePointFixture& fixture,
     const grid::FaceValues<double>& velocity,
     const SceneRecords& records,
-    grid::ReplayLaunch launch
+    grid::ReplayLaunch launch,
+    std::size_t held_solid_count = kAllSolids
 ) {
   PushResult result;
   const ViscosityBuffers& buffers = fixture.buffers();
@@ -142,6 +150,7 @@ PushResult ComputeOnReplay(
   call.block_count = arrays.cell_viscosity.block_count();
   call.solid_stride = static_cast<std::uint32_t>(buffers.settings().max_solids);
   const auto solid_count = static_cast<std::uint32_t>(fixture.scene->solids.size());
+  call.push_solid_count = static_cast<std::int32_t>(std::min<std::size_t>(held_solid_count, solid_count));
   std::vector<double> partials(std::size_t{call.block_count} * call.solid_stride * kPushValuesOfSolid, -1.0);
   std::vector<double> push_values(std::size_t{solid_count} * kPushValuesOfSolid, -1.0);
 
@@ -226,6 +235,43 @@ TEST(ViscousPushStepsInEveryThreadOrder, NanVelocity_GivesTheCpuFailureWhateverT
       EXPECT_EQ(replayed.failure->error, cpu.failure->error);
       EXPECT_EQ(replayed.failure->cell_index.value, cpu.failure->cell_index.value);
       EXPECT_EQ(ToWord(replayed.failure->magnitude), ToWord(cpu.failure->magnitude));
+    }
+  }
+}
+
+// An array that does not hold the solid a rate point stores: kBadInput, before any number, whatever the launch order
+// and the rate that a later point has (the first launch checks the span first, as the CPU does).
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousPushStepsInEveryThreadOrder, ArrayWithoutTheStoredSolid_IsBadInputWhateverTheOrder) {
+  const std::unique_ptr<RatePointFixture> fixture = BuildCoupledTerms();
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value());
+  const SceneRecords records = FindRecordsOf(*fixture);
+  // A velocity that is not finite: without the span check the failure would be kNotFinite.
+  std::optional<pressure::HeldFaceValues<double>> velocity =
+      BuildVelocity(*fixture, std::numeric_limits<double>::quiet_NaN());
+  ASSERT_TRUE(velocity.has_value());
+  const ViscosityArrays& arrays = fixture->buffers().arrays();
+  std::int32_t largest_stored_solid = -1;
+  for (std::int32_t point = 0; point < fixture->buffers().rate_point_count(); ++point) {
+    largest_stored_solid = std::max(largest_stored_solid, arrays.solid_index_of_point.data()[point]);
+  }
+  ASSERT_GE(largest_stored_solid, 1);
+  const auto held_solid_count = static_cast<std::size_t>(largest_stored_solid);
+  const PushResult cpu = ComputeOnCpu(*fixture, velocity->values, records, held_solid_count);
+  ASSERT_TRUE(cpu.failure.has_value());
+  EXPECT_EQ(cpu.failure->error, ViscosityError::kBadInput);
+  for (const grid::LaunchOrder order : grid::kLaunchOrders) {
+    for (const std::size_t thread_count : {std::size_t{0}, kSmallThreadCount}) {
+      const PushResult replayed = ComputeOnReplay(
+          *fixture,
+          velocity->values,
+          records,
+          {.order = order, .thread_count = thread_count},
+          held_solid_count
+      );
+      ASSERT_TRUE(replayed.failure.has_value());
+      EXPECT_EQ(replayed.failure->error, ViscosityError::kBadInput);
     }
   }
 }

@@ -206,8 +206,9 @@ std::expected<void, ViscosityFailure> ComputeViscousPushOnSolidsOnValues(
   if (!IsBoundToRatePoints(velocity, arrays)) {
     return std::unexpected(BuildFailure(ViscosityError::kWrongGridVersion));
   }
-  // The stored solids are host memory only on the CPU; on the GPU the rate point build has checked them against
-  // settings().max_solids, and `push_on_solids` must hold every solid (the caller's solid count).
+  // The stored solids are host memory only on the CPU, so the host checks them against the span here. On the GPU the
+  // rate point build has checked them against settings().max_solids, and the first launch makes the same check against
+  // the span (ApplyPushBlockAt, kPassPushSolid) before it writes a number: the failure is the same kBadInput.
   if (buffers.run_on() == RunOn::kCpu && IsStoredSolidOutOfRange(buffers, push_on_solids.size())) {
     return std::unexpected(BuildFailure(ViscosityError::kBadInput));
   }
@@ -217,6 +218,7 @@ std::expected<void, ViscosityFailure> ComputeViscousPushOnSolidsOnValues(
   ViscosityPassCall call = BuildPushCall(buffers, velocity.data(), material_face_velocity, free_solid_motion);
   const auto solid_stride = static_cast<std::uint32_t>(buffers.settings().max_solids);
   call.solid_stride = solid_stride;
+  call.push_solid_count = static_cast<std::int32_t>(push_on_solids.size());
 #if defined(FLUIDITY_HAS_GPU)
   if (buffers.run_on() == RunOn::kGpu) {
     return ComputePushOnGpu(buffers, call, push_on_solids);

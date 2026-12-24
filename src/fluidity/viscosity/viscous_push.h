@@ -93,8 +93,9 @@ std::expected<void, ViscosityFailure> ComputeViscousPushOnSolids(
 // On the GPU (`buffers` and `velocity` on the GPU, GPU code compiled in): one launch gives each cell block's partials
 // and one the six numbers of each solid, with the same sums in the same order, the same bits and the same failures as
 // the CPU; the record spans are GPU memory and `push_on_solids` is CPU memory, written by one copy after the launches
-// when nothing failed. The rate point build has checked each stored solid against settings().max_solids, and the
-// caller's `push_on_solids` holds every solid (the CPU's check of the stored solids against its size is not made).
+// when nothing failed. The rate point build has checked each stored solid against settings().max_solids, and the first
+// launch checks each against the size of `push_on_solids` as the CPU does (a stored solid it does not hold is kBadInput
+// before any number is written); the stored solids are GPU memory, so the host cannot make that check itself.
 // Requires: as ComputeViscousPushOnSolids; `push_on_solids` does not overlap a record span.
 std::expected<void, ViscosityFailure> ComputeViscousPushOnSolidsOnValues(
     ViscosityBuffers& buffers,

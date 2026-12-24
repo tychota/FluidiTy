@@ -228,6 +228,9 @@ struct ViscosityPassCall {
   // free solid s in block b are at ((b x solid_stride) + s) x 6. Null when the call has no free solid.
   double* solid_partials = nullptr;
   std::uint32_t solid_stride = 0;  // Solids that one block's partials have room for: the buffers' max_solids.
+  // Solids the caller's push array holds, for the push only: a rate point that stores a solid at or above it fails the
+  // push (kBadInput), checked before any sum.
+  std::int32_t push_solid_count = 0;
   double* block_power = nullptr;  // Written by ApplyPowerPartialAt: block_count entries.
   double step_duration = 0.0;  // s, above 0.
   std::uint32_t point_count = 0;
