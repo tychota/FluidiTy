@@ -1,0 +1,24 @@
+src/fluidity/viscosity/testing/viscosity_main_comparison_cases.h
+  s_3c9d154010e85d::t_ac0d245e5f2ea5 1-121
+  s_3c9d154010e85d::t_34f2a92b49fb58 122-124
+tests/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_0c47c9a7726402 567-578
+tests/viscosity/viscosity_main_comparison.test.cc
+  s_3c9d154010e85d::t_24f204a69a7bab 1-518
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c5009cfaac2b4832ad2c1434257d2dcf9f632f81",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
