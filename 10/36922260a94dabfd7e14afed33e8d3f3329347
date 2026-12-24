@@ -1,0 +1,19 @@
+tests/viscosity/analytic_scenes.test.cc
+  s_3c9d154010e85d::t_c6ad0bdf2192c9 807-810,1313-1315
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1036922260a94dabfd7e14afed33e8d3f3329347",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "unknown"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
