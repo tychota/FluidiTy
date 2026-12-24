@@ -1,0 +1,21 @@
+src/fluidity/viscosity/solve_viscosity_and_pressure_loop.h
+  s_3c9d154010e85d::t_96e8961a4be0e2 201,203
+tests/viscosity/solve_viscosity_and_pressure_steps_in_every_thread_order.test.cc
+  s_3c9d154010e85d::t_ed5fb1e42619fc 36,38,256-346,354
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "50af9032d788f446595f17583c2e1a9ea58764dc",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
