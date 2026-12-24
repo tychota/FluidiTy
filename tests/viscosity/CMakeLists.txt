@@ -302,6 +302,26 @@ fluidity_add_test(
   fluidity_viscosity_test_support
 )
 
+# Known-open physics (docs/known-open-physics.md): the disabled test runs as an entry of its own and must fail. The
+# passing tests of the same program guard the scene build, since a scene that failed to build would also make this
+# entry fail.
+if(BUILD_TESTING)
+  add_test(
+    NAME AnalyticScenes.SticksToSolids_SizeChangeChannelKeepsTheLinearProfile_KnownOpen
+    COMMAND
+      analytic_scenes_functional_test
+      --gtest_filter=AnalyticScenes.DISABLED_SticksToSolids_SizeChangeChannelKeepsTheLinearProfile_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    AnalyticScenes.SticksToSolids_SizeChangeChannelKeepsTheLinearProfile_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;viscosity;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
+endif()
+
 fluidity_add_test(
   joint_solve_coupled_functional_test
   SOURCES

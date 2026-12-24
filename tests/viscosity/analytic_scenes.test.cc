@@ -698,6 +698,20 @@ TEST(AnalyticScenes, SticksToSolids_SameSizeChannelKeepsTheLinearProfile) {
   EXPECT_LT(cost.seconds, 5.0);
 }
 
+// The same channel across a size change keeps u = z to 1e-10 m/s. Known open (docs/known-open-physics.md): the solve
+// leaves 1.3e-2 m/s of error on the X faces beside the size change, whatever the stop rules (109 outer iterations, 1249
+// inner at the defaults; the same at inner stop 1e-14 and volume error rate 1e-12). The ctest entry of this disabled
+// test expects it to fail.
+TEST(AnalyticScenes, DISABLED_SticksToSolids_SizeChangeChannelKeepsTheLinearProfile_KnownOpen) {
+  ViscositySettings settings;
+  settings.velocity_solve.tolerance = 1e-12;
+  StepsCost cost;
+  const std::optional<double> error = ComputeStickingError(SceneLayout::kSizeChange, settings, cost);
+  ASSERT_TRUE(error.has_value());
+  std::cout << "  largest |u - z| " << *error << " m/s (limit 1e-10)\n";
+  EXPECT_LT(*error, 1e-10);
+}
+
 // ---- Rate points by range ----
 
 // The rate points built range by range, each range of 4 blocks into its own buffers, are those of the whole grid in
