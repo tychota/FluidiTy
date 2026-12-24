@@ -455,10 +455,11 @@ constexpr std::size_t kPlateSolidEntry = 4;
 // The area (m2) that a flat solid of the channel pushes through: `length_x` m along x, `width_y` m across, over cells
 // `cell_width` m wide next to it. Each XZ edge point between two cells next to the solid pushes it with weight x rate x
 // its coefficient, which is the stress over one cell width of the solid for each of those edge points; there are
-// `length_x / cell_width - 1` of them. The two edge points at the x ends are not counted: in the runs below the domain
-// box (the sticking end walls) reports no push along x, and the plate and the base report the push of the edge points
-// between the ends only. So the area is `width_y x (length_x - cell_width)`. The same-size cases below find the
-// Couette stress to 4e-7 relative at this area.
+// `length_x / cell_width - 1` of them. The edge points on the two corner edges, where the solid meets the sticking end
+// walls, push neither the plate nor the base: rule (a) takes the lower solid index on a tie, so they store the domain
+// box (solid 0), whose stick there is along z (its coefficient along x is 0), and their share along x goes to no
+// solid. So the area is `width_y x (length_x - cell_width)`. The same-size cases below find the Couette stress to 4e-7
+// relative at this area.
 double ComputePushArea(double length_x, double width_y, double cell_width) {
   return width_y * (length_x - cell_width);
 }
