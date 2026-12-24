@@ -26,7 +26,8 @@
 // Words:
 //   near material face   a face piece of a blocking material set near liquid; its velocity is an unknown of the solve
 //   free solid           a solid whose motion the liquid's pressure and drag decide, as pressure's FreeSolidPush says
-// Owns:    kNoBlockingFace, ViscousMaterialFace, FreeSolidForViscousSolve, ViscousPushOnSolid
+// Owns:    kNoBlockingFace, ViscousMaterialFace, FreeSolidForViscousSolve, ViscousPushOnSolid, MaterialFaceWords,
+//          FindFacePlaceOfMaterialFace, FindMassOfMaterialFace
 // Uses:    Vec3 (base/vec3.h), Mat3 (base/mat3.h), FacePlaceIndex, kNoIndex (grid/grid_ids.h)
 // Used by: BuildRatePoints (viscosity/rate_points.h), the joint solve of velocity and pressure, and the tests of the
 //          viscosity module
@@ -34,10 +35,12 @@
 
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
+#include "fluidity/base/cpu_and_gpu.h"
 #include "fluidity/base/mat3.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
@@ -90,6 +93,33 @@ struct ViscousPushOnSolid {
   Vec3 push{};  // N s.
   Vec3 turning_push{};  // N m s.
 };
+
+// 16 bytes of the material face entry (A26): the record of one material face that the later stages fill. Plain
+// words, so that the array has its 16 bytes before the stage that gives them names.
+//
+// BuildRatePoints writes each entry from the material face of RatePointInputs::material_faces at the same index:
+// first_word holds the face place in its low 32 bits and the material set in its high 32 bits, second_word the bits of
+// the face mass (kg) as a double. The face pass reads the mass there (FindMassOfMaterialFace).
+struct MaterialFaceWords {
+  std::uint64_t first_word = 0;
+  std::uint64_t second_word = 0;
+};
+static_assert(sizeof(MaterialFaceWords) == 16, "the estimate counts 16 bytes for a material face record");
+
+// The face place of the material face whose words are `first_word`: its low 32 bits.
+FLUIDITY_CPU_AND_GPU inline std::uint32_t FindFacePlaceOfMaterialFace(std::uint64_t first_word) {
+  return static_cast<std::uint32_t>(first_word & 0xFFFFFFFFU);
+}
+
+// The face mass (kg) of the material face whose second word is `second_word`: the same 64 bits read as a double. The
+// GPU reads them with the CUDA intrinsic, the CPU with std::bit_cast; both give the same double.
+FLUIDITY_CPU_AND_GPU inline double FindMassOfMaterialFace(std::uint64_t second_word) {
+#if defined(__CUDA_ARCH__)
+  return __longlong_as_double(static_cast<long long>(second_word));
+#else
+  return std::bit_cast<double>(second_word);
+#endif
+}
 
 static_assert(sizeof(ViscousMaterialFace) == 48, "the CPU and the GPU read one layout of ViscousMaterialFace");
 static_assert(offsetof(ViscousMaterialFace, face_piece_index) == 0, "one layout of ViscousMaterialFace");

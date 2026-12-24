@@ -28,6 +28,8 @@ static_assert(offsetof(FreeSolidForViscousSolve, mass) == 0, "one layout of Free
 static_assert(offsetof(FreeSolidForViscousSolve, inertia_at_start) == 8, "one layout of FreeSolidForViscousSolve");
 static_assert(offsetof(FreeSolidForViscousSolve, origin_at_start) == 80, "one layout of FreeSolidForViscousSolve");
 static_assert(offsetof(FreeSolidForViscousSolve, solid_entry) == 104, "one layout of FreeSolidForViscousSolve");
+static_assert(sizeof(MaterialFaceWords) == 16, "one layout of MaterialFaceWords on both processors");
+static_assert(offsetof(MaterialFaceWords, second_word) == 8, "one layout of MaterialFaceWords");
 static_assert(sizeof(ViscousPushOnSolid) == 48, "one layout of ViscousPushOnSolid on both processors");
 static_assert(offsetof(ViscousPushOnSolid, push) == 0, "one layout of ViscousPushOnSolid");
 static_assert(offsetof(ViscousPushOnSolid, turning_push) == 24, "one layout of ViscousPushOnSolid");
@@ -36,6 +38,7 @@ static_assert(offsetof(ViscousPushOnSolid, turning_push) == 24, "one layout of V
 __global__ void ComputeWithEverySharedSolidField(
     const ViscousMaterialFace* faces,
     const FreeSolidForViscousSolve* solids,
+    const MaterialFaceWords* words,
     ViscousPushOnSolid* pushes,
     double* total
 ) {
@@ -45,6 +48,8 @@ __global__ void ComputeWithEverySharedSolidField(
   *total = static_cast<double>(face.face_piece_index.value) + static_cast<double>(face.material_set) + face.face_mass
       + face.velocity_before_pressure + (has_blocking_face ? 1.0 : 0.0) + solid.mass + solid.inertia_at_start.xx
       + solid.origin_at_start.x + static_cast<double>(solid.solid_entry);
+  *total += FindMassOfMaterialFace(words[0].second_word)
+      + static_cast<double>(FindFacePlaceOfMaterialFace(words[0].first_word));
   pushes[0].push = Vec3{.x = face.face_mass, .y = 0.0, .z = 0.0};
   pushes[0].turning_push = solid.origin_at_start;
 }

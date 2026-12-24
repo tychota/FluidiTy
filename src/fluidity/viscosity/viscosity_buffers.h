@@ -17,7 +17,7 @@
 //   piece            the bytes of one array inside a RunMemory (base/run_memory.h)
 //   memory estimate  the list of entries of a module: every array it will allocate
 //   failure key      the number whose smallest value names the first failure of a GPU call
-// Owns:    ViscosityBufferSettings, ComputeViscosityBufferBytes, ViscosityBuffers, ViscosityArrays, MaterialFaceWords,
+// Owns:    ViscosityBufferSettings, ComputeViscosityBufferBytes, ViscosityBuffers, ViscosityArrays,
 // BuildViscosityBuffers, kKeptDirectionCount,
 //          kSealedGasBlobVectors, the kBlob...Vector positions, kMaterialFaceVectors, kFreeSolidVectors, the
 //          kMaterial...Vector and kFreeSolid...Vector positions of the inner solve, kFreeSolidBlockLength,
@@ -150,18 +150,6 @@ struct ViscosityBufferSettings {
 // Requires: nothing. Settings that BuildViscosityBuffers rejects as kBadInput have no estimate, so the bytes are 0.
 // Fails: never.
 std::uint64_t ComputeViscosityBufferBytes(const ViscosityBufferSettings& settings);
-
-// 16 bytes of the material face entry (A26): the record of one material face that the later stages fill. Plain
-// words, so that the array has its 16 bytes before the stage that gives them names.
-//
-// BuildRatePoints writes each entry from the material face of RatePointInputs::material_faces at the same index:
-// first_word holds the face place in its low 32 bits and the material set in its high 32 bits, second_word the bits of
-// the face mass (kg) as a double (std::bit_cast). The face pass reads the mass there.
-struct MaterialFaceWords {
-  std::uint64_t first_word = 0;
-  std::uint64_t second_word = 0;
-};
-static_assert(sizeof(MaterialFaceWords) == 16, "the estimate counts 16 bytes for a material face record");
 
 // The arrays of the viscosity buffers, one per entry of the memory estimate and in its order. Sizes are fixed when
 // the buffers are built. Every array lives on the buffers' processor except push_on_solids_cpu.

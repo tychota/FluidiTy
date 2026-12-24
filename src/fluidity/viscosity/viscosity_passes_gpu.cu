@@ -54,6 +54,30 @@ __global__ void ApplyFaceMomentumOfFaces(const ViscosityPassCall call, Viscosity
   }
 }
 
+// The partials of the free solids' rows: one thread for each (cell block, free solid) pair writes its six numbers.
+__global__ void ApplySolidPartialsOfPairs(const ViscosityPassCall call) {
+  const GridStride stride = ComputeGridStride();
+  const std::uint64_t pair_count = std::uint64_t{call.block_count} * call.free_solid_count;
+  for (std::size_t item = stride.first_item; item < pair_count; item += stride.item_step) {
+    const auto block = static_cast<std::uint32_t>(item / call.free_solid_count);
+    const auto free_solid = static_cast<std::uint32_t>(item % call.free_solid_count);
+    ApplySolidPartialAt(call, block, free_solid);
+  }
+}
+
+// The record pass: one thread for each near face and each row of each free solid writes its momentum and offers the key
+// of one that is not finite.
+__global__ void
+ApplyRecordMomentumOfRecords(const ViscosityPassCall call, std::uint32_t thread_count, ViscosityStatusRecord* record) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < thread_count; item += stride.item_step) {
+    const auto thread = static_cast<std::uint32_t>(item);
+    if (!ApplyRecordMomentumAt(call, thread)) {
+      atomicMin(ToAtomicUint64(&record->failure_key), ComputeRecordMomentumFailureKey(call, thread));
+    }
+  }
+}
+
 // The power partials: one thread for each cell block writes the running sum of its points' powers.
 __global__ void ApplyPowerPartialsOfBlocks(const ViscosityPassCall call) {
   const GridStride stride = ComputeGridStride();
@@ -89,6 +113,28 @@ RunOnCallStatus ApplyFaceMomentumOnGpu(const ViscosityPassCall& call, ViscosityS
   );
 }
 
+RunOnCallStatus ApplySolidPartialsOnGpu(const ViscosityPassCall& call) {
+  const std::uint64_t pair_count = std::uint64_t{call.block_count} * call.free_solid_count;
+  if (pair_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(ApplySolidPartialsOfPairs, ComputeLaunchSize(pair_count), call);
+}
+
+RunOnCallStatus ApplyRecordMomentumOnGpu(const ViscosityPassCall& call, ViscosityStatusRecord* record) {
+  const std::uint32_t thread_count = call.material_face_count + (6U * call.free_solid_count);
+  if (thread_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      ApplyRecordMomentumOfRecords,
+      ComputeLaunchSize(thread_count),
+      call,
+      thread_count,
+      record
+  );
+}
+
 RunOnCallStatus ApplyPowerPartialsOnGpu(const ViscosityPassCall& call) {
   if (call.block_count == 0) {
     return RunOnCallStatus::kDone;
@@ -102,9 +148,11 @@ WritePassFailureOnGpu(const ViscosityPassCall& call, std::uint64_t failure_key, 
 }
 
 RunOnCallStatus ReadViscosityPassStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 4> errors = {
+  const std::array<cudaError_t, 6> errors = {
       ApplyLargerStack(ApplyPointRatesOfPoints, largest_bytes),
       ApplyLargerStack(ApplyFaceMomentumOfFaces, largest_bytes),
+      ApplyLargerStack(ApplySolidPartialsOfPairs, largest_bytes),
+      ApplyLargerStack(ApplyRecordMomentumOfRecords, largest_bytes),
       ApplyLargerStack(ApplyPowerPartialsOfBlocks, largest_bytes),
       ApplyLargerStack(WriteFailureOfKey, largest_bytes),
   };

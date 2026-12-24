@@ -39,7 +39,8 @@
 //   given face    a face with face inertia 0: it is not solved, and its diagonal, error and direction are 0
 // Owns:    ComputeDiagonalOfFace, ComputeScaledErrorOfFace, ComputeDotOfBlock, DotPartialOfBlock, ComputeDot,
 //          ComputeNextDirectionOfFace, SolidPointCoefficients, ComputeFreeSolidBlockEntry, ComputeIsBlockSymmetric,
-//          ComputeFreeSolidFactor, ApplyFreeSolidFactor, ComputeMaterialFaceDot, ComputeFreeSolidDot
+//          ComputeFreeSolidFactor, ApplyFreeSolidFactor, ComputeMaterialFaceDot, ComputeFreeSolidDot,
+//          FreeSolidFactorResult, ComputeFreeSolidFactorOfOperator
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::TreeSumOf (base/tree_sum.h), math::IsFinite and
 //          math::Sqrt (base/scalar_math.h), RatePointUse
 //          (viscosity/deformation_rate.h), kFacePlacesPerBlock (grid/grid_ids.h)
@@ -241,6 +242,63 @@ FLUIDITY_CPU_AND_GPU inline int ComputeFreeSolidFactor(const double* block, doub
     }
   }
   return -1;
+}
+
+// What ComputeFreeSolidFactorOfOperator found: detail kFactorDone (-1) when the factor was written, kFactorBadMass
+// (0) when the mass block is not symmetric positive definite (magnitude 0), kFactorNotFinite (1) when an entry of the
+// operator's block, or the pivot with no positive value, is not a usable number (magnitude that number).
+inline constexpr int kFactorDone = -1;
+inline constexpr int kFactorBadMass = 0;
+inline constexpr int kFactorNotFinite = 1;
+struct FreeSolidFactorResult {
+  int detail = kFactorDone;
+  double magnitude = 0;
+};
+
+// Computes the factor (Cholesky, L L^T) of the whole 6 x 6 block of one free solid of the operator into `factor`: its
+// mass block `mass_block` plus, over the rate points that store `solid_entry`, the stored R times R (each entry by
+// ComputeFreeSolidBlockEntry, the upper triangle by matrix row then mirrored). The mass block is checked first,
+// symmetric to the bit and positive definite (a factor of it exists). This is the one place the factor is made: the CPU
+// solve and the GPU step both call it.
+//
+// Returns: detail kFactorDone, or the first failure in that order (see FreeSolidFactorResult).
+// Requires: `mass_block` holds 36 numbers; `factor` holds 36 numbers and does not overlap them; `points` as the block
+//   entry needs. Writes `factor` (unspecified values after a failure).
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
+// clang-tidy: the mass block and the factor are different arrays that the call sites name.
+FLUIDITY_CPU_AND_GPU inline FreeSolidFactorResult ComputeFreeSolidFactorOfOperator(
+    const SolidPointCoefficients& points,
+    std::int32_t solid_entry,
+    const double* mass_block,
+    double* factor
+) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  FreeSolidFactorResult result;
+  double failed_pivot = 0.0;
+  if (!ComputeIsBlockSymmetric(mass_block) || ComputeFreeSolidFactor(mass_block, factor, &failed_pivot) >= 0) {
+    result.detail = kFactorBadMass;
+    return result;
+  }
+  double block[36] = {};  // NOLINT(modernize-avoid-c-arrays): the steps take a pointer.
+  for (int matrix_row = 0; matrix_row < 6; ++matrix_row) {
+    for (int column = matrix_row; column < 6; ++column) {
+      const double entry =
+          ComputeFreeSolidBlockEntry(points, solid_entry, mass_block[(6 * matrix_row) + column], matrix_row, column);
+      if (!math::IsFinite(entry)) {
+        result.detail = kFactorNotFinite;
+        result.magnitude = entry;
+        return result;
+      }
+      block[(6 * matrix_row) + column] = entry;
+      block[(6 * column) + matrix_row] = entry;
+    }
+  }
+  if (ComputeFreeSolidFactor(block, factor, &failed_pivot) >= 0) {
+    result.detail = kFactorNotFinite;
+    result.magnitude = failed_pivot;
+    return result;
+  }
+  return result;
 }
 
 // Computes the scaled error of one free solid: the error times the inverse of the whole 6 x 6 block, by the two

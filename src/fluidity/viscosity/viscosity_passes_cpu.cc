@@ -1,5 +1,4 @@
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -23,6 +22,7 @@
 #include "fluidity/viscosity/rate_points_gpu.h"
 #include "fluidity/viscosity/viscosity_passes_gpu.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 #endif
 
 namespace fluidity::viscosity {
@@ -53,6 +53,12 @@ BuildPassCall(ViscosityBuffers& buffers, const double* velocity, double* momentu
   call.free_solid_blocks = arrays.free_solid_blocks.data();
   call.free_solid_entries = arrays.free_solid_entries.data();
   call.free_solid_count = static_cast<std::uint32_t>(buffers.free_solid_count());
+  call.material_face_words = arrays.material_face_words.data();
+  call.material_face_count = static_cast<std::uint32_t>(buffers.material_face_count());
+  call.material_face_momentum = records.material_face_momentum;
+  call.free_solid_momentum = records.free_solid_momentum;
+  call.solid_partials = arrays.solid_push_partials.data();
+  call.solid_stride = buffers.settings().max_solids;
   call.point_rate = arrays.point_rate.data();
   call.momentum = momentum;
   call.block_power = arrays.power_partials.data();
@@ -210,7 +216,12 @@ ViscosityFailure FindFailureOfLaunches(const ViscosityPassCall& call, ViscosityA
 // For this file only: the point pass, and the face pass when `is_face_pass_wanted`, on the GPU, then the failure the
 // launches found. The status record is reset first; both passes run before the one read of the record, because the
 // smallest key is a rate when a rate failed, as on the CPU, where the face pass does not run after a failed rate.
-ViscosityFailure ApplyPassesOnGpu(ViscosityBuffers& buffers, const ViscosityPassCall& call, bool is_face_pass_wanted) {
+ViscosityFailure ApplyPassesOnGpu(
+    ViscosityBuffers& buffers,
+    const ViscosityPassCall& call,
+    bool is_face_pass_wanted,
+    bool are_records_wanted
+) {
   ViscosityArrays& arrays = buffers.arrays();
   ViscosityStatusRecord* record = arrays.status_record.data();
   if (const RunOnCallStatus reset = ResetRatePointStatusOnGpu(record); reset != RunOnCallStatus::kDone) {
@@ -224,20 +235,33 @@ ViscosityFailure ApplyPassesOnGpu(ViscosityBuffers& buffers, const ViscosityPass
       return ToGpuFailure(launched);
     }
   }
+  if (are_records_wanted) {
+    if (const RunOnCallStatus launched = ApplySolidPartialsOnGpu(call); launched != RunOnCallStatus::kDone) {
+      return ToGpuFailure(launched);
+    }
+    if (const RunOnCallStatus launched = ApplyRecordMomentumOnGpu(call, record); launched != RunOnCallStatus::kDone) {
+      return ToGpuFailure(launched);
+    }
+  }
   return FindFailureOfLaunches(call, arrays);
 }
 
 #endif  // defined(FLUIDITY_HAS_GPU)
 
-// The passes on the processor of the buffers: the point pass, and the face pass when `is_face_pass_wanted`. Gives the
-// failure of the first item that is not finite, else kNone.
+// The passes on the processor of the buffers: the point pass, and the face pass when `is_face_pass_wanted`; on the GPU
+// also the momentum of the near faces and the free solids when `are_records_wanted` (the CPU runs those after this
+// call, in ComputeMomentumFromVelocityOnValues). Gives the failure of the first item that is not finite, else kNone.
 // The GPU branch resets the buffers' status record, so the buffers are not const.
-ViscosityFailure
-// NOLINTNEXTLINE(misc-const-correctness)
-ApplyPasses([[maybe_unused]] ViscosityBuffers& buffers, const ViscosityPassCall& call, bool is_face_pass_wanted) {
+ViscosityFailure ApplyPasses(
+    // NOLINTNEXTLINE(misc-const-correctness)
+    [[maybe_unused]] ViscosityBuffers& buffers,
+    const ViscosityPassCall& call,
+    bool is_face_pass_wanted,
+    [[maybe_unused]] bool are_records_wanted
+) {
 #if defined(FLUIDITY_HAS_GPU)
   if (buffers.run_on() == RunOn::kGpu) {
-    return ApplyPassesOnGpu(buffers, call, is_face_pass_wanted);
+    return ApplyPassesOnGpu(buffers, call, is_face_pass_wanted, are_records_wanted);
   }
 #endif
   ViscosityFailure problem = ApplyPointRatesOnCpu(call);
@@ -287,7 +311,7 @@ std::expected<void, ViscosityFailure> ComputeScaledPointRates(
       .free_solid_motion = free_solid_motion == nullptr ? nullptr : free_solid_motion->data(),
   };
   const ViscosityPassCall call = BuildPassCall(buffers, velocity.data(), nullptr, records);
-  problem = ApplyPasses(buffers, call, false);
+  problem = ApplyPasses(buffers, call, false, false);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
@@ -296,34 +320,15 @@ std::expected<void, ViscosityFailure> ComputeScaledPointRates(
 
 namespace {
 
-// The face pass of the material faces (step 3 of ComputeMomentumFromVelocity): ComputeMomentumOfFace with the face's
-// mass over the uses of its unknown in the list by face, in rate point order, one running sum. Gives the failure of the
-// first momentum that is not finite (the smallest ComputeMaterialFaceMomentumFailureKey: the lowest face index), else
-// none.
-ViscosityFailure ApplyMaterialFaceMomentum(
-    const ViscosityBuffers& buffers,
-    const ViscosityPassCall& call,
-    double* material_face_momentum
-) {
-  const ViscosityArrays& arrays = buffers.arrays();
-  for (std::int32_t face = 0; face < buffers.material_face_count(); ++face) {
-    const MaterialFaceWords& words = arrays.material_face_words.data()[static_cast<std::size_t>(face)];
-    const auto face_mass = std::bit_cast<double>(words.second_word);
-    const std::uint32_t unknown = call.face_place_count + static_cast<std::uint32_t>(face);
-    const std::uint32_t first_use = call.first_use_of_face[unknown];
-    const std::uint32_t use_count = call.first_use_of_face[unknown + 1] - first_use;
-    const double momentum = ComputeMomentumOfFace(
-        face_mass,
-        call.material_face_velocity[face],
-        call.point_uses + first_use,
-        use_count,
-        call.point_rate
-    );
-    material_face_momentum[face] = momentum;
-    if (!math::IsFinite(momentum)) {
+// The face pass of the material faces (step 3 of ComputeMomentumFromVelocity): ApplyMaterialFaceMomentumAt for each
+// near face in index order, into call.material_face_momentum. Gives the failure of the first momentum that is not
+// finite (the smallest ComputeMaterialFaceMomentumFailureKey: the lowest face index), else none.
+ViscosityFailure ApplyMaterialFaceMomentum(const ViscosityPassCall& call) {
+  for (std::uint32_t face = 0; face < call.material_face_count; ++face) {
+    if (!ApplyMaterialFaceMomentumAt(call, face)) {
       ViscosityFailure failure = BuildFailure(ViscosityError::kNotFinite);
-      failure.face_piece_index = {.value = static_cast<std::uint32_t>(words.first_word & 0xFFFFFFFFU)};
-      failure.magnitude = momentum;
+      failure.face_piece_index = {.value = FindFacePlaceOfMaterialFace(call.material_face_words[face].first_word)};
+      failure.magnitude = call.material_face_momentum[face];
       return failure;
     }
   }
@@ -407,14 +412,20 @@ std::expected<void, ViscosityFailure> ComputeMomentumFromVelocityOnValues(
   const RecordValues records = {
       .material_face_velocity = material_face_velocity.empty() ? nullptr : material_face_velocity.data(),
       .free_solid_motion = free_solid_motion.empty() ? nullptr : free_solid_motion.data(),
+      .material_face_momentum = material_face_momentum.empty() ? nullptr : material_face_momentum.data(),
+      .free_solid_momentum = free_solid_momentum.empty() ? nullptr : free_solid_momentum.data(),
   };
   const ViscosityPassCall call = BuildPassCall(buffers, velocity.data(), momentum.data(), records);
-  problem = ApplyPasses(buffers, call, true);
+  const bool has_records = !material_face_momentum.empty() || !free_solid_momentum.empty();
+  problem = ApplyPasses(buffers, call, true, has_records);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
   }
+  if (buffers.run_on() == RunOn::kGpu) {
+    return {};
+  }
   if (!material_face_momentum.empty()) {
-    problem = ApplyMaterialFaceMomentum(buffers, call, material_face_momentum.data());
+    problem = ApplyMaterialFaceMomentum(call);
     if (problem.error != ViscosityError::kNone) {
       return std::unexpected(problem);
     }

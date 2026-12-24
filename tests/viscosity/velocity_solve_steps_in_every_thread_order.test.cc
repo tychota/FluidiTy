@@ -18,13 +18,17 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
+#include "fluidity/base/run_on.h"
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
@@ -128,11 +132,13 @@ struct ReplayResult {
 ReplayResult BuildReplayResult(Scene& scene, const VelocitySolveSettings& settings, grid::ReplayLaunch launch) {
   ApplyZeroVelocity(scene);
   ReplayResult result;
+  const InnerSolveRecords no_records;
   const InnerSolveState state = BuildInnerSolveState(
       scene.fixture->buffers(),
       scene.momentum->values,
       scene.velocity->values,
       settings,
+      no_records,
       &result.control
   );
   ReplayInnerLaunches launches(state, launch);
@@ -235,6 +241,177 @@ TEST(VelocitySolveStepsInEveryThreadOrder, MomentumOfNaNAtTwoFaces_IsTheFailureO
     EXPECT_EQ(replay.control.status.failure.error, cpu.error().error);
     EXPECT_EQ(replay.control.status.failure.face_piece_index.value, cpu.error().face_piece_index.value)
         << "order " << static_cast<int>(launch.order) << ", threads " << launch.thread_count;
+  }
+}
+
+// The coupled scene: one near face, one free plate, a pseudo-random momentum at each unknown of the three kinds.
+struct CoupledSceneRun {
+  std::unique_ptr<RatePointFixture> fixture;
+  std::unique_ptr<pressure::HeldFaceValues<double>> momentum;
+  std::unique_ptr<pressure::HeldFaceValues<double>> velocity;
+  Buffer<double> material_momentum;
+  Buffer<double> material_velocity;
+  Buffer<double> solid_momentum;
+  Buffer<double> solid_motion;
+};
+
+std::unique_ptr<CoupledSceneRun> BuildCoupledSceneRun() {
+  auto run = std::make_unique<CoupledSceneRun>();
+  run->fixture = testing::BuildRatePointFixture(testing::CoupledTermsSceneSettings{});
+  if (run->fixture == nullptr || !testing::ApplyRatePointsAndWorkArrays(*run->fixture).has_value()) {
+    ADD_FAILURE() << "the coupled scene did not build";
+    return nullptr;
+  }
+  const grid::StaggeredGrid& staggered_grid = run->fixture->staggered_grid();
+  run->momentum = pressure::BuildHeldFaceValuesOnHeap<double>(staggered_grid, 0.0);
+  run->velocity = pressure::BuildHeldFaceValuesOnHeap<double>(staggered_grid, 0.0);
+  std::expected<Buffer<double>, BufferError> material_momentum = BuildBuffer<double>(RunOn::kCpu, 1);
+  std::expected<Buffer<double>, BufferError> material_velocity = BuildBuffer<double>(RunOn::kCpu, 1);
+  std::expected<Buffer<double>, BufferError> solid_momentum = BuildBuffer<double>(RunOn::kCpu, 6);
+  std::expected<Buffer<double>, BufferError> solid_motion = BuildBuffer<double>(RunOn::kCpu, 6);
+  if (run->momentum == nullptr || run->velocity == nullptr || !material_momentum.has_value()
+      || !material_velocity.has_value() || !solid_momentum.has_value() || !solid_motion.has_value()) {
+    ADD_FAILURE() << "the arrays did not build";
+    return nullptr;
+  }
+  run->material_momentum = std::move(*material_momentum);
+  run->material_velocity = std::move(*material_velocity);
+  run->solid_momentum = std::move(*solid_momentum);
+  run->solid_motion = std::move(*solid_motion);
+  const std::size_t place_count = ComputeFacePlaceCount(*run->fixture);
+  for (std::size_t place = 0; place < place_count; ++place) {
+    if (run->fixture->buffers().arrays().face_inertia.data()[place] > 0.0) {
+      const auto hash = static_cast<std::uint32_t>((place + 1) * 2654435761U);
+      run->momentum->values.data()[place] = ((static_cast<double>(hash % 1000U) / 1000.0) - 0.5) * 2.0;
+    }
+  }
+  run->material_momentum.data()[0] = 0.7;
+  for (int value = 0; value < 6; ++value) {
+    run->solid_momentum.data()[value] = 0.3 * (static_cast<double>(value) - 2.5);
+  }
+  return run;
+}
+
+void ApplyZeroUnknowns(CoupledSceneRun& run) {
+  for (std::size_t place = 0; place < ComputeFacePlaceCount(*run.fixture); ++place) {
+    run.velocity->values.data()[place] = 0.0;
+  }
+  run.material_velocity.data()[0] = 0.0;
+  for (int value = 0; value < 6; ++value) {
+    run.solid_motion.data()[value] = 0.0;
+  }
+}
+
+TEST(VelocitySolveStepsInEveryThreadOrder, CoupledSceneAccepted_MatchesTheCpuSolveInEveryUnknown) {
+  const std::unique_ptr<CoupledSceneRun> run = BuildCoupledSceneRun();
+  ASSERT_NE(run, nullptr);
+  const VelocitySolveSettings settings;
+  ApplyZeroUnknowns(*run);
+  const std::expected<VelocitySolveReport, ViscosityFailure> cpu = SolveVelocity(
+      run->fixture->buffers(),
+      settings,
+      run->momentum->values,
+      &run->material_momentum,
+      &run->solid_momentum,
+      run->velocity->values,
+      &run->material_velocity,
+      &run->solid_motion
+  );
+  ASSERT_TRUE(cpu.has_value());
+  EXPECT_GT(cpu->iteration_count, 0);
+  const std::size_t place_count = ComputeFacePlaceCount(*run->fixture);
+  std::vector<double> cpu_velocity(run->velocity->values.data(), run->velocity->values.data() + place_count);
+  const double cpu_material_velocity = run->material_velocity.data()[0];
+  std::array<double, 6> cpu_motion = {};
+  std::copy_n(run->solid_motion.data(), 6, cpu_motion.begin());
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    ApplyZeroUnknowns(*run);
+    InnerSolveControl control;
+    const InnerSolveRecords records = {
+        .material_face_momentum = run->material_momentum.data(),
+        .material_face_velocity = run->material_velocity.data(),
+        .free_solid_momentum = run->solid_momentum.data(),
+        .free_solid_motion = run->solid_motion.data(),
+    };
+    const InnerSolveState state = BuildInnerSolveState(
+        run->fixture->buffers(),
+        run->momentum->values,
+        run->velocity->values,
+        settings,
+        records,
+        &control
+    );
+    ReplayInnerLaunches launches(state, launch);
+    ASSERT_EQ(ApplyInnerSolveLaunches(launches, state), RunOnCallStatus::kDone);
+    EXPECT_EQ(control.is_failed, 0U) << "kind " << static_cast<int>(control.status.failure.error);
+    EXPECT_EQ(control.velocity_iteration_count, cpu->iteration_count);
+    EXPECT_EQ(
+        std::bit_cast<std::uint64_t>(control.largest_momentum_error),
+        std::bit_cast<std::uint64_t>(cpu->largest_momentum_error)
+    );
+    for (std::size_t place = 0; place < place_count; ++place) {
+      ASSERT_EQ(
+          std::bit_cast<std::uint64_t>(run->velocity->values.data()[place]),
+          std::bit_cast<std::uint64_t>(cpu_velocity[place])
+      ) << "face place "
+        << place << ", order " << static_cast<int>(launch.order) << ", threads " << launch.thread_count;
+    }
+    EXPECT_EQ(
+        std::bit_cast<std::uint64_t>(run->material_velocity.data()[0]),
+        std::bit_cast<std::uint64_t>(cpu_material_velocity)
+    );
+    for (std::size_t value = 0; value < 6; ++value) {
+      EXPECT_EQ(
+          std::bit_cast<std::uint64_t>(run->solid_motion.data()[value]),
+          std::bit_cast<std::uint64_t>(cpu_motion[value])
+      ) << "motion value "
+        << value << ", order " << static_cast<int>(launch.order) << ", threads " << launch.thread_count;
+    }
+  }
+}
+
+TEST(VelocitySolveStepsInEveryThreadOrder, CoupledSceneWithNaNSolidMomentum_IsTheFirstFailureOfTheCpuSolve) {
+  const std::unique_ptr<CoupledSceneRun> run = BuildCoupledSceneRun();
+  ASSERT_NE(run, nullptr);
+  run->solid_momentum.data()[3] = std::numeric_limits<double>::quiet_NaN();
+  run->solid_momentum.data()[5] = std::numeric_limits<double>::quiet_NaN();
+  const VelocitySolveSettings settings;
+  ApplyZeroUnknowns(*run);
+  const std::expected<VelocitySolveReport, ViscosityFailure> cpu = SolveVelocity(
+      run->fixture->buffers(),
+      settings,
+      run->momentum->values,
+      &run->material_momentum,
+      &run->solid_momentum,
+      run->velocity->values,
+      &run->material_velocity,
+      &run->solid_motion
+  );
+  ASSERT_FALSE(cpu.has_value());
+  EXPECT_EQ(cpu.error().error, ViscosityError::kNotFinite);
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    ApplyZeroUnknowns(*run);
+    InnerSolveControl control;
+    const InnerSolveRecords records = {
+        .material_face_momentum = run->material_momentum.data(),
+        .material_face_velocity = run->material_velocity.data(),
+        .free_solid_momentum = run->solid_momentum.data(),
+        .free_solid_motion = run->solid_motion.data(),
+    };
+    const InnerSolveState state = BuildInnerSolveState(
+        run->fixture->buffers(),
+        run->momentum->values,
+        run->velocity->values,
+        settings,
+        records,
+        &control
+    );
+    ReplayInnerLaunches launches(state, launch);
+    ASSERT_EQ(ApplyInnerSolveLaunches(launches, state), RunOnCallStatus::kDone);
+    EXPECT_EQ(control.is_failed, 1U);
+    EXPECT_EQ(control.status.failure.error, cpu.error().error);
+    EXPECT_TRUE(std::isnan(control.status.failure.magnitude));
+    EXPECT_EQ(control.status.failure.face_piece_index.value, cpu.error().face_piece_index.value);
   }
 }
 

@@ -23,7 +23,7 @@
 //   constants of the module's GPU files for the stack it reserves once at setup.
 //
 // Owns:    kViscosityPassStackBytes, ReadViscosityPassStackOnGpu, ApplyPointRatesOnGpu, ApplyFaceMomentumOnGpu,
-//          ApplyPowerPartialsOnGpu, WritePassFailureOnGpu
+//          ApplySolidPartialsOnGpu, ApplyRecordMomentumOnGpu, ApplyPowerPartialsOnGpu, WritePassFailureOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), ViscosityPassCall (viscosity/viscosity_pass_steps.h),
 //          ViscosityStatusRecord (viscosity/viscosity_status_record.h)
 // Used by: viscosity/viscosity_passes_cpu.cc, the GPU test of the passes, and viscosity/viscosity_passes_gpu.cu, which
@@ -62,6 +62,15 @@ RunOnCallStatus ApplyPointRatesOnGpu(const ViscosityPassCall& call, ViscositySta
 // momentum is not finite. Needs point_rate written. Launches nothing for a count of 0. Fails and Requires as
 // ApplyPointRatesOnGpu.
 RunOnCallStatus ApplyFaceMomentumOnGpu(const ViscosityPassCall& call, ViscosityStatusRecord* record);
+
+// Writes the six partials of every (cell block, free solid) pair into call.solid_partials (ApplySolidPartialAt). Needs
+// point_rate written. Launches nothing when the call has no free solid. Fails as ApplyPointRatesOnGpu.
+RunOnCallStatus ApplySolidPartialsOnGpu(const ViscosityPassCall& call);
+
+// Writes the momentum of every near face and of the six rows of every free solid (ApplyRecordMomentumAt), and offers
+// the key of one that is not finite to `record`. Needs point_rate and, for the free solids, the partials written.
+// Launches nothing when the call has neither. Fails and Requires as ApplyPointRatesOnGpu.
+RunOnCallStatus ApplyRecordMomentumOnGpu(const ViscosityPassCall& call, ViscosityStatusRecord* record);
 
 // Writes block_power for cell blocks 0 to call.block_count - 1: the power partial of each block. Launches nothing for
 // a count of 0. Fails as ApplyPointRatesOnGpu.

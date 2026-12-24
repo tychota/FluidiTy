@@ -1468,7 +1468,15 @@ JointState BuildJointState(
 ) {
   ViscosityArrays& arrays = buffers.arrays();
   JointState state;
-  state.inner = BuildInnerSolveState(buffers, arrays.momentum, arrays.candidate_velocity, settings, control);
+  const bool has_near_faces = buffers.material_face_count() != 0;
+  const bool has_free_solids = buffers.free_solid_count() != 0;
+  const InnerSolveRecords records = {
+      .material_face_momentum = has_near_faces ? arrays.material_face_momentum.data() : nullptr,
+      .material_face_velocity = has_near_faces ? arrays.material_face_velocity.data() : nullptr,
+      .free_solid_momentum = has_free_solids ? arrays.free_solid_momentum.data() : nullptr,
+      .free_solid_motion = has_free_solids ? arrays.free_solid_motion.data() : nullptr,
+  };
+  state.inner = BuildInnerSolveState(buffers, arrays.momentum, arrays.candidate_velocity, settings, records, control);
   state.velocity_before_pressure = equations.velocity_before_pressure->data();
   state.base_momentum = arrays.base_momentum.data();
   state.momentum = arrays.momentum.data();

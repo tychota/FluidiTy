@@ -26,6 +26,7 @@
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/viscosity/failure_mapping.h"
 #include "fluidity/viscosity/velocity_solve_gpu.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 #endif
 
 namespace fluidity::viscosity {
@@ -374,12 +375,6 @@ std::expected<void, ViscosityFailure> ApplyFactorOfFreeSolid(ViscosityBuffers& b
   ViscosityArrays& arrays = buffers.arrays();
   const double* mass_block = arrays.free_solid_blocks.data() + (std::size_t{free_solid} * kFreeSolidBlockLength);
   double* factor = arrays.free_solid_factors.data() + (std::size_t{free_solid} * kFreeSolidBlockLength);
-  double failed_pivot = 0.0;
-  if (!ComputeIsBlockSymmetric(mass_block) || ComputeFreeSolidFactor(mass_block, factor, &failed_pivot) >= 0) {
-    return std::unexpected(
-        ViscosityFailure{.error = ViscosityError::kBadInput, .magnitude = static_cast<double>(free_solid)}
-    );
-  }
   const SolidPointCoefficients points = {
       .solid_index_of_point = arrays.solid_index_of_point.data(),
       .coefficients = arrays.solid_point_coefficients.data(),
@@ -387,22 +382,14 @@ std::expected<void, ViscosityFailure> ApplyFactorOfFreeSolid(ViscosityBuffers& b
       .block_count = arrays.cell_viscosity.block_count(),
   };
   const std::int32_t solid_entry = arrays.free_solid_entries.data()[free_solid];
-  std::array<double, kFreeSolidBlockLength> block{};
-  for (int matrix_row = 0; matrix_row < 6; ++matrix_row) {
-    for (int column = matrix_row; column < 6; ++column) {
-      const double entry =
-          ComputeFreeSolidBlockEntry(points, solid_entry, mass_block[(6 * matrix_row) + column], matrix_row, column);
-      if (!math::IsFinite(entry)) {
-        return std::unexpected(BuildNotFiniteFailure(entry));
-      }
-      const int upper_position = (6 * matrix_row) + column;
-      const int lower_position = (6 * column) + matrix_row;
-      block[static_cast<std::size_t>(upper_position)] = entry;
-      block[static_cast<std::size_t>(lower_position)] = entry;
-    }
+  const FreeSolidFactorResult made = ComputeFreeSolidFactorOfOperator(points, solid_entry, mass_block, factor);
+  if (made.detail == kFactorBadMass) {
+    return std::unexpected(
+        ViscosityFailure{.error = ViscosityError::kBadInput, .magnitude = static_cast<double>(free_solid)}
+    );
   }
-  if (ComputeFreeSolidFactor(block.data(), factor, &failed_pivot) >= 0) {
-    return std::unexpected(BuildNotFiniteFailure(failed_pivot));
+  if (made.detail == kFactorNotFinite) {
+    return std::unexpected(BuildNotFiniteFailure(made.magnitude));
   }
   return {};
 }
@@ -757,10 +744,22 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveWithOperator(
 
 #if defined(FLUIDITY_HAS_GPU)
 
+// The caller's record arrays as plain pointers (null for an array the caller gave none).
+InnerSolveRecords ToInnerSolveRecords(const RecordArrays& records) {
+  return {
+      .material_face_momentum =
+          records.material_face_momentum == nullptr ? nullptr : records.material_face_momentum->data(),
+      .material_face_velocity =
+          records.material_face_velocity == nullptr ? nullptr : records.material_face_velocity->data(),
+      .free_solid_momentum = records.free_solid_momentum == nullptr ? nullptr : records.free_solid_momentum->data(),
+      .free_solid_motion = records.free_solid_motion == nullptr ? nullptr : records.free_solid_motion->data(),
+  };
+}
+
 // The solve of SolveVelocity on the GPU: checks the call as the CPU does (every array on the GPU), writes the control
 // record its start, starts the launches of ApplyInnerSolveLaunches, and reads the control record once, which waits for
 // the GPU. A failure the GPU found is the record's failure; else the report is the record's counts. The solve handles
-// the face unknowns alone: the rate points of GPU buffers hold no near material face and no free solid.
+// the near material faces and free solids of the rate points as the CPU does; its arrays are the caller's `records`.
 std::expected<VelocitySolveReport, ViscosityFailure> SolveOnGpu(
     ViscosityBuffers& buffers,
     const VelocitySolveSettings& settings,
@@ -779,8 +778,14 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveOnGpu(
   if (!start_written.has_value()) {
     return std::unexpected(ToViscosityFailure(start_written.error(), sizeof(InnerSolveControl)));
   }
-  const InnerSolveState state =
-      BuildInnerSolveState(buffers, momentum, velocity, settings, arrays.solve_control.data());
+  const InnerSolveState state = BuildInnerSolveState(
+      buffers,
+      momentum,
+      velocity,
+      settings,
+      ToInnerSolveRecords(records),
+      arrays.solve_control.data()
+  );
   GpuInnerSolveLaunches launches;
   launches.state = &state;
   const RunOnCallStatus launched = ApplyInnerSolveLaunches(launches, state);
@@ -931,13 +936,33 @@ InnerSolveState BuildInnerSolveState(
     const grid::FaceValues<double>& momentum,
     grid::FaceValues<double>& velocity,
     const VelocitySolveSettings& settings,
+    const InnerSolveRecords& records,
     InnerSolveControl* control
 ) {
   ViscosityArrays& arrays = buffers.arrays();
+  const RecordArrays no_records;
+  SolveArrays solve = BuildSolveArrays(buffers, momentum, velocity, no_records);
+  solve.material_momentum = records.material_face_momentum;
+  solve.material_velocity = records.material_face_velocity;
+  solve.solid_momentum = records.free_solid_momentum;
+  solve.solid_motion = records.free_solid_motion;
+  const RecordValues direction_records = {
+      .material_face_velocity = solve.material_direction,
+      .free_solid_motion = solve.solid_direction,
+      .material_face_momentum = solve.material_operator_output,
+      .free_solid_momentum = solve.solid_operator_output,
+  };
+  const RecordValues velocity_records = {
+      .material_face_velocity = solve.material_velocity,
+      .free_solid_motion = solve.solid_motion,
+      .material_face_momentum = solve.material_operator_output,
+      .free_solid_momentum = solve.solid_operator_output,
+  };
   InnerSolveState state;
   state.control = control;
-  state.direction_call = BuildPassCall(buffers, arrays.direction.data(), arrays.operator_output.data());
-  state.velocity_call = BuildPassCall(buffers, velocity.data(), arrays.operator_output.data());
+  state.direction_call =
+      BuildPassCall(buffers, arrays.direction.data(), arrays.operator_output.data(), direction_records);
+  state.velocity_call = BuildPassCall(buffers, velocity.data(), arrays.operator_output.data(), velocity_records);
   state.momentum = momentum.data();
   state.velocity = velocity.data();
   state.diagonal = arrays.velocity_diagonal.data();
@@ -946,10 +971,36 @@ InnerSolveState BuildInnerSolveState(
   state.direction = arrays.direction.data();
   state.operator_output = arrays.operator_output.data();
   state.partials = arrays.power_partials.data();
-  state.block_count = arrays.cell_viscosity.block_count();
-  state.face_place_count = state.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  state.block_count = solve.block_count;
+  state.face_place_count = solve.face_place_count;
   state.max_iterations = settings.max_iterations;
   state.tolerance = settings.tolerance;
+  state.material_words = arrays.material_face_words.data();
+  state.material_momentum = solve.material_momentum;
+  state.material_velocity = solve.material_velocity;
+  state.material_diagonal = solve.material_diagonal;
+  state.material_error = solve.material_error;
+  state.material_scaled_error = solve.material_scaled_error;
+  state.material_direction = solve.material_direction;
+  state.material_operator_output = solve.material_operator_output;
+  state.material_face_count = solve.material_face_count;
+  state.solid_momentum = solve.solid_momentum;
+  state.solid_motion = solve.solid_motion;
+  state.solid_blocks = arrays.free_solid_blocks.data();
+  state.solid_entries = arrays.free_solid_entries.data();
+  state.solid_points = {
+      .solid_index_of_point = arrays.solid_index_of_point.data(),
+      .coefficients = arrays.solid_point_coefficients.data(),
+      .first_point_of_block = arrays.first_point_of_block.data(),
+      .block_count = solve.block_count,
+  };
+  state.solid_factor = arrays.free_solid_factors.data();
+  state.solid_error = solve.solid_error;
+  state.solid_scaled_error = solve.solid_scaled_error;
+  state.solid_direction = solve.solid_direction;
+  state.solid_operator_output = solve.solid_operator_output;
+  state.free_solid_count = solve.free_solid_count;
+  state.is_factor_wanted = buffers.are_free_solid_factors_current() ? 0U : 1U;
   return state;
 }
 

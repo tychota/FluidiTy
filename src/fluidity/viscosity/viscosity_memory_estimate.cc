@@ -23,6 +23,7 @@
 #if defined(FLUIDITY_HAS_GPU)
 #include "fluidity/base/run_on_call.h"
 #include "fluidity/viscosity/viscosity_stack_gpu.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 #endif
 
 namespace fluidity::viscosity {

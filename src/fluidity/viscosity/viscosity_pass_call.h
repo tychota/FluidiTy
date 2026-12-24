@@ -22,10 +22,13 @@
 
 namespace fluidity::viscosity {
 
-// The material face and free solid values a call is given: null both when the rate points hold none.
+// The material face and free solid values a call is given, and the momentum it writes for them: null when the rate
+// points hold none, and the two momentum arrays null for a call that writes none (the power lost).
 struct RecordValues {
   const double* material_face_velocity = nullptr;
   const double* free_solid_motion = nullptr;
+  double* material_face_momentum = nullptr;
+  double* free_solid_momentum = nullptr;
 };
 
 // The call of the passes over the arrays of `buffers` and the caller's `velocity` and `momentum` (null for the power
