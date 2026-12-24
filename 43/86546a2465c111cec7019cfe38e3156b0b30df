@@ -1,0 +1,21 @@
+src/fluidity/viscosity/rate_point_steps.h
+  s_3c9d154010e85d::t_055bec19e99569 79-81,1362-1364,1367-1487,1570-1572,1587,1617-1619,1643,1664-1672,1745
+src/fluidity/viscosity/rate_points.stretch.test.cc
+  s_3c9d154010e85d::t_9eac937d810d5a 466-540
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4386546a2465c111cec7019cfe38e3156b0b30df",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
