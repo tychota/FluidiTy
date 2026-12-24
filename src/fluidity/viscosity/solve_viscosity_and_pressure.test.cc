@@ -19,6 +19,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/pressure/flow_imbalance.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_equation_types.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
@@ -523,6 +524,48 @@ TEST(SolveViscosityAndPressure, TwoCallsOnEqualInputs_GiveEqualBits) {
     const auto bits = std::bit_cast<std::uint64_t>(first->solved->arrays.pressure->data()[place]);
     ASSERT_EQ(bits, std::bit_cast<std::uint64_t>(second->solved->arrays.pressure->data()[place]));
   }
+}
+
+// A sealed liquid has a leftover rate when its given flows do not add up to 0. Here the closed box's corner cell holds
+// half a cell of liquid and gains an added volume rate of 0.9 of the blob's limit (max_volume_error_rate x the blob's
+// filled volume), which the build accepts. No pressure changes the sum of a sealed blob's volume errors, which is that
+// rate. SolvePressure takes each cell's share of it by filled volume out of the error it works on, so each cell ends
+// at 0.9 of its limit, and so does the joint loop: both are accepted. A joint loop that worked on the raw error would
+// spread the rate evenly over the 64 cells: 0.9 x 63.5 / 64 of a full cell's limit in each, 1.79 times the half
+// cell's.
+TEST(SolveViscosityAndPressure, SealedBlobWithALeftoverRate_IsAcceptedAsBySolvePressure) {
+  const std::unique_ptr<JointRun> run = BuildClosedBoxRun();
+  ASSERT_NE(run, nullptr);
+  // The blob's first cell, the smallest cell place: the corner cell of the box.
+  const std::uint32_t corner_place = run->fixture->scene->equations.blobs[0].first_cell_index.value;
+  pressure::ToPressureArrays(run->fixture->pressure_buffers()).cell_geometry.data()[corner_place].filled_volume *= 0.5;
+  ASSERT_TRUE(testing::ApplyStepStart(*run->fixture, nullptr).has_value());
+  const pressure::SolveSettings pressure_settings;
+  constexpr double kLeftoverOfTheLimit = 0.9;
+  const double blob_volume = run->fixture->scene->equations.blobs[0].filled_volume;
+  const double leftover_rate = kLeftoverOfTheLimit * pressure_settings.max_volume_error_rate * blob_volume;
+  run->fixture->scene->pressure_scene->arrays.added_volume_rate.data()[corner_place] = leftover_rate;
+  ASSERT_TRUE(testing::ApplyStepStart(*run->fixture, nullptr).has_value());
+  const pressure::PressureEquations& equations = run->fixture->scene->equations;
+  ASSERT_EQ(equations.blobs.size(), 1U);
+  ASSERT_EQ(equations.blobs[0].blob_class, pressure::BlobClass::kSealed);
+  EXPECT_NEAR(equations.blobs[0].incompatible_volume_rate, leftover_rate, 1e-9 * leftover_rate);
+
+  const std::expected<pressure::SolveResult, pressure::PressureFailure> solved_pressure = pressure::SolvePressure(
+      equations,
+      pressure_settings,
+      nullptr,
+      run->solved->arrays,
+      run->fixture->pressure_buffers()
+  );
+  ASSERT_TRUE(solved_pressure.has_value()) << "pressure error " << static_cast<int>(solved_pressure.error().error);
+  const std::expected<ViscosityResult, ViscosityFailure> result = SolveRun(*run, kDefaultSettings);
+  ASSERT_TRUE(result.has_value()) << "error " << static_cast<int>(result.error().error) << " magnitude "
+                                  << result.error().magnitude << " limit " << result.error().limit;
+  std::cout << "closed box n 4, leftover rate " << leftover_rate << " m3/s: SolvePressure "
+            << solved_pressure->iteration_count << " iterations; joint " << result->pressure_iteration_count
+            << " outer, " << result->velocity_solve_count << " inner solves\n";
+  EXPECT_LE(result->flow_imbalance.max_volume_error_rate, pressure_settings.max_volume_error_rate);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

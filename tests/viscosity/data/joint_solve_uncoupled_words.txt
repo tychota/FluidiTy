@@ -4,5 +4,5 @@
 # Written by FLUIDITY_WRITE_VISCOSITY_DATA=1 and checked on every other run. Line: name digest
 linear_shear_same_size_pressure 28c31cf8df2ec325
 linear_shear_same_size_velocity dd40222f29ba2e9d
-linear_shear_size_change_pressure ac3f5cd43ad47472
-linear_shear_size_change_velocity 71ea3e29b3b61b88
+linear_shear_size_change_pressure 089b0508baac01b0
+linear_shear_size_change_velocity cdb3417d61832287

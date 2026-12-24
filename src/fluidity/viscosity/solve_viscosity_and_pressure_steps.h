@@ -4,7 +4,7 @@
 // Purpose: give the launches of viscosity/solve_viscosity_and_pressure_gpu.cu and the CPU replay test the same code for
 //   the steps of the outer loop that the CPU joint solve (viscosity/solve_viscosity_and_pressure.h) does between the
 //   pieces of pressure's module: the connection scale, the base momentum, the direction of a correction, the
-//   orthonormal pair, the step and the move of the pressure.
+//   orthonormal pair, the step and the move of the pressure, and the volume error less the share of a kSealed blob.
 //
 // Idea: as viscosity/velocity_solve_device_steps.h, whose control record these steps share: a step reads what an
 //   earlier launch wrote, a step that fails offers a failure key, and the one-thread step kSettle turns the smallest
@@ -24,8 +24,10 @@
 //          JointStageArgs, ApplyJointStageAt, ComputeCellDotOfBlock, ComputeBlobDot, ApplyBaseSolidPartialAt,
 //          ComputeBaseMomentumOfSolidValue
 // Uses:    FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::Sqrt, math::IsFinite (base/scalar_math.h), math::TreeSumOf
-//          (base/tree_sum.h), kCellPlacesPerBlock (grid/grid_ids.h), InnerSolveState, InnerSolveControl
-//          (viscosity/velocity_solve_device_steps.h), DeformationRatePoint (viscosity/deformation_rate.h)
+//          (base/tree_sum.h), kCellPlacesPerBlock (grid/grid_ids.h), CellEquation, PressureBlob
+//          (pressure/pressure_equation_types.h), ComputeErrorLessSealedShare (pressure/pressure_solve_steps.h),
+//          InnerSolveState, InnerSolveControl (viscosity/velocity_solve_device_steps.h), DeformationRatePoint
+//          (viscosity/deformation_rate.h)
 // Used by: viscosity/solve_viscosity_and_pressure_gpu.cu, viscosity/solve_viscosity_and_pressure_loop.h, and the tests
 //          of the steps
 // Read:    docs/method-paper/fluidity-method.typ <sec-viscosity-solve>
@@ -38,6 +40,8 @@
 #include "fluidity/base/scalar_math.h"
 #include "fluidity/base/tree_sum.h"
 #include "fluidity/grid/grid_ids.h"
+#include "fluidity/pressure/pressure_equation_types.h"
+#include "fluidity/pressure/pressure_solve_steps.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/velocity_solve_device_steps.h"
 #include "fluidity/viscosity/viscosity_error.h"
@@ -81,6 +85,9 @@ enum class JointStage : std::uint8_t {
   kRemoveBlobOverlap,  // A thread for each blob: the blob response and direction minus the overlap times the earlier.
   kDivideBlobsByNorm,  // A thread for each blob: the blob response and direction over the norm.
   kMoveBlobPressure,  // A thread for each blob: the blob pressure minus the step times args.output (the direction).
+  // A thread for each equation: the volume error of its cell less the cell's share of its blob's
+  // incompatible_volume_rate when the blob is kSealed (pressure's ComputeErrorLessSealedShare), in place.
+  kErrorLessSealedShare,
 };
 
 // What a launch needs beside the state. Cell arrays hold one value for each cell place. kRemoveOverlap:
@@ -107,10 +114,16 @@ struct JointState {
   const double* velocity_before_pressure = nullptr;  // m/s, the equations'.
   double* base_momentum = nullptr;  // kg m/s: holds the push of zero pressure before kBaseMomentum, the base after.
   double* momentum = nullptr;  // kg m/s: the buffers' momentum, the inner solve's right side.
-  const double* imbalance = nullptr;  // m3/s, the volume error of the candidate pressure.
+  // m3/s, the volume error of the candidate pressure, by cell place; kErrorLessSealedShare takes the share of a kSealed
+  // blob out of it.
+  double* imbalance = nullptr;
   const double* pressure_diagonal = nullptr;
   double* pressure_candidate = nullptr;  // Pa
   std::uint32_t cell_place_count = 0;
+  // The equations and the blobs of liquid (pressure's PressureEquations::blobs, by blob index), on the processor.
+  const pressure::CellEquation* cell_equations = nullptr;  // equation_count entries.
+  std::uint32_t equation_count = 0;
+  const pressure::PressureBlob* liquid_blobs = nullptr;
   // The sealed gas blobs, one entry each (the buffers' blob vectors); null with a count of 0 for a call without one.
   std::uint32_t blob_count = 0;
   double* blob_pressure = nullptr;  // Pa
@@ -500,6 +513,18 @@ ApplyJointStageAt(const JointState& state, JointStage stage, const JointStageArg
         return ToViscosityFailureKey(kPassJointBlobMove, thread, 0, 1);
       }
       state.blob_pressure[thread] = moved_pressure;
+      return kNoFailureKey;
+    }
+    case JointStage::kErrorLessSealedShare: {
+      // A sealed blob's errors sum to its incompatible_volume_rate whatever the pressure, so the loop works on the
+      // error less each cell's share of it by filled volume, as the pressure solve does: its errors then sum to 0.
+      const pressure::CellEquation& equation = state.cell_equations[thread];
+      const std::uint32_t cell_place = equation.cell_index.value;
+      state.imbalance[cell_place] = pressure::ComputeErrorLessSealedShare(
+          equation,
+          state.liquid_blobs[equation.blob_index],
+          state.imbalance[cell_place]
+      );
       return kNoFailureKey;
     }
   }

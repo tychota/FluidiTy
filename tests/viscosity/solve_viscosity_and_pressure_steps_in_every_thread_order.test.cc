@@ -39,6 +39,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/testing/thread_replay.h"
+#include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure_loop.h"
@@ -522,6 +523,34 @@ void CheckCoupledSceneMatchesTheCpu(JointRun& run, const ViscositySettings& sett
     ASSERT_TRUE(replayed.call.result.has_value()) << ToLaunchMessage(launch);
     EXPECT_EQ(replayed.call.coupling_words, cpu.coupling_words) << ToLaunchMessage(launch);
     EXPECT_EQ(replayed.read_count, replayed.call.result->pressure_iteration_count + 1) << ToLaunchMessage(launch);
+  }
+}
+
+// A closed box of 4 x 4 x 4 cells whose corner cell holds half a cell of liquid and gains an added volume rate of 0.9
+// of the sealed blob's limit: the blob's leftover rate, whose share the joint loop takes out of each cell's volume
+// error (kErrorLessSealedShare on the replay).
+TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, SealedBlobWithALeftoverRate_MatchesTheCpuCall) {
+  const std::unique_ptr<JointRun> run = BuildCoupledRun(testing::ClosedBoxSettings{.n = 4});
+  ASSERT_NE(run, nullptr);
+  const std::uint32_t corner_place = run->fixture->scene->equations.blobs[0].first_cell_index.value;
+  pressure::ToPressureArrays(run->fixture->pressure_buffers()).cell_geometry.data()[corner_place].filled_volume *= 0.5;
+  ASSERT_TRUE(testing::ApplyStepStart(*run->fixture, nullptr).has_value());
+  const pressure::SolveSettings pressure_settings;
+  const double blob_volume = run->fixture->scene->equations.blobs[0].filled_volume;
+  run->fixture->scene->pressure_scene->arrays.added_volume_rate.data()[corner_place] =
+      0.9 * pressure_settings.max_volume_error_rate * blob_volume;
+  ASSERT_TRUE(testing::ApplyStepStart(*run->fixture, nullptr).has_value());
+  ASSERT_NE(run->fixture->scene->equations.blobs[0].incompatible_volume_rate, 0.0);
+  const ViscositySettings settings;
+  const CallResult cpu = SolveOnCpu(*run, settings, kNoCancel);
+  ASSERT_TRUE(cpu.result.has_value());
+  EXPECT_GT(cpu.result->pressure_iteration_count, 0);
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    CheckSameCall(
+        SolveOnReplay(*run, settings, kNoCancel, launch, CallbackMode::kLogged).call,
+        cpu,
+        ToLaunchMessage(launch)
+    );
   }
 }
 

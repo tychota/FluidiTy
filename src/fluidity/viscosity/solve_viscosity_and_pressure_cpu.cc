@@ -24,6 +24,7 @@
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/pressure_solve.h"
+#include "fluidity/pressure/pressure_solve_steps.h"
 #include "fluidity/pressure/solve_pieces_steps.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/failure_mapping.h"
@@ -943,6 +944,24 @@ std::expected<void, ViscosityFailure> ApplyPressureCorrection(
   return {};
 }
 
+// Step 6's last part: replaces the volume error of each equation cell in `imbalance` (m3/s, by cell place) with the
+// error less the cell's share of its blob's incompatible_volume_rate when the blob is kSealed, by filled volume
+// (pressure's ComputeErrorLessSealedShare, as SolvePressure takes it out of the error it keeps). No pressure changes a
+// sealed blob's error sum, which is that rate, so without this the correction could not end. In equation order, as
+// the joint steps' kErrorLessSealedShare, whose threads write one place each.
+void ApplyErrorLessSealedShare(const pressure::PressureEquations& equations, grid::CellValues<double>& imbalance) {
+  const pressure::EquationArrays& record = *equations.arrays;
+  for (std::uint32_t equation_index = 0; equation_index < record.equation_count; ++equation_index) {
+    const pressure::CellEquation& equation = record.cell_equations[equation_index];
+    const std::uint32_t cell_place = equation.cell_index.value;
+    imbalance.data()[cell_place] = pressure::ComputeErrorLessSealedShare(
+        equation,
+        equations.blobs[equation.blob_index],
+        imbalance.data()[cell_place]
+    );
+  }
+}
+
 // What the outer loop found: the accepted check's report and the true error of the accepted velocity.
 struct OuterResult {
   pressure::FlowImbalanceReport flow_imbalance;
@@ -1001,6 +1020,9 @@ std::expected<OuterResult, ViscosityFailure> RunOuterLoop(
     if (!measured.has_value()) {
       return std::unexpected(measured.error());
     }
+    // The correction works on the volume error less each cell's share of a kSealed blob's incompatible volume rate,
+    // as the pressure solve does; the check below reads the true right side.
+    ApplyErrorLessSealedShare(*context.equations, arrays.imbalance);
     const std::expected<pressure::FlowImbalanceReport, pressure::PressureFailure> checked =
         pressure::CheckFlowImbalance(
             *context.equations,
@@ -1497,6 +1519,9 @@ JointState BuildJointState(
   state.pressure_diagonal = arrays.pressure_diagonal.data();
   state.pressure_candidate = arrays.pressure_candidate.data();
   state.cell_place_count = arrays.cell_viscosity.block_count() * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  state.cell_equations = equations.arrays->cell_equations;
+  state.equation_count = equations.arrays->equation_count;
+  state.liquid_blobs = equations.blobs.data();
   state.blob_count = equations.sealed_gas_blob_count;
   if (state.blob_count != 0) {
     std::vector<Buffer<double>>& blob_vectors = arrays.sealed_gas_blob_vectors;

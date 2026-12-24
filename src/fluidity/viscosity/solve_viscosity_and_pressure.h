@@ -191,7 +191,10 @@ struct ViscosityResult {
 //   (pressure::ComputeCoupledPush); SolveVelocity gives the candidate velocity, the w of every near face and the xi of
 //   every free solid (a given face keeps the velocity before pressure), and the w of each near face goes to the entry
 //   of the blocking face it points at; the volume error is pressure::ComputeVolumeError with the given terms included
-//   and those given w and xi (the form with CoupledVelocities); and pressure::CheckFlowImbalance accepts or not. On
+//   and those given w and xi (the form with CoupledVelocities), then, in each equation cell of a kSealed blob, less the
+//   cell's share of the blob's incompatible_volume_rate by filled volume (pressure::ComputeErrorLessSealedShare, as
+//   pressure::SolvePressure keeps its error: no pressure changes a sealed blob's error sum, so the correction works on
+//   the rest); and pressure::CheckFlowImbalance, which reads the true right side, accepts or not. On
 //   acceptance go to step 8; when the iteration is the max_pressure_iterations-th without acceptance, fail.
 //   Step 7 corrects the pressure: direction = volume error / pressure diagonal; pressure::ApplyZeroMeanToSealedBlobs on
 //     its cell entries (the blob entries are left alone: a liquid blob at a blob connection has an air end, so it is

@@ -592,6 +592,14 @@ class Runner {
           !measured.has_value()) {
         return std::unexpected(measured.error());
       }
+      // The correction works on the volume error less each cell's share of a kSealed blob's incompatible volume rate,
+      // as the pressure solve does; the check below reads the true right side.
+      const JointStageArgs no_args;
+      if (const std::expected<void, ViscosityFailure> shared =
+              Launch(JointStage::kErrorLessSealedShare, no_args, run_.state.equation_count);
+          !shared.has_value()) {
+        return std::unexpected(shared.error());
+      }
       const std::expected<pressure::FlowImbalanceReport, pressure::PressureFailure> checked =
           pressure::CheckFlowImbalance(
               run_.equations,

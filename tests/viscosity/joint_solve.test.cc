@@ -568,7 +568,9 @@ TEST(JointSolve, LinearShearSameSize_StaysAtTheProfile) {
 // The joint solve accepts sealed gas blobs and writes their pressures, and a call with no blob keeps the bytes it gave
 // before: the two linear shear cases give the digests of tests/viscosity/data/joint_solve_uncoupled_words.txt, which
 // were written when the solve took no blob. The digests are only read here, whatever FLUIDITY_WRITE_VISCOSITY_DATA is
-// (the file is rewritten only when a lift changes the rate points of the size change channel on purpose). The two cases
+// (the file is rewritten only when a change to the solve moves the bits on purpose: the size change channel's were
+// written again when the outer loop began to take each cell's share of a sealed blob's leftover rate out of its volume
+// error; that channel's leftover is round-off, and its pressure moved by 5e-13 of itself). The two cases
 // call no libm function beyond sqrt (no turn, no trigonometry), so the digests are the same on every platform.
 TEST(JointSolve, CouplingAbsent_SameBytesAsBefore) {
   const std::map<std::string, std::string> stored = ReadWordsFile();
