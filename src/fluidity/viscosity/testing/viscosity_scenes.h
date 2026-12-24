@@ -28,14 +28,15 @@
 //                  (at x 0.5 in the planar extension)
 // Owns:    SceneLayout, ShearChannelSettings, PlanarExtensionSettings, LiquidBlockInAirSettings,
 //          SyrupColumnSettings, StretchedLayerSettings, ClosedBoxSettings, CubePlacement, CubeDensities,
-//          FloatingCubeSettings, CoupledTermsSceneSettings, SpringyLayerSettings, BathLayerSettings, GasColumnSettings,
-//          HeatedPocketSettings, DraggedLayerSettings, BoxInLiquidBlockSettings, ShearedPlateSettings,
-//          InclinedShearSettings, kInclinedTiltSine, kInclinedTiltCosine, kInclinedPlateSpacing,
+//          FloatingCubeSettings, BuildDesignSettlingCubeSettings, CoupledTermsSceneSettings, SpringyLayerSettings,
+//          BathLayerSettings, GasColumnSettings, HeatedPocketSettings, DraggedLayerSettings, BoxInLiquidBlockSettings,
+//          ShearedPlateSettings, InclinedShearSettings, kInclinedTiltSine, kInclinedTiltCosine, kInclinedPlateSpacing,
 //          kInclinedMiddleBoxLength, kInclinedDomainWidthY, kInclinedMiddleBoxEntry, ComputeInclinedShearVelocity,
 //          RotatingCylinderSettings, kRotatingCylinderBoxThickness, kRotatingCylinderEntry,
-//          kRotatingCylinderFixedBoxCount, SettlingSphereSettings, kSettlingSphereEntry, FreeCubeShape,
-//          FreeSphereShape, ViscousScene, BuildViscousScene (eighteen overloads), ApplyDraggedLayerEnds,
-//          ApplyFreeSolidFlows, SnapSolidDistance, SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
+//          kRotatingCylinderFixedBoxCount, SettlingSphereSettings, BuildDesignSettlingSphereSettings,
+//          kSettlingSphereEntry, FreeCubeShape, FreeSphereShape, ViscousScene, BuildViscousScene (eighteen overloads),
+//          ApplyDraggedLayerEnds, ApplyFreeSolidFlows, SnapSolidDistance, SolidFacesProblem, SolidFacesFailure,
+//          CheckSolidFacesClosed
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, Solid, Box, ClosedSides (contact/solid_shapes.h),
 //          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
 //          PressureEquations, PressureFailure (pressure/testing/pressure_scenes.h and the pressure headers it
@@ -279,6 +280,21 @@ inline FloatingCubeSettings BuildTwoFreeBoxesSettings() {
   };
 }
 
+// The settling cube of design 06 section 7 at its size: a cube of 0.02 m and `cube_density` kg/m3 in syrup of 1400
+// kg/m3 and `viscosity` Pa s, in the closed box 0.12 x 0.12 x 0.2 m of cells of 2.5 mm (184,320 cells, the cube 8 cells
+// across), the cube in the middle with its faces on cell planes, steps of 5 ms. The GPU tests run it; a CPU test checks
+// the room of its GPU run.
+inline FloatingCubeSettings BuildDesignSettlingCubeSettings(double viscosity, double cube_density) {
+  return {
+      .domain = {.x = 0.12, .y = 0.12, .z = 0.2},
+      .w = 0.0025,
+      .cube = {.centre = {.x = 0.06, .y = 0.06, .z = 0.1}, .side = 0.02},
+      .densities = {.liquid = 1400.0, .cube = cube_density},
+      .viscosity = viscosity,
+      .dt = 0.005,
+  };
+}
+
 // A block of liquid in air with a body in its middle, for the momentum balance of rigid motion.
 //
 // Grid: `cells_across`^3 cells of `w` m over [0, cells_across w]^3. Liquid: the cube of cells [`air_layer_cells`,
@@ -440,6 +456,17 @@ struct SettlingSphereSettings {
   double gravity = 9.81;  // m/s2, along -z.
   double dt = 0.004;  // s.
 };
+
+// The settling sphere of the design test of 4 mm cells: the box of 0.2 m (50^3 cells), the sphere of radius 0.01 m
+// (2.5 cells) at the middle, 1100 kg/m3 in syrup of 1000 kg/m3 and 10 Pa s, steps of 2 ms. The GPU tests run it; a CPU
+// test checks the room of its GPU run.
+inline SettlingSphereSettings BuildDesignSettlingSphereSettings() {
+  SettlingSphereSettings settings;
+  settings.box_side = 0.2;
+  settings.cell_width = 0.004;
+  settings.dt = 0.002;
+  return settings;
+}
 
 // The eight cells of the dense reference of the coupled terms (viscosity/testing/coupled_terms_reference.h), built as
 // the builders of the rebuild see them: a grid of 2 x 2 x 2 cells of 0.1 m, the cell at (x, y, z) numbered x + 2 y + 4

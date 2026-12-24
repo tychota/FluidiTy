@@ -357,24 +357,8 @@ TEST(ViscosityScenesOnGpu, SettlingSphere_MatchesCpu) {
 
 // ---- The settling cube at the design size ----
 
-constexpr double kDesignCubeCellWidth = 0.0025;  // m: the cube is 8 cells across.
-constexpr double kDesignCubeStepDuration = 0.005;  // s.
 constexpr int kDesignCubeStepCount = 80;  // 0.4 s.
 constexpr std::size_t kFirstCubeSpeedStep = 71;  // The speed is the mean of -V_z over steps 71 to 80.
-
-// The cube of design 06 section 7: 0.02 m, 2800 kg/m3 (or `cube_density`) in syrup of 1400 kg/m3 and `viscosity` Pa s,
-// in the closed box 0.12 x 0.12 x 0.2 m, cells of 2.5 mm, the cube in the middle with its faces on cell planes.
-testing::FloatingCubeSettings BuildDesignSettlingCubeSettings(double viscosity, double cube_density) {
-  return {
-      .domain = {.x = 0.12, .y = 0.12, .z = 0.2},
-      .w = kDesignCubeCellWidth,
-      .cube = {.centre = {.x = 0.06, .y = 0.06, .z = 0.1}, .side = 0.02},
-      .densities = {.liquid = 1400.0, .cube = cube_density},
-      .viscosity = viscosity,
-      .gravity = kGravity,
-      .dt = kDesignCubeStepDuration,
-  };
-}
 
 // What a settling run found: the speed, and the cost of its steps.
 struct SettlingRun {
@@ -387,7 +371,7 @@ struct SettlingRun {
 // GPU, the pose held, under `name`.
 SettlingRun SolveDesignSettlingCube(double viscosity, double cube_density, const std::string& name) {
   SettlingRun settling;
-  const testing::FloatingCubeSettings settings = BuildDesignSettlingCubeSettings(viscosity, cube_density);
+  const testing::FloatingCubeSettings settings = testing::BuildDesignSettlingCubeSettings(viscosity, cube_density);
   const std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(settings);
   EXPECT_NE(fixture, nullptr) << name;
   if (fixture == nullptr) {
@@ -445,7 +429,8 @@ TEST(ViscosityScenesOnGpu, CubeSettlingInSyrup_StokesLinearityAtDesignSize) {
   const SettlingRun twice_viscous = SolveDesignSettlingCube(20.0, 2800.0, "design settling cube, mu 20, 2800 kg/m3");
   constexpr double kHeavierDensity = 4200.0;  // kg/m3: the design's cube of the density excess doubled.
   const SettlingRun heavier = SolveDesignSettlingCube(10.0, kHeavierDensity, "design settling cube, mu 10, 4200 kg/m3");
-  const double cells_across = BuildDesignSettlingCubeSettings(10.0, 2800.0).cube.side / kDesignCubeCellWidth;
+  const testing::FloatingCubeSettings design_cube = testing::BuildDesignSettlingCubeSettings(10.0, 2800.0);
+  const double cells_across = design_cube.cube.side / design_cube.w;
   const double effective_liquid_density = 1400.0 * (cells_across + 1.0) / cells_across;
   const double expected_density_ratio =
       (kHeavierDensity - effective_liquid_density) / (2800.0 - effective_liquid_density);
@@ -521,16 +506,6 @@ SphereStep ComputeSphereStep(
   return step;
 }
 
-// The sphere of the design test of 4 mm cells: the box of 0.2 m (50^3 cells), the sphere of radius 0.01 m (2.5 cells)
-// at the middle, 1100 kg/m3 in syrup of 1000 kg/m3 and 10 Pa s, steps of 2 ms, from rest, the pose held.
-SettlingSphereSettings BuildDesignSphereSettings() {
-  SettlingSphereSettings settings;
-  settings.box_side = 0.2;
-  settings.cell_width = 0.004;
-  settings.dt = 0.002;
-  return settings;
-}
-
 // The sphere's drag after 40 steps of 2 ms from rest, the mean over steps 20 to 40 of the pressure push less the
 // hydrostatic push plus the viscous push, along z, is the net weight (rho_sphere - rho_liquid) g V = 4.1092e-3 N within
 // 2 %, and the sphere's speed there, the same mean, lies in [U_Stokes / 1.4, U_Stokes] with U_Stokes = 2 r^2
@@ -544,12 +519,14 @@ SettlingSphereSettings BuildDesignSphereSettings() {
 // drag misses by the discrete buoyancy. The drag formed here is m g less H, the hydrostatic push through the cells'
 // pushes, and H was measured 3.3 % low at 4 mm cells (3.97304e-2 N against rho g V = 4.10920e-2 N, in the 0.08 m box):
 // m g - H = 4.5202e-2 - 3.97304e-2 = 5.4716e-3 N against the net weight 4.1092e-3 N, a drag about 33 % high. The
-// sphere is pushed by that larger net force, so its speed may pass U_Stokes too (1.33 x the box sides' 0.79 of U_Stokes
-// is about 1.05 U_Stokes), and at 4 mm the CPU's first step failed kVelocitySolveDidNotConverge (the fit's limit of
-// the known-open entry). A miss of about +33 % on the drag, a speed just above U_Stokes or that failure in the first
-// step is the CPU's finding, not a fault of the GPU.
+// sphere is pushed by that larger net force, so its speed is likely to pass the upper bound U_Stokes. The box sides'
+// slowing of 0.797 was measured in the 0.08 m box (radius over half side 0.25); in this 0.2 m box (0.1) the sides slow
+// it less, and a first-order wall correction 1 - k r / (half side) fitted to the 0.797 (k = 0.81) gives about 0.92
+// here, so expect about 1.33 x 0.92 = 1.2 U_Stokes. That factor is unmeasured at 0.2 m. At 4 mm the CPU's first step
+// failed kVelocitySolveDidNotConverge (the fit's limit of the known-open entry). A miss of about +33 % on the drag, a
+// speed of about 1.2 U_Stokes or that failure in the first step is the CPU's finding, not a fault of the GPU.
 TEST(ViscosityScenesOnGpu, SettlingSphereAtDesignSize_BalancesNetWeightWithinStokesSpeed) {
-  const SettlingSphereSettings settings = BuildDesignSphereSettings();
+  const SettlingSphereSettings settings = testing::BuildDesignSettlingSphereSettings();
   const std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(settings);
   ASSERT_NE(fixture, nullptr);
   testing::ApplyLiquidViscosity(*fixture, settings.viscosity);

@@ -18,7 +18,7 @@
 //
 // Words:
 //   twin   the copy of a CPU object on a GPU grid of the same version and blocks
-// Owns:    GpuSceneRun
+// Owns:    GpuSceneRun, ComputeTwinFreeSolidRoom
 // Uses:    CPU-only guard (base/cpu_only.h), RatePointFixture, HeldSolvedArrays, RatePointRoom (viscosity/testing/
 //          rate_point_fixture.h), GpuRatePointMirror (viscosity/testing/gpu_rate_point_mirror.h), GpuEquationMirror
 //          (pressure/testing/gpu_equation_mirror.h), SolveViscosityAndPressure (viscosity/
@@ -47,6 +47,12 @@
 #include "fluidity/viscosity/viscosity_error.h"
 
 namespace fluidity::viscosity::testing {
+
+// The free solid room of the equations' twin of a step whose CPU equation inputs are `cpu_inputs`: exactly its free
+// solids and its pushes. The twin is built again every step, from that step's inputs, so the room always fits; the
+// default room of the pressure tests' mirror (64 pushes) is far below a design-size cube's 384. A CPU test reads it to
+// check the room without a GPU.
+pressure::GpuMirrorFreeSolidRoom ComputeTwinFreeSolidRoom(const pressure::EquationInputs& cpu_inputs);
 
 // A held scene stepped on the GPU. Held by a unique_ptr: the arrays of the call point into it. The fixture must outlive
 // it, and nothing else may step the fixture (the run changes the fixture's scene at the start of each step).

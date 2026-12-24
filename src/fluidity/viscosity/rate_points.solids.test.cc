@@ -1201,5 +1201,25 @@ TEST(FindFittedSolidPoint, EqualDistances_TakeTheLowerIndexOfFiniteSlip) {
   EXPECT_FALSE(free_slip_only.is_material);
 }
 
+// A stretch point stores the free solid's terms over a fixed solid's, whatever their indices: the fixed solid 0 has the
+// lower index, and the free solid 2 still wins. With no free solid term the fixed solid's terms are stored.
+TEST(FindStoredSolidTerms, FreeAndFixedTerms_StoreTheFreeSolidsOverTheLowerFixedIndex) {
+  StretchAxisTerms terms;
+  terms.fixed_solid_terms.terms[0].solid_index = 0;
+  terms.fixed_solid_terms.terms[0].coefficients[0] = 1.0;
+  terms.fixed_solid_terms.count = 1;
+  terms.free_solid_terms.terms[0].solid_index = 2;
+  terms.free_solid_terms.terms[0].coefficients[0] = 2.0;
+  terms.free_solid_terms.count = 1;
+  const SolidTermSet& both = FindStoredSolidTerms(terms);
+  EXPECT_EQ(&both, &terms.free_solid_terms);
+  EXPECT_EQ(both.terms[0].solid_index, 2);
+
+  terms.free_solid_terms = {};
+  const SolidTermSet& fixed_only = FindStoredSolidTerms(terms);
+  EXPECT_EQ(&fixed_only, &terms.fixed_solid_terms);
+  EXPECT_EQ(fixed_only.terms[0].solid_index, 0);
+}
+
 }  // namespace
 }  // namespace fluidity::viscosity

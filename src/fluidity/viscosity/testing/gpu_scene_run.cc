@@ -41,6 +41,13 @@ constexpr std::size_t kTwinWorkArrayCount = 4;
 
 }  // namespace
 
+pressure::GpuMirrorFreeSolidRoom ComputeTwinFreeSolidRoom(const pressure::EquationInputs& cpu_inputs) {
+  return {
+      .max_free_solids = static_cast<std::uint32_t>(cpu_inputs.free_solids.size()),
+      .max_free_solid_pushes = static_cast<std::uint32_t>(cpu_inputs.free_solid_pushes.size()),
+  };
+}
+
 GpuSceneRun::~GpuSceneRun() = default;
 
 std::unique_ptr<GpuSceneRun> GpuSceneRun::Build(RatePointFixture& fixture, RatePointRoom room) {
@@ -82,7 +89,12 @@ bool GpuSceneRun::BuildEquationTwin() {
     return false;
   }
   const pressure::EquationInputs cpu_inputs = BuildStepEquationInputs(*fixture_.scene);
-  equation_twin_ = pressure::BuildGpuEquationMirror(std::move(*twin_grid), cpu_inputs, kTwinWorkArrayCount);
+  equation_twin_ = pressure::BuildGpuEquationMirror(
+      std::move(*twin_grid),
+      cpu_inputs,
+      kTwinWorkArrayCount,
+      ComputeTwinFreeSolidRoom(cpu_inputs)
+  );
   EXPECT_NE(equation_twin_, nullptr);
   if (equation_twin_ == nullptr) {
     return false;

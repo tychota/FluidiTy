@@ -12,11 +12,14 @@
 //   without pockets, the list of material boundaries, the array of the sealed gas blob of each cell and the gas
 //   pressure above the background. The lists of blocking-material faces and of sealed gas blobs are CPU memory on the
 //   GPU too, so the mirror keeps its own copies of them, and its buffers are built with room for them. The free solids,
-//   their pushes and their motion pass through from the CPU inputs as CPU arrays, as the build reads them there.
+//   their pushes and their motion pass through from the CPU inputs as CPU arrays, as the build reads them there; the
+//   buffers keep BuildSizesForBlocks' room for them (3 free solids, 64 pushes) unless the caller asks for more
+//   (GpuMirrorFreeSolidRoom).
 //   Example: BuildGpuEquationMirror(BuildGpuBoxGrid(...), scene.inputs()) gives a mirror whose inputs build the same
 //   equations on the GPU as scene.inputs() builds on the CPU.
 //
-// Owns:    GpuEquationMirror, BuildGpuEquationMirror, BuildGpuCellValues, BuildGpuFaceValues, ReadGpuValues
+// Owns:    GpuEquationMirror, GpuMirrorFreeSolidRoom, BuildGpuMirrorSizes, BuildGpuEquationMirror, BuildGpuCellValues,
+//          BuildGpuFaceValues, ReadGpuValues
 // Uses:    CPU-only guard (base/cpu_only.h), TestGrid (grid/testing/grid_support.h), EquationInputs
 //          (pressure/pressure_equations.h), PressureBuffersHeld (pressure/testing/pressure_scenes.h), RunMemory
 //          (base/run_memory.h), CellValues, FaceValues (grid/grid_values.h), WriteBuffer, ReadBuffer (base/buffer.h)
@@ -51,6 +54,24 @@ namespace fluidity::pressure {
 // The arrays that a test of a piece makes on the GPU grid: enough room for this many arrays of one value for each face
 // place (a cell array takes the same room).
 inline constexpr std::size_t kGpuMirrorWorkArrayCount = 48;
+
+// The room for free solids that a mirror's GPU buffers keep. A count of 0 keeps the room of BuildSizesForBlocks (3 free
+// solids, 64 pushes), which every pressure test's mirror uses; a scene with more, such as a cube 8 cells across (384
+// pushes), asks for its own counts.
+struct GpuMirrorFreeSolidRoom {
+  std::uint32_t max_free_solids = 0;
+  std::uint32_t max_free_solid_pushes = 0;
+};
+
+// The sizes BuildGpuEquationMirror builds its GPU buffers with, for `block_count` cell blocks: BuildSizesForBlocks,
+// with room for exactly the blocking-material faces and sealed gas blobs of `cpu_inputs`, and the counts of
+// `free_solid_room` that are not 0 in place of its free solid room. A pure function, so a CPU test can check the room
+// of a GPU run's mirror without a GPU.
+BufferSizes BuildGpuMirrorSizes(
+    std::uint32_t block_count,
+    const EquationInputs& cpu_inputs,
+    GpuMirrorFreeSolidRoom free_solid_room
+);
 
 // A scene copied to the GPU: the grid, the arrays of the inputs and the buffers, on the GPU.
 struct GpuEquationMirror {
@@ -91,11 +112,13 @@ struct GpuEquationMirror {
 // is not empty. Null when a copy failed (a gtest failure is recorded, as the caller's expectations cannot see the
 // reason). `work_array_count` is the number of arrays of a test (BuildGpuCellValues and BuildGpuFaceValues) that the
 // mirror has room for, each as big as one array of a value for each face place; a scene too big for
-// kGpuMirrorWorkArrayCount of them asks for fewer.
+// kGpuMirrorWorkArrayCount of them asks for fewer. The buffers have the sizes of BuildGpuMirrorSizes with
+// `free_solid_room`; the default keeps BuildSizesForBlocks' free solid room.
 std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(
     grid::TestGrid gpu_grid,
     const EquationInputs& cpu_inputs,
-    std::size_t work_array_count = kGpuMirrorWorkArrayCount
+    std::size_t work_array_count = kGpuMirrorWorkArrayCount,
+    GpuMirrorFreeSolidRoom free_solid_room = {}
 );
 
 // Builds a GPU array over the mirror's grid with the values `values` (one for each cell place), or none when the room

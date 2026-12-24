@@ -563,71 +563,77 @@ one of them and runs the whole scene list on the GPU and compares it with the CP
 
 ## What to look for: viscosity (the GPU tests of the inner solve and the joint solve)
 
-- Launch count: an inner solve queues every launch of its `max_iterations` iterations without a read, about 5,898 at
-  the default 256 iterations, and those after the solve is accepted are full-grid no-ops. Measure the launches and the
+- Launch count: an inner solve queues every launch of its `max_iterations` iterations without a read, about 5,898 at the
+  default 256 iterations, and those after the solve is accepted are full-grid no-ops. Measure the launches and the
   seconds per outer iteration on the syrup sizing, and write them here; if the no-op launches dominate, the loop may
   queue iterations in batches.
-- The scenes on the GPU (`viscosity_scenes_on_gpu_functional_test`, 7 tests; pending the CUDA check, not run). Each step starts the
-  held scene on the CPU, builds the equations on the GPU and calls `SolveViscosityAndPressure` there
+- The scenes on the GPU (`viscosity_scenes_on_gpu_functional_test`, 7 tests; pending the CUDA check, not run). Each step
+  starts the held scene on the CPU, builds the equations on the GPU and calls `SolveViscosityAndPressure` there
   (`testing/gpu_scene_run.h`). Run it with a timeout of 4 hours (the CMake entry sets it); the design sizes below are
   the long part. The tests at the size of the CPU tests run on both processors and compare each step (velocity within
-  1e-9 + 1e-7 x largest, pressure within 1e-6 + 1e-6 x largest): `TwoViscosityShear_MatchesCpu` (n 16, size change,
-  two liquids of 1 and 10 Pa s, dt 0.005, 5 steps), `SettlingCube_MatchesCpu` (box 0.1 m, w 0.01, dt 0.02, 5 steps) and `SettlingSphere_MatchesCpu`
-  (box 0.08 m, w 0.005, dt 0.004, 5 steps). The tests at the design sizes, which the CPU tests do not reach, run on the
-  GPU alone:
-  - `CubeSettlingInSyrup_StokesLinearityAtDesignSize` and `NearWallCorrectedStokesAtDesignSize`: the box
-    0.12 x 0.12 x 0.2 m, w 0.0025 (184,320 cells, the cube 8 cells across), dt 0.005, 80 steps, speed the mean over steps
-    71 to 80. The speed ratio is 1/2 for mu 10 to 20 (2 %) and, for the design's heavier cube of 4200 kg/m3, the ratio
-    of the net weights with the discrete buoyancy of 9/8 (an effective liquid density of 1575 kg/m3), 2625 / 1225 =
-    2.143 (3 %), as in the CPU form; the terminal speed lies in [0.7, 1.2] x 0.02405 m/s. Three runs of 80 steps (the base run is
-    solved once and shared by both tests).
+  1e-9 + 1e-7 x largest, pressure within 1e-6 + 1e-6 x largest): `TwoViscosityShear_MatchesCpu` (n 16, size change, two
+  liquids of 1 and 10 Pa s, dt 0.005, 5 steps), `SettlingCube_MatchesCpu` (box 0.1 m, w 0.01, dt 0.02, 5 steps) and
+  `SettlingSphere_MatchesCpu` (box 0.08 m, w 0.005, dt 0.004, 5 steps). The tests at the design sizes, which the CPU
+  tests do not reach, run on the GPU alone. Each step's equations' twin keeps room for exactly that step's free solids
+  and pushes (384 for the design cube, 128 for the design sphere; the pressure tests' mirror keeps 64), and
+  `gpu_run_room_functional_test` (label cpu) builds each scene's first equations on the CPU into buffers of the twin's
+  sizes, so a twin too small shows without a GPU:
+  - `CubeSettlingInSyrup_StokesLinearityAtDesignSize` and `NearWallCorrectedStokesAtDesignSize`: the box 0.12 x 0.12 x
+    0.2 m, w 0.0025 (184,320 cells, the cube 8 cells across), dt 0.005, 80 steps, speed the mean over steps 71 to 80.
+    The speed ratio is 1/2 for mu 10 to 20 (2 %) and, for the design's heavier cube of 4200 kg/m3, the ratio of the net
+    weights with the discrete buoyancy of 9/8 (an effective liquid density of 1575 kg/m3), 2625 / 1225 = 2.143 (3 %), as
+    in the CPU form; the terminal speed lies in [0.7, 1.2] x 0.02405 m/s. Three runs of 80 steps (the base run is solved
+    once and shared by both tests).
   - `SettlingSphereAtDesignSize_BalancesNetWeightWithinStokesSpeed`: the box 0.2 m, w 0.004, dt 0.002, 40 steps, means
-    over steps 20 to 40: drag within 2 % of 4.1092e-3 N and speed in [U_Stokes / 1.4, U_Stokes], U_Stokes = 2.180e-3 m/s.
-    The CPU form is known open, and a miss here is expected and large. The discrete buoyancy H, the push of the
-    hydrostatic field through the cells' pushes, is first order low in w / r: 3.97304e-2 N against rho g V =
-    4.10920e-2 N at w 0.004 (3.3 % low, measured in the 0.08 m box). The drag the test forms is m g - H =
-    4.5202e-2 - 3.97304e-2 = 5.4716e-3 N against the net weight 4.1092e-3 N, so expect a drag about 33 % high, not
-    3.3 %. Pushed by that larger net force, the sphere may also pass the upper speed bound (1.33 x the box sides'
-    0.79 of U_Stokes is about 1.05 U_Stokes). The CPU's first step at w 0.004 failed `kVelocitySolveDidNotConverge`
-    (the fit's limit in the known-open entry), so that failure in the first step is the CPU's finding too. Any of
-    these is the CPU's finding, not the GPU's.
+    over steps 20 to 40: drag within 2 % of 4.1092e-3 N and speed in [U_Stokes / 1.4, U_Stokes], U_Stokes = 2.180e-3
+    m/s. The CPU form is known open, and a miss here is expected and large. The discrete buoyancy H, the push of the
+    hydrostatic field through the cells' pushes, is first order low in w / r: 3.97304e-2 N against rho g V = 4.10920e-2
+    N at w 0.004 (3.3 % low, measured in the 0.08 m box). The drag the test forms is m g - H = 4.5202e-2 - 3.97304e-2 =
+    5.4716e-3 N against the net weight 4.1092e-3 N, so expect a drag about 33 % high, not 3.3 %. Pushed by that larger
+    net force, the sphere is likely to pass the upper speed bound U_Stokes: the box sides' slowing of 0.797 was measured
+    in the 0.08 m box (radius over half side 0.25); in the 0.2 m box (0.1) they slow it less, and a first-order wall
+    correction 1 - k r / (half side) fitted to the 0.797 (k = 0.81) gives about 0.92, so expect about 1.33 x 0.92 = 1.2
+    U_Stokes (the 0.2 m factor is unmeasured; the test asserts the speed in [U_Stokes / 1.4, U_Stokes]). The CPU's first
+    step at w 0.004 failed `kVelocitySolveDidNotConverge` (the fit's limit in the known-open entry), so that failure in
+    the first step is the CPU's finding too. Any of these is the CPU's finding, not the GPU's.
   - `RotatingCylinderAtDesignHeight_TorquePerLength`: height 0.1 m, w 0.005, dt 0.01, 10 steps from the Taylor-Couette
-    flow: the turning push over dt is -4.18879e-3 N m within 10 %. The CPU form is known open: the fit accepts
-    positions that lie nearly in one plane, its coefficients grow, and the solve fails `kVelocitySolveDidNotConverge`.
-    A failure of a step here names the error, magnitude and limit.
-  Read from the notes: every run prints its steps, outer and inner iteration counts and GPU seconds; each step line of a
-  comparison test gives the largest GPU difference from the CPU.
-- Repeat runs (`repeat_runs_on_gpu_functional_test`, 2 tests; pending the CUDA check, not run): the two-viscosity
-  shear case (n 32, size change, two liquids of 1 and 10 Pa s, dt 0.005, 5 steps) run twice from fresh buffers gives the same bytes for the rate point lists,
-  the velocity and the pressure of every step (digests of both runs go in the digest file); and the list by face holds
-  the same (face, rate point, coefficient) pairs as the list by rate point on the shear scene and the springy layer.
-- Syrup sizing (`syrup_sizing_on_gpu_functional_test`, 2 tests; pending the CUDA check, not run): the syrup column
-  (10 Pa s, 1400 kg/m3) at w 2.5 mm and 1.25 mm with dt 5 ms, 3 steps each, with room for 6 rate points per cell place
-  and 5 coefficients per rate point (the design's pour has 6 and 4.3, rounded up; the columns measured at most 5.03
-  and 2.93). It prints, in the notes, the bytes of the viscosity buffers per cell place against the design's
-  2,180 B/cell before the first step, the outer and inner counts and the seconds per solve and per outer iteration of
-  each step, and the rate point and coefficient counts after the steps, also when a step failed. The scene is a
-  column at rest, not the design's syrup scene, a pour of a 2 cm stream into a 0.4 x 0.4 x 0.3 m box: no builder of the pour exists
-  in the viscosity tests (it needs the particles), so the column holds the pour's liquid and cell sizes and its counts
-  are a lower estimate of a moving scene's (its only shear is the wall layers of one step of gravity). Owner item:
-  the inner limit and the outer direction are to be decided on numbers from the pour, or on these with that caveat. The inner
-  bound 12 sqrt(1 + 24 N) is 141 at 2.5 mm (the design rounds it to 140) and 281 at 1.25 mm, above the limit of 256,
-  so a failure at 1.25 mm with `kVelocitySolveDidNotConverge` is the expected sign that the step needs shortening or
-  the limit raising; the test then fails after writing the counts.
+    flow: the turning push over dt is -4.18879e-3 N m within 10 %. The CPU form is known open: the fit accepts positions
+    that lie nearly in one plane, its coefficients grow, and the solve fails `kVelocitySolveDidNotConverge`. A failure
+    of a step here names the error, magnitude and limit. Read from the notes: every run prints its steps, outer and
+    inner iteration counts and GPU seconds; each step line of a comparison test gives the largest GPU difference from
+    the CPU.
+- Repeat runs (`repeat_runs_on_gpu_functional_test`, 2 tests; pending the CUDA check, not run): the two-viscosity shear
+  case (n 32, size change, two liquids of 1 and 10 Pa s, dt 0.005, 5 steps) run twice from fresh buffers gives the same
+  bytes for the rate point lists, the velocity and the pressure of every step (digests of both runs go in the digest
+  file); and the list by face holds the same (face, rate point, coefficient) pairs as the list by rate point on the
+  shear scene and the springy layer.
+- Syrup sizing (`syrup_sizing_on_gpu_functional_test`, 2 tests; pending the CUDA check, not run): the syrup column (10
+  Pa s, 1400 kg/m3) at w 2.5 mm and 1.25 mm with dt 5 ms, 3 steps each, with room for 6 rate points per cell place and 5
+  coefficients per rate point (the design's pour has 6 and 4.3, rounded up; the columns measured at most 5.03 and 2.93).
+  It prints, in the notes, the bytes of the viscosity buffers per cell place against the design's 2,180 B/cell before
+  the first step, the outer and inner counts and the seconds per solve and per outer iteration of each step, and the
+  rate point and coefficient counts after the steps, also when a step failed. The scene is a column at rest, not the
+  design's syrup scene, a pour of a 2 cm stream into a 0.4 x 0.4 x 0.3 m box: no builder of the pour exists in the
+  viscosity tests (it needs the particles), so the column holds the pour's liquid and cell sizes and its counts are a
+  lower estimate of a moving scene's (its only shear is the wall layers of one step of gravity). Owner item: the inner
+  limit and the outer direction are to be decided on numbers from the pour, or on these with that caveat. The inner
+  bound 12 sqrt(1 + 24 N) is 141 at 2.5 mm (the design rounds it to 140) and 281 at 1.25 mm, above the limit of 256, so
+  a failure at 1.25 mm with `kVelocitySolveDidNotConverge` is the expected sign that the step needs shortening or the
+  limit raising; the test then fails after writing the counts.
 - Exact counts: the step-by-step comparisons and the single-call comparisons require the first step's outer and inner
-  iteration counts to equal the CPU's. With `--fmad=false` the passes are the CPU's bits and the counts should agree;
-  a count that differs by one at a stop rule while every value is within its bound is not a value fault: note it.
+  iteration counts to equal the CPU's. With `--fmad=false` the passes are the CPU's bits and the counts should agree; a
+  count that differs by one at a stop rule while every value is within its bound is not a value fault: note it.
 - Not written: the GPU forms of these design 06 section 7 tests, which the section asks for ("GPU: every test above
-  within the section 6 tolerance"). The GPU programs above cover the passes and the solves as units, three scenes
-  step by step (the two-viscosity shear at n 16 and ratio 10, the settling cube, the settling sphere), the design
-  sizes of the cube, the sphere and the cylinder, and single calls of a free cube, two free cubes, the coupled terms
-  scene, the springy layer and the gas column. Owner item: each of the following has no GPU form yet (a twin through
+  within the section 6 tolerance"). The GPU programs above cover the passes and the solves as units, three scenes step
+  by step (the two-viscosity shear at n 16 and ratio 10, the settling cube, the settling sphere), the design sizes of
+  the cube, the sphere and the cylinder, and single calls of a free cube, two free cubes, the coupled terms scene, the
+  springy layer and the gas column. Owner item: each of the following has no GPU form yet (a twin through
   `testing/gpu_scene_run.h` is about 20 lines for a cheap scene):
-  - analytic: rigid translation and rigid rotation of a liquid block; linear shear; linear shear with two viscosities
-    at the twelve cases (only n 16, ratio 10 runs); planar extension with two viscosities; shear wave decay; stretch
-    points match pressure; symmetric and never negative (beyond the pass units); energy balance; free surface,
-    stretched layer; syrup at rest; nearly inviscid; each error (beyond the few failure cases above); cancel; material
-    sets; sticks to solids; `ViscosityScene, RatePointsPerRange_SameBytesAsWholeGrid`;
+  - analytic: rigid translation and rigid rotation of a liquid block; linear shear; linear shear with two viscosities at
+    the twelve cases (only n 16, ratio 10 runs); planar extension with two viscosities; shear wave decay; stretch points
+    match pressure; symmetric and never negative (beyond the pass units); energy balance; free surface, stretched layer;
+    syrup at rest; nearly inviscid; each error (beyond the few failure cases above); cancel; material sets; sticks to
+    solids; `ViscosityScene, RatePointsPerRange_SameBytesAsWholeGrid`;
   - coupled terms: `CouplingAbsent_SameBytesAsBefore`, `NearlyInviscidCoupled_EqualsSolvePressure`,
     `ResponseIsLinearWithCouplingTerms`, `BlockingVelocityIsSolvedMaterialFaceAndBlobEquationAccepted`,
     `CouplingSpansWrongSize_IsBadInput`, `CancelWithCoupling_AllOutputsUntouched`,
@@ -667,5 +673,4 @@ reads `FAIL not run` (or `NOT RUN`) means an earlier step failed or a tool is mi
 | particles | not run | not run | none | compiled, not run | GPU test programs, each one ctest entry, with the `gpu` tests of each (29 tests in all): `amounts_on_gpu_functional_test` (2 tests: `ComputeAmounts.OnGpu_SameBitsAsOnCpu`, `CheckParticles.OnGpu_NamesTheSameLowestIdAsOnCpu`); `particles_on_gpu_functional_test` (1 test: `BuildParticles.OnGpu_HandsOutExactlyTheEstimate`); `add_particles_on_gpu_functional_test` (2 tests: `AddParticles.OnGpu_CopiesCountedPerArray`, `AddParticles.OnGpu_SameIdsAndAmountsAsCpu`); `remove_particles_on_gpu_functional_test` (3 tests: `RemoveParticles.OnGpu_SameMarksAndAmountsAsCpu`, `RemoveParticles.OnGpu_AlreadyRemoved_IsBadInput`, `RemoveParticles.OnGpu_RejectedTry_LeavesNoMark`); `grouping_on_gpu_functional_test` (11 tests: `GroupParticlesByBlock.OnGpu_SameBytesAsCpu`, `GroupParticlesByBlock.OnGpu_TwiceOnSameInput_SameBytes`, `GroupParticlesByBlock.OnGpu_MillionParticles_TwiceSameBytes`, `GroupParticlesByBlock.OnGpu_TwiceInOneTry_KeepsCommittedValues`, `GroupParticlesByBlock.OnGpu_RemovalMarks_AreDropped_SameAsCpu`, `GroupParticlesByBlock.OnGpu_RemovalMarks_AreClearAfterGrouping`, `GroupParticlesByBlock.OnGpu_OutsideInTwoMaterials_NamesTheLowestIdOfAllMaterials`, `GroupParticlesByBlock.OnGpu_ArrayWrittenForSomeBlocks_GroupsTheNewestValueOfEachBlock`, `GroupParticlesByBlock.OnGpu_SomeArraysChangedSomeNot_SameAsCpu`, `GroupParticlesByBlock.OnGpu_GridOnTheOtherProcessor_IsBadInput`, `CheckGrouping.OnGpu_MovedTooFar_SameAsCpu`); `snapshot_on_gpu_functional_test` (1 test: `BuildParticlesFromSnapshot.OnGpu_RoundTripSameBytes`); `count_rule_on_gpu_functional_test` (5 tests: `AdjustParticleCount.OnGpu_SameBytesAsCpu`, `AdjustParticleCount.TwiceOnSameInput_SameBytes`, `AdjustParticleCount.FailuresOnGpu_AreTheFailuresOnCpu`, `AdjustParticleCount.ChunksOfLongRunOnGpu_AreTheChunksOnCpu`, `AdjustParticleCount.StackOnGpu_IsTheStatedNumber`); `particle_groups_on_gpu_functional_test` (1 test: `WriteParticleGroups.OnGpuPiece_RoundTripsWithOnePieceMapCopy`); `particles_scenes_on_gpu_functional_test` (3 tests: `ParticlesScenes.CloudOnGpu_SameBytesAsCpu`, `ParticlesScenes.CascadeOnGpu_SameBytesAsCpu`, `ParticlesScenes.SixMaterialsOnGpu_SameBytesAsCpu`). The GPU functions (`adjust_particle_count_gpu.cu`, `check_particles_gpu.cu`, `compute_amounts_gpu.cu`, `group_particles_by_block_gpu.cu`, `remove_particles_gpu.cu`) and the count rule's test runner (`testing/count_rule_runner_gpu.cu`) compile and link in the CUDA container; `particles_no_gpu_test` (label `no_gpu`) and `particles_shared_gpu_compile_test` (label `no_gpu`) run there. No particles device code has run on a GPU. What to look for in the first run: every `OnGpu` test names the case and the field that differs from the CPU; the digests of these programs go into `digests-first.txt`; the count rule's GPU functions are the largest users of per-thread stack (`kCountRuleStackBytes`, see `adjust_particle_count_gpu.h`), so a launch that fails on every `AdjustParticleCount` test while the grouping tests pass points at the driver stack. |
 | transfer | not run | not run | none | compiled, not run | GPU test programs, each one ctest entry, with the `gpu` tests of each (31 tests in all): `particles_to_grid_on_gpu_functional_test` (6 tests: `ParticlesToGrid.EverySceneOnGpu_MatchesCpu`, `ParticlesToGrid.OnGpuRunTwice_SameFields`, `ParticlesToGrid.OnGpuStorageOrderChanged_SameFields`, `ParticlesToGrid.OnGpuSplitIntoTwoRanges_SameFields`, `ParticlesToGrid.OnGpuNonFiniteVelocity_ReportsTheCpuFailure`, `ParticlesToGrid.StackOfTheGpuFunctions_IsWrittenToTheNotes`); `grid_snapshot_on_gpu_functional_test` (7 tests: `SaveGridSnapshots.OnGpu_MatchesCpu`, `SaveGridSnapshots.OnGpuRunTwice_SameFields`, `SaveGridSnapshots.OnGpuSplitIntoTwoRanges_SameFields`, `SaveGridSnapshots.OnGpuNothingToFillFrom_ReportsTheCpuFailure`, `SaveGridSnapshots.OnGpuTwoSidesOfAFaceFailDifferently_ReportsSideZero`, `SaveGridSnapshots.OnGpuInputChecks_GiveTheCpuFailures`, `SaveGridSnapshots.StackOfTheGpuFunctions_IsWrittenToTheNotes`); `cells_from_particles_on_gpu_functional_test` (5 tests: `ComputeCellsFromParticles.OnGpu_EqualsCpuBitForBit`, `ComputeCellsFromParticles.OnGpuRunTwice_SameFields`, `ComputeCellsFromParticles.OnGpuSplitIntoTwoRanges_SameFields`, `ComputeCellsFromParticles.OnGpuNonFiniteVelocity_ReportsTheCpuFailure`, `ComputeCellsFromParticles.StackOfTheGpuFunctions_IsWrittenToTheNotes`); `grid_to_particles_on_gpu_functional_test` (7 tests: `GridToParticles.OnGpu_MatchesCpu`, `GridToParticles.OnGpuRunTwice_SameFields`, `GridToParticles.OnGpuOneBlockAtATime_MatchesCpu`, `GridToParticles.OnGpuNonFiniteVelocity_ReportsTheCpuFailure`, `GridToParticles.OnGpuTwoParticlesFail_ReportTheLowestId`, `GridToParticles.OnGpuInputChecks_GiveTheCpuFailures`, `GridToParticles.StackOfTheGpuFunctions_IsWrittenToTheNotes`); `material_sets_on_gpu_functional_test` (6 tests: `MaterialSets.OnGpuTwoSetsApart_SameFieldsAsSeparateRuns`, `MaterialSets.OnGpuParticleOfSetANeverAddsToSetB`, `ParticlesToGrid.OnGpuLinearFieldCompleteNeighbourhood_MatchesCpu`, `ParticlesToGrid.OnGpuLinearFieldCompleteNeighbourhood_IsReproduced`, `ParticlesToGrid.OnGpuCompleteNeighbourhoodAngularMomentum_MatchesCpu`, `ParticlesToGrid.OnGpuCompleteNeighbourhood_ConservesAngularMomentum`). The GPU files `particles_to_grid_gpu.cu`, `grid_snapshot_gpu.cu`, `grid_to_particles_gpu.cu` and `cells_from_particles_gpu.cu` compile and link in the CUDA container; the `no_gpu` programs run there: `particles_to_grid_no_gpu_test` (2 tests), `grid_snapshot_no_gpu_test` (2), `grid_to_particles_no_gpu_test` (1), `cells_from_particles_no_gpu_test` (1), `transfer_arrays_no_gpu_test` (2) and the ten `*_shared_gpu_compile_test` programs (1 test each: `face_sums`, `fill_face`, `grid_at_particle`, `linear_fit`, `mix_particle_velocity`, `on_processor_views`, `particle_input_check`, `same_side_weights`, `transfer_error`, `transfer_status_record`). Stack frames measured by `ptxas` (CUDA 13.4.1, bytes per thread, `sm_86` and `sm_89`, then `sm_120` when it differs): particles to grid pass 2 3,448 (2,768 on `sm_120`), its failure write 3,440 (2,768), pass 3 1,656, passes 1 and the reset 0; snapshots fill pass 2,992 (3,168), its failure write 2,992 (3,264), copy pass 0; grid to particles pass 2 4,256 (4,336), its failure write 4,256 (4,336), pass 1 0; cells from particles 0 in every function. No transfer device code has run on a GPU. What to look for in the first run: the transfer part above. |
 | pressure | not run | not run | none | compiled, not run | GPU test programs, each one ctest entry, with the `gpu` tests of each (106 tests in all): `air_pockets_on_gpu_functional_test` (4), `carried_pressure_on_gpu_functional_test` (5), `coupled_pieces_on_gpu_functional_test` (6), `coupled_solve_on_gpu_functional_test` (8), `distance_to_surface_on_gpu_functional_test` (8), `equations_in_batches_on_gpu_functional_test` (3), `ladder_on_gpu_functional_test` (10), `liquid_surface_on_gpu_functional_test` (7), `material_boundary_on_gpu_functional_test` (5), `open_sea_relaxation_on_gpu_functional_test` (5), `pressure_equations_on_gpu_functional_test` (10), `pressure_scenes_on_gpu_functional_test` (4), `pressure_solve_on_gpu_functional_test` (8), `pressure_stack_on_gpu_functional_test` (2), `solve_batches_on_gpu_functional_test` (9), `solve_pieces_on_gpu_functional_test` (8), `volume_correction_on_gpu_functional_test` (4). The `no_gpu` programs run in the container: `pressure_air_pockets_no_gpu_test`, `pressure_open_sea_relaxation_no_gpu_test`, `pressure_liquid_surface_distance_no_gpu_test`, `pressure_liquid_surface_no_gpu_test`, `pressure_material_boundary_no_gpu_test` (2 tests), `pressure_equations_no_gpu_test` (3), `pressure_volume_correction_no_gpu_test`, `pressure_carried_pressure_no_gpu_test`, `pressure_coupled_solve_pieces_no_gpu_test`, `pressure_solve_no_gpu_test` (2), `pressure_solve_coupled_no_gpu_test`, `pressure_ladder_no_gpu_test`, `pressure_memory_estimate_no_gpu_test`, `pressure_solve_batches_no_gpu_test` (1 test each unless counted), and the 29 `pressure_*_shared_gpu_compile_test` programs (45 tests, counted by `TEST(` in their 29 `*.shared.gpu_compile.test.cu` files, one program for each shared header of `src/fluidity/pressure/*.h` that device code includes). The batched GPU layout is deferred (the copies and `FindMaterialBoundaries` are the only batched GPU forms; the rest returns `kRunOnCallFailed` there). No pressure device code has run on a GPU. What to look for in the first run: the pressure part above (bytes equal to the CPU, the stack entry, the copy counts). |
-| viscosity | not run | not run | none | compiled, not run | GPU test programs, each one ctest entry: `rate_points_on_gpu_functional_test` (7 tests), `viscous_push_on_gpu_functional_test` (6), `velocity_solve_on_gpu_functional_test` (5), `solve_viscosity_and_pressure_on_gpu_functional_test` (10), `viscosity_passes_on_gpu_functional_test` (8), `viscosity_stack_on_gpu_functional_test` (3), `viscosity_scenes_on_gpu_functional_test` (7), `repeat_runs_on_gpu_functional_test` (2) and `syrup_sizing_on_gpu_functional_test` (2). The GPU code of the coupled joint solve and of these programs' latest
-changes waits for the pending CUDA check: until it passes, read "compiled" as pending. Never run against a GPU. What to look for in the first run: the viscosity part above. |
+| viscosity | not run | not run | none | compiled, not run | GPU test programs, each one ctest entry: `rate_points_on_gpu_functional_test` (7 tests), `viscous_push_on_gpu_functional_test` (6), `velocity_solve_on_gpu_functional_test` (5), `solve_viscosity_and_pressure_on_gpu_functional_test` (10), `viscosity_passes_on_gpu_functional_test` (8), `viscosity_stack_on_gpu_functional_test` (3), `viscosity_scenes_on_gpu_functional_test` (7), `repeat_runs_on_gpu_functional_test` (2) and `syrup_sizing_on_gpu_functional_test` (2). The GPU code of the coupled joint solve and of these programs' latest changes waits for the pending CUDA check: until it passes, read "compiled" as pending. Never run against a GPU. What to look for in the first run: the viscosity part above. |

@@ -273,6 +273,19 @@ fluidity_add_test(
   fluidity_viscosity_test_support
 )
 
+# The room of the GPU runs' equation twins, built on the CPU: no GPU needed.
+fluidity_add_test(
+  gpu_run_room_functional_test
+  SOURCES
+  gpu_run_room.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
 fluidity_add_test(
   viscosity_scenes_on_gpu_functional_test
   SOURCES

@@ -42,9 +42,30 @@ bool CopyToGpu(const Values& on_cpu, Values& on_gpu, std::size_t place_count) {
 
 }  // namespace
 
+BufferSizes BuildGpuMirrorSizes(
+    std::uint32_t block_count,
+    const EquationInputs& cpu_inputs,
+    GpuMirrorFreeSolidRoom free_solid_room
+) {
+  BufferSizes sizes = BuildSizesForBlocks(block_count);
+  sizes.max_blocking_material_faces = static_cast<std::uint32_t>(cpu_inputs.blocking_material_faces.size());
+  sizes.max_sealed_gas_blobs = static_cast<std::uint32_t>(cpu_inputs.sealed_gas_blobs.size());
+  if (free_solid_room.max_free_solids > 0) {
+    sizes.max_free_solids = free_solid_room.max_free_solids;
+  }
+  if (free_solid_room.max_free_solid_pushes > 0) {
+    sizes.max_free_solid_pushes = free_solid_room.max_free_solid_pushes;
+  }
+  return sizes;
+}
+
 // NOLINTBEGIN(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-std::unique_ptr<GpuEquationMirror>
-BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs, std::size_t work_array_count) {
+std::unique_ptr<GpuEquationMirror> BuildGpuEquationMirror(
+    grid::TestGrid gpu_grid,
+    const EquationInputs& cpu_inputs,
+    std::size_t work_array_count,
+    GpuMirrorFreeSolidRoom free_solid_room
+) {
   auto mirror = std::make_unique<GpuEquationMirror>(std::move(gpu_grid));
   const grid::StaggeredGrid& staggered_grid = mirror->test_grid.grid;
   mirror->block_count = staggered_grid.counts().cell_blocks;
@@ -152,9 +173,7 @@ BuildGpuEquationMirror(grid::TestGrid gpu_grid, const EquationInputs& cpu_inputs
     mirror->air_pockets.pocket_of_cell = &mirror->pocket_of_cell;
   }
   mirror->arrays_step_try = cpu_inputs.geometry.step_try;
-  BufferSizes sizes = BuildSizesForBlocks(mirror->block_count);
-  sizes.max_blocking_material_faces = static_cast<std::uint32_t>(mirror->material_faces.size());
-  sizes.max_sealed_gas_blobs = static_cast<std::uint32_t>(mirror->sealed_gas_blobs.size());
+  const BufferSizes sizes = BuildGpuMirrorSizes(mirror->block_count, cpu_inputs, free_solid_room);
   std::expected<PressureBuffersHeld, PressureFailure> held = BuildHeldPressureBuffers(sizes, RunOn::kGpu);
   EXPECT_TRUE(held.has_value());
   if (!held.has_value()) {
