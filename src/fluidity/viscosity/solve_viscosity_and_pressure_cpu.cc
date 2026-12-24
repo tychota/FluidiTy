@@ -1486,6 +1486,8 @@ JointState BuildJointState(
       .free_solid_motion = has_free_solids ? arrays.free_solid_motion.data() : nullptr,
   };
   state.inner = BuildInnerSolveState(buffers, arrays.momentum, arrays.candidate_velocity, settings, records, control);
+  // The joint solve's step 3 (kDiagonal) makes the factors of the free solids, so no inner solve makes them again.
+  state.inner.is_factor_wanted = 0;
   state.velocity_before_pressure = equations.velocity_before_pressure->data();
   state.base_momentum = arrays.base_momentum.data();
   state.momentum = arrays.momentum.data();
