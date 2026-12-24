@@ -5647,11 +5647,14 @@ liquid in the cell touches, `liquid_covered_solid_centre`, within one cell width
 `liquid_covered_area` above 0 looks; a cell with none gets no solid point. No such solid, or only solids of slip
 length $+infinity$ near, give no solid point and no stick term, and the fit uses faces only. The point is the surface
 point of that solid, moved by $lambda$ farther into the solid along its normal, with the solid's velocity at the
-surface point. It is sorted among the candidates by its surface point before the move, so that a large slip length
-does not push it out of the four chosen positions; the fit and its tests read the moved point. The centre of the
-covered surface is not used for the point itself, because in an edge or a corner cell it lies off every solid. The fit
-with a finite slip length is first order, and its force is not the exact one above. The known velocities of the fit go
-to `rate_from_solids`; the velocity of a free solid at the solid point is the unknown $R xi$ of @sec-coupled-solve.
+surface point, except along the normal when the surface point lies on a blocked face piece of the cell across that
+normal: there the velocity along the normal is the piece's solid flow (its `solid_volume_rate` over its blocked area),
+so a face given at a profile on a closed side gives the fit the flow it gives the pressure stages. It is sorted
+among the candidates by its surface point before the move, so that a large slip length does not push it out of the four
+chosen positions; the fit and its tests read the moved point. The centre of the covered surface is not used for the
+point itself, because in an edge or a corner cell it lies off every solid. The fit with a finite slip length is first
+order, and its force is not the exact one above. The known velocities of the fit go to `rate_from_solids`; the velocity
+of a free solid at the solid point is the unknown $R xi$ of @sec-coupled-solve.
 
 == The liquid surface and other materials <sec-viscosity-surface>
 

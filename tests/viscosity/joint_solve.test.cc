@@ -588,12 +588,12 @@ TEST(JointSolve, CouplingAbsent_SameBytesAsBefore) {
   }
 }
 
-// The same channel with two size levels: the change at z 0.5. It is weaker than the same-size check, because the fitted
-// point meets a resting wall with flow given through it: beside the x ends the fit of a point at a size change takes
-// the solid point of the wall (slip length 0, so u = 0 there), while the face given at the end says u = z. The
-// whole-field error is the largest of the field, which sits beside the ends: 1.16e-2 m/s measured; the bound is 2e-2
-// relative to the plate speed. It pins the field, not the physics; the digest pins the bits. The cells beyond the
-// reach of the fit from either x end are checked on a longer channel, below.
+// The same channel with two size levels: the change at z 0.5. It is weaker than the same-size check: the checkerboard
+// on the size change described below stays. The fitted point beside an x end reads the wall's solid point with the
+// flow given through the end face along x (FindGivenNormalVelocity), not the wall at rest: with the wall at rest the
+// field error was 1.16e-2 m/s beside the ends, and it is 1.53e-3 m/s since. The bound is 2e-2 relative to the plate
+// speed, kept as pinned. It pins the field, not the physics; the digest pins the bits. The cells beyond the reach of
+// the fit from either x end are checked on a longer channel, below.
 constexpr double kSizeChangeShearBound = 2e-2;  // Relative to the plate speed.
 
 TEST(JointSolve, LinearShearSizeChange_StaysNearTheProfile) {

@@ -441,12 +441,14 @@ struct ShearForceMeasurement {
   double base_stress = 0;  // Pa, the base's push along +x over the step, per area.
   double plate_relative_error = 0;  // |plate_stress - Couette stress| / Couette stress.
   double base_relative_error = 0;
+  double domain_box_push_x = 0;  // N s, the domain box's push along x over the step: the sticking end walls'.
   StepsCost cost;
 };
 
 // The solid entries of the scene of a shear channel with sticking ends (solid ids 1 to 5): the domain box 0, the base
 // 1, the two y walls 2 and 3, the plate 4. ViscosityResult::viscous_push_on_solids has one entry for each, in this
 // order.
+constexpr std::size_t kDomainBoxSolidEntry = 0;
 constexpr std::size_t kBaseSolidEntry = 1;
 constexpr std::size_t kPlateSolidEntry = 4;
 
@@ -510,6 +512,7 @@ ComputeShearForceErrors(const TwoViscosityCase& shear_case, int x_cell_count, co
   measurement.plate_stress =
       -cost->last_push_on_solids[kPlateSolidEntry].push.x / (shear_case.step_duration * plate_area);
   measurement.base_stress = cost->last_push_on_solids[kBaseSolidEntry].push.x / (shear_case.step_duration * base_area);
+  measurement.domain_box_push_x = cost->last_push_on_solids[kDomainBoxSolidEntry].push.x;
   measurement.plate_relative_error = std::abs(measurement.plate_stress - expected_stress) / expected_stress;
   measurement.base_relative_error = std::abs(measurement.base_stress - expected_stress) / expected_stress;
   if (!std::isfinite(measurement.plate_relative_error) || !std::isfinite(measurement.base_relative_error)) {
@@ -592,6 +595,36 @@ TEST(AnalyticScenes, DISABLED_LinearShearSizeChange_ForceAtRatio1000N16_KnownOpe
       CheckShearForce(shear_case, 0, kSizeChangeForceLimit);
     }
   }
+}
+
+// The sticking end walls of the size-change channel at the ratio 1 take no push along x: the Couette flow has no
+// normal stress (du/dx is 0), and the X faces through the walls carry the flow they are given (decision 47). Before the
+// fitted solid point read that given flow, a big cell's fit beside an end read the wall at rest along x where the given
+// profile is 0.5 to 1 m/s, and the walls' push gave 0.46 to 0.50 Pa of mean normal stress over their area (1.24e-3 N s
+// at n 16, dt 0.005 s). The bound is 1e-3 of the Couette stress as that mean: over 460 times below what the end walls
+// gave then, and 12 times above the largest measured since (7.8e-5 Pa at n 32, dt 0.005 s).
+TEST(AnalyticScenes, LinearShearSizeChange_EndWallsTakeNoPushAlongXAtRatio1) {
+  constexpr double kHeight = 1.0;  // m, the liquid's depth between the base and the plate.
+  int case_count = 0;
+  for (const TwoViscosityCase& shear_case : BuildTwoViscosityCases(SceneLayout::kSizeChange)) {
+    if (shear_case.ratio != 1.0) {
+      continue;
+    }
+    SCOPED_TRACE(ToCaseName("end wall push, size change", shear_case));
+    const std::optional<ShearForceMeasurement> measurement =
+        ComputeShearForceErrors(shear_case, 0, ViscositySettings{});
+    ASSERT_TRUE(measurement.has_value());
+    const double width_y = 4.0 / shear_case.n;
+    const double end_wall_area = 2.0 * width_y * kHeight;
+    const double mean_normal_stress =
+        std::abs(measurement->domain_box_push_x) / (shear_case.step_duration * end_wall_area);
+    const double limit = 1e-3 * ComputeCouetteStress(shear_case.ratio);
+    std::cout << "  end walls' push along x " << measurement->domain_box_push_x << " N s, mean normal stress "
+              << mean_normal_stress << " Pa (limit " << limit << ")\n";
+    EXPECT_LT(mean_normal_stress, limit);
+    ++case_count;
+  }
+  EXPECT_EQ(case_count, 4);
 }
 
 // The channel lengthened to 2 n small cells along x (2 m), so that the x ends reach a small part of it: the ratios 1
@@ -1344,12 +1377,11 @@ TEST(AnalyticScenes, SticksToSolids_SameSizeChannelKeepsTheLinearProfile) {
 }
 
 // The same channel across a size change keeps u = z to 1e-10 m/s. Known open (docs/known-open-physics.md): the solve
-// leaves 6.13e-3 m/s on the X faces, the worst at x 0.125, z 0.46875, the first faces below the size change, whatever
-// the stop rules (109 outer iterations, 1249 inner at the defaults; the same error at inner tolerance 1e-12). Two
-// causes are written at JointSolve.LinearShearSizeChange_StaysNearTheProfile and
-// JointSolve.LinearShearSizeChange_InteriorStaysAtTheProfile (tests/viscosity/joint_solve.test.cc): beside the x ends
-// the fit takes the sticking wall's solid point (u = 0) while the end face is given at u = z, and a checkerboard of
-// the z faces on the size change where edge points meet fitted points (1.7e-3 m/s in the interior). The size change
+// leaves 1.35e-3 m/s on the X faces (72 outer iterations, 154 inner solves, 996 inner iterations). The cause is
+// written at JointSolve.LinearShearSizeChange_StaysNearTheProfile and
+// JointSolve.LinearShearSizeChange_InteriorStaysAtTheProfile (tests/viscosity/joint_solve.test.cc): a checkerboard of
+// the z faces on the size change where edge points meet fitted points (1.7e-3 m/s in the interior). It left 6.13e-3
+// m/s while the fitted solid point beside an x end read the sticking wall at rest. The size change
 // lift revisits this entry. The ctest entry of this disabled test expects it to fail. Tightened stop rules; no
 // tolerance widened.
 TEST(AnalyticScenes, DISABLED_SticksToSolids_SizeChangeChannelKeepsTheLinearProfile_KnownOpen) {

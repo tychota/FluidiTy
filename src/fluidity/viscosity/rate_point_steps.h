@@ -62,8 +62,8 @@
 //          BuildEdgeShearPoint, kMaxEdgeShearPointsPerCell, CellShearPoints, BuildShearPointsOfCell,
 //          CellAmountsOnProcessor, kEdgeAxisAlignmentTolerance, WorldAxisOfColumn, FindWorldAxisOfColumn,
 //          kMaxFittedShearCoefficients, MaterialAxisPoint, FittedSolidPoint, ComputeOffsetInWidths,
-//          FindNearFaceOfCellAxis, FindFittedSolidPoint, FittedShearPoint, CellFittedPoints, FindFittedFaces,
-//          FittedPositionReader,
+//          FindNearFaceOfCellAxis, GivenNormalVelocity, FindGivenNormalVelocity, FindFittedSolidPoint,
+//          FittedShearPoint, CellFittedPoints, FindFittedFaces, FittedPositionReader,
 //          ComputeIsQuarterFitted, AxisFit, FindAxisFit, FittedShearTerms, ApplyFitTerms, ComputeJoinedQuarterVolume,
 //          CellAxisFits, FindFitsOfPair, CheckAndSortFittedTerms, BuildFittedPointsOfCell, ComputeHasFaceInertia,
 //          ApplyGivenStretchFaces, ApplyCoefficientScale, SolidFacePlane, ReadAxesColumn, ReadHalfSize,
@@ -2069,7 +2069,9 @@ struct FittedSolidPoint {
   // the solid, with the sort key of the surface point. face_piece_index is grid::kNoIndex. Used when !is_material.
   NearbyFacePosition position{};
   Vec3 surface_point{};  // m, world. Used when !is_material.
-  Vec3 velocity{};  // m/s, world: the solid's at the surface point.
+  // m/s, world: the solid's at the surface point, except along the axis of a face piece of the cell the surface point
+  // lies on (FindGivenNormalVelocity), which is the given normal velocity of that piece's blocked part.
+  Vec3 velocity{};
 };
 
 // The offset of `point` from `centre` in cell widths (each component divided by `cell_width`).
@@ -2101,6 +2103,73 @@ FindNearFaceOfCellAxis(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell,
   return lowest_entry;
 }
 
+// The given normal velocity (m/s along +axis) of the face piece of the active cell at `cell` that a solid's surface
+// point lies on, and that axis.
+struct GivenNormalVelocity {
+  bool is_found = false;  // False: the point lies on no blocked face piece of the cell, or the normal is off its axis.
+  Axis axis = Axis::kX;
+  double velocity = 0;  // m/s along +axis: solid_volume_rate over the blocked area of the piece.
+};
+
+// Finds the face piece of the active cell at `cell` that `surface_point` (m, world) lies on, for a solid surface of
+// normal `normal_out_of_solid` (unit) there, and gives the normal velocity of the piece's blocked part. The piece is
+// the first one, in ascending face place order (FindFacePieces), that has a blocked part (open_area below its area),
+// whose axis is the normal's to within kSolidPlaneTolerance, whose plane lies within kSolidPlaneTolerance x
+// `cell_width` of the point and whose extent on the two other axes, widened by the same length, holds the point. Its
+// velocity is the piece's solid_volume_rate over its blocked area: the geometry's solid_normal_velocity, which a face
+// given at a profile on a closed side carries (decision 47), and the solid's own motion otherwise. None found:
+// is_found false.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): the point and the normal are named at the one call.
+FLUIDITY_CPU_AND_GPU inline GivenNormalVelocity FindGivenNormalVelocity(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    Vec3 surface_point,
+    Vec3 normal_out_of_solid,
+    double cell_width
+) {
+  GivenNormalVelocity result;
+  const double tolerance_length = kSolidPlaneTolerance * cell_width;
+  const grid::CellFacePieces pieces = grid::FindFacePieces(inputs.tables, cell);
+  for (int piece_number = 0; piece_number < pieces.count; ++piece_number) {
+    const grid::FacePlaceIndex face = pieces.faces[piece_number];
+    const Axis axis = grid::ToAxis(face);
+    const bool is_normal_along_axis =
+        math::Abs(math::ComputeAlongAxis(normal_out_of_solid, axis)) >= 1.0 - kSolidPlaneTolerance;
+    if (!is_normal_along_axis) {
+      continue;
+    }
+    const pressure::FacePieceGeometry& piece = inputs.geometry.face_pieces[face.value];
+    const double piece_area = grid::ComputeFaceArea(inputs.tables, face);
+    const double blocked_area = piece_area - piece.open_area;
+    if (!(blocked_area > 0.0)) {
+      continue;
+    }
+    const Vec3 piece_centre = grid::ComputeFacePosition(inputs.tables, face);
+    const grid::SizeLevel piece_size_level = grid::ToSizeLevel(inputs.tables, grid::ToCellBlockIndex(face));
+    const double half_piece_width = 0.5 * grid::ComputeCellWidth(inputs.tables.frame, piece_size_level);
+    bool is_on_piece = true;
+    for (int axis_number = 0; axis_number < 3; ++axis_number) {
+      const Axis other_axis = static_cast<Axis>(axis_number);
+      const double distance = math::Abs(
+          math::ComputeAlongAxis(surface_point, other_axis) - math::ComputeAlongAxis(piece_centre, other_axis)
+      );
+      const double reach = other_axis == axis ? tolerance_length : half_piece_width + tolerance_length;
+      if (!(distance <= reach)) {
+        is_on_piece = false;
+      }
+    }
+    if (!is_on_piece) {
+      continue;
+    }
+    result.is_found = true;
+    result.axis = axis;
+    result.velocity = piece.solid_volume_rate / blocked_area;
+    return result;
+  }
+  return result;
+}
+// NOLINTEND(bugprone-easily-swappable-parameters)
+
 // Finds the solid point of the fit of the active cell at `cell` (decision 46 of design 06).
 //
 // Method: a cell whose liquid touches a solid surface in the cell (liquid_covered_area above 0) looks first for a
@@ -2118,6 +2187,11 @@ FindNearFaceOfCellAxis(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell,
 //   from the cell centre; an axis with no such face has none.
 //   The fit of the axis reads the unknown w of that face there, and the stick is measured from the cell centre to the
 //   face centre. No near face outside the cell's own is read.
+//   The velocity of a solid point is the solid's at the surface point, except for its component along the normal
+//   when the point lies on a blocked face piece of the cell perpendicular to the normal (FindGivenNormalVelocity):
+//   that component is the piece's given normal velocity, so a face given at a profile on a closed side (decision 47)
+//   gives the fit the flow it gives the pressure stages. A free solid keeps its own motion: its point is the unknown
+//   R xi.
 // Units: positions in m and in cell widths as stated; velocity in m/s.
 // Requires: `cell` is an active place of the tables; solids and the geometry cover it.
 FLUIDITY_CPU_AND_GPU inline FittedSolidPoint
@@ -2182,6 +2256,20 @@ FindFittedSolidPoint(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell) {
   const contact::Solid& nearest_solid = inputs.solids[result.solid_index];
   result.velocity =
       contact::ComputeSolidVelocity(nearest_solid, nearest_solid.pose_at_step_start, result.surface_point);
+  if (FindFreeSolidEntry(inputs.records, result.solid_index) >= 0) {
+    return result;
+  }
+  const GivenNormalVelocity given =
+      FindGivenNormalVelocity(inputs, cell, result.surface_point, nearest.normal_out_of_solid, cell_width);
+  if (given.is_found) {
+    if (given.axis == Axis::kX) {
+      result.velocity.x = given.velocity;
+    } else if (given.axis == Axis::kY) {
+      result.velocity.y = given.velocity;
+    } else {
+      result.velocity.z = given.velocity;
+    }
+  }
   return result;
 }
 
