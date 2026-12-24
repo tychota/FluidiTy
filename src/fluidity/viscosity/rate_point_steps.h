@@ -790,7 +790,8 @@ FLUIDITY_CPU_AND_GPU inline double ComputeQuarterVolume(
 // Only the pressure geometry is read, so a near material face that blocks part of its piece crosses the cells it joins,
 // whether or not its material_faces entry has a blocking_face_index: the piece's open area share is then strictly
 // between 0 and 1. The edge points at those cells are fitted points, and no edge point applies (m2) at such a face. A
-// face that blocks all of its piece (open area 0) crosses nothing. This is a choice of the builder and an owner item.
+// face that blocks all of its piece (open area 0) crosses nothing. This is a choice of the builder, left for the
+// project owner to confirm.
 FLUIDITY_CPU_AND_GPU inline bool ComputeIsEdgeCellCrossed(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell) {
   const auto is_crossed_share = [](double share) {
     return share > kSolidPlaneTolerance && share < 1.0 - kSolidPlaneTolerance;
@@ -920,7 +921,7 @@ FLUIDITY_CPU_AND_GPU inline EdgeFrame FindEdgeFrame(
 // is 0, a departure from the open-connection rule for solids: the liquid beside it sticks to the material, which
 // carries it along (the near face unknown), so the wet quarters on its two sides are one body of liquid. Without
 // this, a fully blocked face between two wet cells would leave the wet quarters of an edge unconnected and the edge
-// would fail kLiquidAtEdgeNotConnected. This is an owner item.
+// would fail kLiquidAtEdgeNotConnected. This is a choice of the builder, left for the project owner to confirm.
 //
 // The clause is read wherever a connection is: the connection of an edge's wet quarters and, through the same
 // function, the pair search of rule (b), which walks from cell to cell across connections. A near face whose entry has
@@ -1295,7 +1296,7 @@ FLUIDITY_CPU_AND_GPU inline bool ComputeIsEveryCoefficientZero(const PointSolid&
 }
 
 // Chooses the solid a rate point stores and folds the others into `rate_from_solids`: the stored solid is the lowest
-// solid index of `terms` (A60) that has a coefficient other than 0, with its coefficients R; each other solid's term
+// solid index of `terms` that has a coefficient other than 0, with its coefficients R; each other solid's term
 // stays in rate_from_solids, a fixed or driven one already there at its velocity, a free one added here at its motion
 // before pressure, R . xi_before.
 FLUIDITY_CPU_AND_GPU inline PointSolid
@@ -1558,7 +1559,7 @@ struct StretchPointOutputs {
   DeformationRatePoint* points;  // 3 entries.
   FaceCoefficient* coefficients;  // The whole coefficient array; the cell's start at first_coefficient.
   std::int32_t first_coefficient;  // Index into `coefficients` of the first coefficient of the x point.
-  PointSolid* solids;  // 3 entries: the solid each point stores beside it (A60), solid_index -1 for none.
+  PointSolid* solids;  // 3 entries: the solid each point stores beside it, solid_index -1 for none.
 };
 
 // Adds what the closed face piece `face` (open area 0) of the active cell at `cell` gives the stretch point of its
@@ -1720,8 +1721,8 @@ FLUIDITY_CPU_AND_GPU inline StretchPieceResult ApplyStretchPiece(
 //   w: it adds c = sign x blocked_area / open_volume on the w of every such set (kFirstMaterialUnknown + its entry,
 //   after the open pieces' coefficients of the point, by piece then entry) and sign x (solid_volume_rate - the sets'
 //   coverage_volume_rate) / open_volume to rate_from_solids, the piece's flow without the materials' shares
-//   (ApplyBlockingMaterialStretchPiece, ApplyBlockingMaterialCoefficients). A
-//   closed piece that is not a near material face and whose centre lies in or on a free solid (rule M's (m3) test)
+//   (ApplyBlockingMaterialStretchPiece, ApplyBlockingMaterialCoefficients). A closed
+//   piece that is not a near material face and whose centre lies in or on a free solid (rule M's (m3) test)
 //   moves with the solid's unknown motion xi: it adds sign x area / open_volume times the solid's velocity along the
 //   axis at the piece's centre, R xi, to the coefficients R of that solid, and nothing to rate_from_solids. An open
 //   piece whose blocked part a free solid blocks (the nearest solid as below) moves that part with xi the same way:
@@ -2172,7 +2173,8 @@ FLUIDITY_CPU_AND_GPU inline GivenNormalVelocity FindGivenNormalVelocity(
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
-// Finds the solid point of the fit of the active cell at `cell` (decision 46 of design 06).
+// Finds the solid point of the fit of the active cell at `cell`: the surface point of the nearest solid that has a
+// finite slip length, or the material's position of each axis.
 //
 // Method: a cell whose liquid touches a solid surface in the cell (liquid_covered_area above 0) looks first for a
 //   solid, from c, the centre of that surface. The solids considered are those of a finite slip length (a
@@ -2645,10 +2647,10 @@ BuildFittedPointsOfCell(const EdgeShearInputs& inputs, grid::CellPlaceIndex cell
   return {};
 }
 
-// Gives the faces of a cell's three stretch points that have no face inertia their value (step 5 of design 06): the
-// stored coefficient becomes 0, the entry stays, and coefficient x velocity_before_pressure of the face goes into the
-// point's rate_from_solids. A face with inertia and a near face's unknown (kFirstMaterialUnknown and above) are left as
-// they are.
+// Gives the faces of a cell's three stretch points that have no face inertia their value (a face with no inertia is
+// given, not solved): the stored coefficient becomes 0, the entry stays, and coefficient x velocity_before_pressure of
+// the face goes into the point's rate_from_solids. A face with inertia and a near face's unknown
+// (kFirstMaterialUnknown and above) are left as they are.
 // Fails: kNotFinite when the new rate_from_solids is not finite (magnitude the value).
 // Requires: `points` are the three stretch points of one cell, `coefficients` the array they index into.
 FLUIDITY_CPU_AND_GPU inline RatePointItemResult

@@ -12,7 +12,7 @@
 //   records are plain data (no pointer, no host container), so the CPU and the GPU read the same bytes. Each has its
 //   padding at the end only: a record that left padding in the middle could be copied to the GPU with another layout
 //   than the CPU's.
-//   A free solid has slip length 0 (it sticks, design 06 decision 45) and no solid-flow face: the liquid at a point Q
+//   A free solid has slip length 0 (it sticks to the liquid) and no solid-flow face: the liquid at a point Q
 //   of its surface has the rigid velocity V + Omega x (Q - origin) of its motion. A rate point reads that velocity, not
 //   a slip length. Example: a free cube of 0.2 kg and 0.1 m side at the origin: mass 0.2, inertia 3.33e-4 kg m^2 on the
 //   diagonal (0.2 x 0.1^2 / 6), origin (0, 0, 0), solid_entry its index in the rate point inputs' solids.
