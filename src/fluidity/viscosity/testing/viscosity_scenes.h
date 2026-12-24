@@ -172,8 +172,10 @@ struct LiquidBlockInAirSettings {
 
 // A column of syrup under gravity: 0.1 x 0.1 x 0.2 m, cells of `cell_width` (8 x 8 x 16 cells at 0.0125 m), syrup of
 // `viscosity` and `density` up to z `surface_height`, the top open. Solids: 1 the domain box, its sides and bottom
-// closed, slip length 0. The velocity before pressure is 0; the step loop adds gravity.
+// closed, slip length 0. The velocity before pressure is 0; the step loop adds gravity. With `layout` kSizeChange the
+// cells above z 0.1 are 2 `cell_width` wide (the cell counts are even), so the size change lies at half the height.
 struct SyrupColumnSettings {
+  SceneLayout layout = SceneLayout::kSameSize;
   double cell_width = 0.0125;  // m.
   double viscosity = 10;  // Pa s.
   double density = 1400;  // kg/m3.
@@ -192,7 +194,11 @@ struct SyrupColumnSettings {
 // and
 //   x 1 are given at u_x = `stretch_rate` x, in both arrays. Every other velocity before pressure is 0: a test sets the
 //   stretched field u = (a x, 0, -a z) in the liquid.
+// With `layout` kSizeChange the grid is 16 x 4 x 16 cells of 1/16 m over [0, 1] x [0, 1/4] x [0, 1] and the cells above
+//   z 0.5 are 1/8 m wide (8 x 2 x 4 of them over the upper half), so the size change lies at z 0.5 and a surface above
+//   it cuts the big cells.
 struct StretchedLayerSettings {
+  SceneLayout layout = SceneLayout::kSameSize;
   double stretch_rate = 0.1;  // 1/s: a, the rate of u_x = a x.
   double viscosity = 1;  // Pa s.
   double density = 1000;  // kg/m3.

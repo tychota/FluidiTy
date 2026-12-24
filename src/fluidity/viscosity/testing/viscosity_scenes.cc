@@ -1576,8 +1576,13 @@ SceneResult BuildViscousScene(const SyrupColumnSettings& settings) {
   }
   const GridCells cells = {.x = across_cells, .y = across_cells, .z = high_cells};
   const Vec3 high_corner = ToBoxCorner(cells, settings.cell_width);
+  // The size change lies at half the height: small cells below, big cells above.
+  const contact::DomainBox split_box = {
+      .low_corner = {},
+      .high_corner = {.x = high_corner.x, .y = high_corner.y, .z = 0.5 * high_corner.z},
+  };
   std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
-      BuildLayoutGrid(SceneLayout::kSameSize, settings.cell_width, cells, {});
+      BuildLayoutGrid(settings.layout, settings.cell_width, cells, split_box);
   if (!test_grid.has_value()) {
     return std::unexpected(test_grid.error());
   }
@@ -1619,13 +1624,19 @@ SceneResult BuildViscousScene(const StretchedLayerSettings& settings) {
     return BuildBadInput();
   }
   constexpr int kCellsAlongX = 16;
-  constexpr int kCellsAlongY = 2;
   constexpr int kCellsAlongZ = 16;
   constexpr double kCellWidth = 1.0 / kCellsAlongX;
-  const GridCells cells = {.x = kCellsAlongX, .y = kCellsAlongY, .z = kCellsAlongZ};
+  // A size change needs a channel two big cells across: 4 small cells along y.
+  const int cells_along_y = settings.layout == SceneLayout::kSameSize ? 2 : 4;
+  const GridCells cells = {.x = kCellsAlongX, .y = cells_along_y, .z = kCellsAlongZ};
   const Vec3 high_corner = ToBoxCorner(cells, kCellWidth);
+  // The size change lies at z 0.5: small cells below, big cells above.
+  const contact::DomainBox split_box = {
+      .low_corner = {},
+      .high_corner = {.x = high_corner.x, .y = high_corner.y, .z = 0.5},
+  };
   std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
-      BuildLayoutGrid(SceneLayout::kSameSize, kCellWidth, cells, {});
+      BuildLayoutGrid(settings.layout, kCellWidth, cells, split_box);
   if (!test_grid.has_value()) {
     return std::unexpected(test_grid.error());
   }
