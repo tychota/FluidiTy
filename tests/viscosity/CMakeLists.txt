@@ -291,6 +291,18 @@ target_compile_definitions(
 )
 
 fluidity_add_test(
+  analytic_scenes_functional_test
+  SOURCES
+  analytic_scenes.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
   joint_solve_coupled_functional_test
   SOURCES
   joint_solve_coupled.test.cc
