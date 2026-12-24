@@ -1,0 +1,29 @@
+src/fluidity/viscosity/testing/viscosity_scenes.cc
+  s_3c9d154010e85d::t_1d362eaf05c6e3 2154-2367,2380-2381,2390
+  s_3c9d154010e85d::t_99113bb86607ab 2368-2379,2382-2384,2387-2389,2391,2400-2403
+src/fluidity/viscosity/testing/viscosity_scenes.h
+  s_3c9d154010e85d::t_e906850c2fff25 32-35,56,303-344,637-639
+docs/known-open-physics.md
+  s_3c9d154010e85d::t_80faa85db7f269 25
+tests/viscosity/inclined_solid.test.cc
+  s_3c9d154010e85d::t_2df48885f109dd 1-212
+  s_3c9d154010e85d::t_28be7ede954f8b 213
+tests/viscosity/CMakeLists.txt
+  s_3c9d154010e85d::t_a838ba72893b1e 293-304,336-350
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c58061d0fdda073e1c4e4f36698d8dc7b847f522",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
