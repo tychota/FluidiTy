@@ -1,0 +1,19 @@
+src/fluidity/viscosity/rate_points.fitted.test.cc
+  s_3c9d154010e85d::t_60a83b836d69b2 21,31,37,39,44,235-308
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5058c57a06203f917ce60574a77ed346307d27da",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "unknown"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
