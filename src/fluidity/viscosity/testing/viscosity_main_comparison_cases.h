@@ -66,11 +66,6 @@ inline constexpr double kExtensionNormalTraction = -2.0;  // Pa, with the pressu
 // The scale that `main` divides a traction error by (Pa): the `/ 2.0` of line 158.
 inline constexpr double kExtensionTractionScale = 2.0;
 
-// The cells where `main` reads the normal traction are the two columns beside the change. Line 148 of that file:
-// `cell_x != resolution / 2 - 1 && cell_x != resolution / 2` skips every other cell. Here the columns are the same
-// ones (x index n / 2 - 1 and n / 2); each has the cells of the depth (2 here) and of the height n.
-inline constexpr int kExtensionColumnsBesideChange = 2;
-
 // The shear matrix rows that `main` reads are those whose lowest cell has x index n / 2 - 2 or n / 2: the edges at
 // x = 0.5 - w and x = 0.5 + w, one cell to either side of the change. Line 174 of that file:
 // the test of `low_x` there skips every other matrix row, and the axes are (x, y), here (x, z). The edge planes, in

@@ -191,7 +191,8 @@ std::optional<double> FindShearViscosity(double weight, double cell_width, doubl
 }
 
 // Solves one step of the run's scene under `settings`, from the velocity before pressure the run holds, and prints the
-// counts under `name` (decision 36). A null optional, with a test failure, when the step fails; else the seconds.
+// counts under `name` (every scene test prints its outer and inner iteration counts). A null optional, with a test
+// failure, when the step fails; else the seconds.
 std::optional<double> SolveOneStep(AnalyticRun& run, const ViscositySettings& settings, const std::string& name) {
   const auto start = std::chrono::steady_clock::now();
   const std::expected<std::vector<ViscosityResult>, ViscosityFailure> results =
@@ -386,6 +387,12 @@ TEST(ViscosityMainComparison, PlanarExtension_TractionMatchesMainAtTwelveCases) 
         EXPECT_EQ(measurement->normal_count[0], cells_per_side);
         EXPECT_EQ(measurement->normal_count[1], cells_per_side);
         EXPECT_GT(measurement->shear_count, 0U);
+        // The pressure constant removed above is the mean normal traction of the cells read. The box is closed, so the
+        // solve gives its pressure the mean 0 Pa; with equal cells the mean of p is 0, and the traction 2 mu du/dx - p
+        // is one constant C across the change (no shear), so C is the mean of 2 mu du/dx = 2 mu (du/dx is 1 1/s): the
+        // mean of 2 and 2 ratio over the two sides, 1 + ratio Pa. A uniform offset of the traction would pass the
+        // errors above, which have the mean removed; this check catches it.
+        EXPECT_NEAR(measurement->pressure_constant, 1.0 + ratio, 1e-3 * (1.0 + ratio));
         EXPECT_LE(measurement->normal_rms, main_comparison::kExtensionNormalRmsLimit);
         EXPECT_LE(measurement->normal_max, main_comparison::kExtensionNormalMaxLimit);
         EXPECT_LE(measurement->shear_max, main_comparison::kExtensionShearTractionLimit);
