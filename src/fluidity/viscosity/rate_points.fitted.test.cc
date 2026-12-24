@@ -633,7 +633,7 @@ TEST(BuildRatePoints, ListByFace_HoldsTheUsesOfTheCoefficientsByRatePointIndex) 
   }
   ASSERT_EQ(snapshot->first_use_of_face.size(), face_places + 1);
   EXPECT_EQ(snapshot->first_use_of_face[0], 0U);
-  EXPECT_EQ(snapshot->first_use_of_face[face_places], snapshot->coefficients.size());
+  ASSERT_EQ(snapshot->first_use_of_face[face_places], snapshot->coefficients.size());
   ASSERT_EQ(snapshot->point_uses.size(), snapshot->coefficients.size());
   int face_with_two_points_count = 0;
   for (std::size_t face = 0; face < face_places; ++face) {
@@ -964,8 +964,9 @@ TEST(BuildRatePoints, FirstPointOfBlock_BoundsTheRunOfEachBlock) {
   ASSERT_TRUE(snapshot.has_value());
   ASSERT_EQ(snapshot->first_point_of_block.size(), 3U);
   EXPECT_EQ(snapshot->first_point_of_block[0], 0U);
-  EXPECT_EQ(snapshot->first_point_of_block[2], snapshot->points.size());
+  ASSERT_EQ(snapshot->first_point_of_block[2], snapshot->points.size());
   const std::vector<std::uint32_t> blocks = FindBlockOfEachPoint(*fixture, *snapshot);
+  ASSERT_EQ(blocks.size(), snapshot->points.size());
   for (std::uint32_t block = 0; block < 2; ++block) {
     EXPECT_LT(snapshot->first_point_of_block[block], snapshot->first_point_of_block[block + 1]) << "block " << block;
     for (std::uint32_t point = snapshot->first_point_of_block[block]; point < snapshot->first_point_of_block[block + 1];
@@ -993,6 +994,7 @@ TEST(BuildRatePoints, FirstPointOfBlockOfARange_IsZeroBeforeAndTheTotalAfter) {
 
   ASSERT_TRUE(BuildRatePoints(fixture->inputs({.first_block = 0, .block_count = 1}), fixture->buffers()).has_value());
   const RatePointsSnapshot lower = ReadRatePoints(fixture->buffers());
+  ASSERT_EQ(lower.first_point_of_block.size(), 3U);
   EXPECT_EQ(lower.first_point_of_block[0], 0U);
   EXPECT_EQ(lower.first_point_of_block[1], lower.points.size());
   EXPECT_EQ(lower.first_point_of_block[2], lower.points.size());

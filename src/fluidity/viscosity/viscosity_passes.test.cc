@@ -95,14 +95,17 @@ std::unique_ptr<RatePointFixture> BuildChannel(testing::SceneLayout layout, int 
   );
 }
 
-// The liquid volume of the channel: 2/n x 2/n x 1 m3 for one size, 4/n x 4/n x 1 for two.
-double ComputeChannelVolume(testing::SceneLayout layout) {
-  const double footprint = layout == testing::SceneLayout::kSameSize ? 2.0 / 8.0 : 4.0 / 8.0;
+// The liquid volume of the channel of `cells_across_height` cells n: 2/n x 2/n x 1 m3 for one size, 4/n x 4/n x 1 for
+// two.
+double ComputeChannelVolume(testing::SceneLayout layout, int cells_across_height) {
+  const auto cell_count = static_cast<double>(cells_across_height);
+  const double footprint = layout == testing::SceneLayout::kSameSize ? 2.0 / cell_count : 4.0 / cell_count;
   return footprint * footprint;
 }
 
 void CheckLinearShearPower(testing::SceneLayout layout) {
-  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(layout);
+  constexpr int kCellsAcrossHeight = 8;
+  const std::unique_ptr<RatePointFixture> fixture = BuildChannel(layout, kCellsAcrossHeight);
   ASSERT_NE(fixture, nullptr);
   ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*fixture).has_value());
   std::optional<pressure::HeldFaceValues<double>> velocity = BuildFaceArray(*fixture, 0.0);
@@ -118,7 +121,7 @@ void CheckLinearShearPower(testing::SceneLayout layout) {
       ComputePowerLostToViscosity(fixture->buffers(), velocity->values);
   ASSERT_TRUE(power.has_value());
   // 1 Pa s x shear^2 x volume.
-  const double expected_power = kShear * kShear * ComputeChannelVolume(layout);
+  const double expected_power = kShear * kShear * ComputeChannelVolume(layout, kCellsAcrossHeight);
   EXPECT_NEAR(*power, expected_power, 1e-10 * expected_power);
 }
 

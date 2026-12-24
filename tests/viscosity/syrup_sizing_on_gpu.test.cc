@@ -15,9 +15,9 @@
 // counts are written; the decision on the inner limit of 256 and on the outer direction is taken on these numbers, so
 // a run that needs more is a finding to send back, not a number to hide.
 //
-// The scene is not the design's pour. Decision 6 sizes a stream of 2 cm poured into a box of 0.4 x 0.4 x 0.3 m and
-// settling for 10 s, which needs the particles and the steps of a whole run; no builder of that scene exists in the
-// viscosity tests. This column holds the pour's liquid and cell sizes at rest, so the counts it prints are a lower
+// The scene is not the design's pour. The design's syrup scene is a stream of 2 cm poured into a box of 0.4 x 0.4 x 0.3
+// m and settling for 10 s, which needs the particles and the steps of a whole run; no builder of that scene exists in
+// the viscosity tests. This column holds the pour's liquid and cell sizes at rest, so the counts it prints are a lower
 // estimate of a moving scene's: its only shear is the wall layers of one step of gravity.
 //
 // Memory: the rate point buffers, on the GPU and in the CPU copy of the scene, keep room for 6 rate points for each

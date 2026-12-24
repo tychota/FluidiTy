@@ -550,10 +550,11 @@ TEST(RunViscousSceneSteps, CarriedPressureOfAnotherSize_IsBadInput) {
 // sticking at the x ends (ShearChannelSettings::ends_stick; the free-slip ends of the default scene leave the shear
 // stress of the first column of z faces with no opposite side, a drift of 8e-4).
 //
-// Same size: the profile is a fixed point to the solve's tolerance. The largest error is 1.5e-10 m/s (measured); the
-// bound is 1e-9 relative to the plate speed, the round-off of 10 steps (the design's 1e-10 is one step's words). A
-// 1e-3 relative error in one rate point coefficient moves it to 7.6e-7 (a run with the first stored coefficient of the
-// first rate point times 1.001, in the report of fix round 1), 760 times the bound.
+// Same size: the profile is a fixed point to the solve's tolerance. The largest error is 1.5e-10 m/s (measured): the
+// inner solve stops at 1e-10 of the largest momentum entry (ViscositySettings' default tolerance), so each step can
+// leave about that much, and not round-off. The bound is 1e-9 relative to the plate speed, room for that stop over 10
+// steps (the design's 1e-10 is one step's words). A 1e-3 relative error in one rate point coefficient moves it to
+// 7.6e-7 (a run with the first stored coefficient of the first rate point times 1.001), 760 times the bound.
 constexpr double kSameSizeShearBound = 1e-9;  // Relative to the plate speed.
 
 TEST(JointSolve, LinearShearSameSize_StaysAtTheProfile) {

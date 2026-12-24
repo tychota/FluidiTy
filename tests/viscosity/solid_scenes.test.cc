@@ -382,12 +382,18 @@ TEST(ViscosityScene, NeutralCubeInShear_TurnsAtHalfTheShearRate) {
 // The turn rate is only held to the sign of the shear: the value is the end effect's, not the design's.
 TEST(ViscosityScene, NeutralCubeInShear_ShortChannelRecordsTheEndEffect) {
   const testing::FloatingCubeSettings settings = BuildNeutralCubeSettings(kShearDomainSide, 9.5);
-  const NeutralCubeRun brief = SolveNeutralCube(settings, "neutral cube in shear, 0.12 m long");
-  ASSERT_TRUE(brief.is_ok);
-  std::cout << "short channel: turn rate " << brief.turn_rate << " rad/s (the design's 0.1; recorded 0.1174), speed "
-            << "along x " << brief.speed_along_x << " m/s (the liquid's " << brief.liquid_speed_at_centre << ")\n";
-  EXPECT_NEAR(brief.speed_along_x, brief.liquid_speed_at_centre, 0.05 * brief.liquid_speed_at_centre);
-  EXPECT_GT(brief.turn_rate, 0.0);
+  const NeutralCubeRun short_channel = SolveNeutralCube(settings, "neutral cube in shear, 0.12 m long");
+  ASSERT_TRUE(short_channel.is_ok);
+  std::cout << "short channel: turn rate " << short_channel.turn_rate
+            << " rad/s (the design's 0.1; recorded 0.1174), speed "
+            << "along x " << short_channel.speed_along_x << " m/s (the liquid's "
+            << short_channel.liquid_speed_at_centre << ")\n";
+  EXPECT_NEAR(
+      short_channel.speed_along_x,
+      short_channel.liquid_speed_at_centre,
+      0.05 * short_channel.liquid_speed_at_centre
+  );
+  EXPECT_GT(short_channel.turn_rate, 0.0);
 }
 
 // ---- The floating box ----

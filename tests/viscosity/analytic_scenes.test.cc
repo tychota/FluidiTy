@@ -371,8 +371,10 @@ TEST(AnalyticScenes, LinearShearTwoViscosities_StressIsTheCouetteStress) {
     EXPECT_LT(relative_error, 0.05);
     total_seconds += measurement->cost.seconds;
   }
-  std::cout << "linear shear, two viscosities: " << total_seconds << " s of solves (limit 5)\n";
-  EXPECT_LT(total_seconds, 5.0);
+  std::cout << "linear shear, two viscosities: " << total_seconds << " s of solves (limit 5 in release)\n";
+  if constexpr (kIsReleaseBuild) {
+    EXPECT_LT(total_seconds, 5.0);
+  }
 }
 
 // ---- Linear shear, the force on the plate and the base ----
@@ -902,7 +904,9 @@ void CheckEnergyBalance(SceneLayout layout) {
   EXPECT_LT(relative_error, 1e-10);
   EXPECT_LT(power_difference, 1e-10);
   EXPECT_LT(push_difference, 1e-10);
-  EXPECT_LT(cost->seconds, 5.0);
+  if constexpr (kIsReleaseBuild) {
+    EXPECT_LT(cost->seconds, 5.0);
+  }
 }
 
 // The kinetic energy gained in one step equals the work of the solids minus the energy lost to viscosity minus the
@@ -1139,7 +1143,9 @@ TEST(AnalyticScenes, StretchedLayer_PressureAndStretchAreTheDerivedDiscreteValue
     EXPECT_EQ(air_stretch_count, surface_height < 0.54 ? 32U : 0U);
     EXPECT_LT(largest_rate_error, 1e-12);
     EXPECT_LT(largest_velocity_change, 1e-12);
-    EXPECT_LT(cost->seconds, 5.0);
+    if constexpr (kIsReleaseBuild) {
+      EXPECT_LT(cost->seconds, 5.0);
+    }
   }
 }
 
@@ -1392,7 +1398,9 @@ TEST(AnalyticScenes, SticksToSolids_SameSizeChannelKeepsTheLinearProfile) {
   ASSERT_TRUE(error.has_value());
   std::cout << "  largest |u - z| " << *error << " m/s (limit 1e-10)\n";
   EXPECT_LT(*error, 1e-10);
-  EXPECT_LT(cost.seconds, 5.0);
+  if constexpr (kIsReleaseBuild) {
+    EXPECT_LT(cost.seconds, 5.0);
+  }
 }
 
 // The same channel across a size change keeps u = z to 1e-10 m/s. Known open (docs/known-open-physics.md): the solve

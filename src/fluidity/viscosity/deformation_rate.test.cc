@@ -107,6 +107,8 @@ TEST(ComputeMixtureViscosity, NoIngredients_IsZero) {
 TEST(ComputeViscousEffectPerStep, MatchesDefinition) {
   // 1e-3 Pa s x 0.01 s / (1000 kg/m3 x (0.01 m)^2) = 1e-4.
   EXPECT_NEAR(ComputeViscousEffectPerStep(1e-3, 0.01, 1000, 0.01), 1e-4, 1e-15 * 1e-4);
+  // The design's second case, a syrup: 10 Pa s x 0.01 s / (1400 kg/m3 x (0.01 m)^2) = 1 / 1.4 = 0.714285714...
+  EXPECT_NEAR(ComputeViscousEffectPerStep(10, 0.01, 1400, 0.01), 1.0 / 1.4, 1e-15 * (1.0 / 1.4));
   // 2e-3 Pa s x 0.02 s / (1000 kg/m3 x (0.01 m)^2) = 4e-4; the step duration and the cell width differ.
   EXPECT_NEAR(ComputeViscousEffectPerStep(2e-3, 0.02, 1000, 0.01), 4e-4, 1e-15 * 4e-4);
 }

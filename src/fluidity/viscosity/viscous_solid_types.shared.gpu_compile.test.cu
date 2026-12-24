@@ -1,7 +1,8 @@
 // Proves that the shared header viscosity/viscous_solid_types.h compiles as GPU code: label no_gpu.
 //
 // The GPU function below is never launched. Compiling it in the CUDA container makes the CUDA compiler generate GPU
-// code that reads every field of the three records. The static_asserts run in device code too: the CUDA compiler checks
+// code that reads the fields of the three records, all but ViscousMaterialFace's blocked_area and coverage_volume_rate,
+// whose GPU layout only the static_asserts pin. The static_asserts run in device code too: the CUDA compiler checks
 // the sizes and offsets that the CPU compiler checks. A shared header that includes a CPU-only header fails to compile
 // in the CUDA container. That compile is the proof; the test only takes the function's address, which needs no GPU.
 

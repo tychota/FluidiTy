@@ -387,8 +387,13 @@ std::optional<SphereRun> BuildSettlingSphereRun(const SettlingSphereSettings& se
     ADD_FAILURE() << "the solved arrays did not build";
     return std::nullopt;
   }
-  EXPECT_EQ(fixture->scene->solids.size(), testing::kSettlingSphereEntry + 1);
-  EXPECT_EQ(fixture->scene->free_solids.size(), 1U);
+  const bool has_the_sphere_entry = fixture->scene->solids.size() == testing::kSettlingSphereEntry + 1;
+  const bool has_one_free_solid = fixture->scene->free_solids.size() == 1U;
+  if (!has_the_sphere_entry || !has_one_free_solid) {
+    ADD_FAILURE() << "the scene holds " << fixture->scene->solids.size() << " solids and "
+                  << fixture->scene->free_solids.size() << " free solids, not the sphere's";
+    return std::nullopt;
+  }
   SphereRun run;
   const ViscositySettings viscosity_settings;
   const auto start = std::chrono::steady_clock::now();

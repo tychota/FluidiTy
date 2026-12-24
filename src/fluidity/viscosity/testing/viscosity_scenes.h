@@ -457,11 +457,10 @@ struct SettlingSphereSettings {
 //   piece closed (open area 0, which also closes the 0.006 m2 that the material does not move) after FindLiquidSurface,
 //   with the flow of the blocked part, A_k w_before, as the piece's solid volume rate, because pressure's geometry
 //   cannot cut a face between two liquid cells to a share. A face that is only partly blocked would make its two cells
-//   crossed (fitted shear points), which the dense reference does not have. BuildRatePoints cannot build this scene
-//   yet: a closed piece joins no wet quarters around an edge, so the edges whose quarters only the near face joins give
-//   kLiquidAtEdgeNotConnected until near faces reach the rate points. With `has_near_material_face` false the scene is
-//   the twin that BuildRatePoints builds today: the face between cells 1 and 3 is an ordinary open liquid face with the
-//   velocity 0 before pressure, and no material blocks it.
+//   crossed (fitted shear points), which the dense reference does not have. BuildRatePoints builds this scene: the near
+//   face joins the wet quarters on its two sides around an edge, as a blocking material face does. With
+//   `has_near_material_face` false the scene is the open twin: the face between cells 1 and 3 is an ordinary open
+//   liquid face with the velocity 0 before pressure, and no material blocks it.
 // Equations: the pressure equations of the scene with one sealed gas blob (cell 0, `blob_reference_offset` Pa above
 //   its background at its connections), one blocking-material face (the closed face between cells 1 and 3, with the
 //   area the material blocks; none in the twin), one free solid (mass, inertia, motion before pressure and the pushes
@@ -492,7 +491,7 @@ struct CoupledTermsSceneSettings {
   };
   double added_volume_rate_of_cell_5 = 1e-6;  // m3/s.
   // Whether a material fully blocks the face between cells 1 and 3 (the scene of the reference), or the face is an
-  // open liquid face (the twin that BuildRatePoints builds today).
+  // open liquid face (the open twin).
   bool has_near_material_face = true;
   // Whether the plate is a free solid (the equations hold its mass, its pushes and its motion before pressure), or a
   // driven solid at the motion `solid_velocity` and `solid_angular_velocity` give: the liquid at its faces is given at

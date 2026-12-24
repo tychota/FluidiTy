@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -36,6 +37,7 @@
 #include "fluidity/pressure/pressure_buffers.h"
 #include "fluidity/pressure/pressure_buffers_access.h"
 #include "fluidity/pressure/testing/held_values.h"
+#include "fluidity/pressure/viscosity_geometry.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/fitted_change.h"
 #include "fluidity/viscosity/rate_point_steps.h"
@@ -468,9 +470,9 @@ TEST(BuildRatePoints, FreeBoxPartlyBlockedPiece_StretchPointStoresTheBoxMotion) 
 }
 
 // The free solid's momentum with the box moving and the liquid at rest: its mass block times its motion plus, for each
-// matrix row, the stored coefficient R of the row times the scaled rate of every point that stores the box. The scaled
-// rates are not 0 (the box moves against the liquid), so a missing R^T term or a factor on the mass block shows. The
-// expectation is added by hand from the stored arrays, in an order of its own, so it is close to the pass within
+// matrix row, the stored coefficient R of that matrix row times the scaled rate of every point that stores the box. The
+// scaled rates are not 0 (the box moves against the liquid), so a missing R^T term or a factor on the mass block shows.
+// The expectation is added by hand from the stored arrays, in an order of its own, so it is close to the pass within
 // rounding, not equal.
 TEST(ComputeMomentumFromVelocity, MovingBox_IsMassTimesMotionPlusRTimesScaledRates) {
   std::optional<SolidsScene> scene = BuildSolidsScene(ComputeRotation, kTurn, false, BoxKind::kTwoCells);
@@ -803,8 +805,9 @@ TEST(ComputeMomentumFromVelocity, UnitNearFaceVelocity_GivesMassPlusSquaredCoeff
   for (int value = 0; value < 6; ++value) {
     EXPECT_NEAR(solid_momentum->data()[value], 0.0, 1e-12);
   }
-  // The power lost with the near face at 1 m/s against the liquid at rest differs from the one with every near face and
-  // the box at rest, which keeps the part g of the moving box.
+  // The power lost with the near face at 1 m/s against the liquid at rest is above 0; with every near face and the box
+  // at rest it is 0 exactly: the liquid is at rest too, and no rate point of this scene has a known solid velocity in
+  // its g (measured: 0).
   const std::expected<double, ViscosityFailure> moving = ComputePowerLostToViscosity(
       fixture.buffers(),
       at_rest->values,
@@ -818,8 +821,7 @@ TEST(ComputeMomentumFromVelocity, UnitNearFaceVelocity_GivesMassPlusSquaredCoeff
   const std::expected<double, ViscosityFailure> resting =
       ComputePowerLostToViscosity(fixture.buffers(), at_rest->values, still, box_still);
   ASSERT_TRUE(resting.has_value());
-  EXPECT_GE(*resting, 0.0);  // The box and the faces on it are moving in g, so it is not 0.
-  EXPECT_NE(*resting, *moving);
+  EXPECT_EQ(*resting, 0.0);
   // Arrays of another size than the rate points hold are kBadInput.
   const std::vector<double> too_few(1, 0.0);
   const std::expected<double, ViscosityFailure> wrong =
@@ -1101,6 +1103,103 @@ TEST(ComputeIsOpenConnection, ClosedFace_IsAConnectionOnlyWithABlockingMaterialE
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
+
+// The solids of a tie: the domain box of `inputs` at index 0, then two equal boxes of a tenth of a cell width on a side
+// whose centres lie 0.3 cell widths from `point` (m, world) along +x, so that both are 0.25 cell widths from the point
+// to the bit.
+std::array<contact::Solid, 3> BuildTwinBoxesBesideAPoint(const EdgeShearInputs& inputs, Vec3 point, double cell_width) {
+  std::array<contact::Solid, 3> solids{};
+  solids[0] = inputs.solids[0];
+  for (std::size_t solid_index = 1; solid_index < solids.size(); ++solid_index) {
+    contact::Solid& box = solids[solid_index];
+    box.shape = contact::SolidShape::kBox;
+    box.solid_id = static_cast<std::uint32_t>(solid_index + 1);
+    box.pose_at_step_start.origin = {.x = point.x + (0.3 * cell_width), .y = point.y, .z = point.z};
+    box.half_size = {.x = 0.05 * cell_width, .y = 0.05 * cell_width, .z = 0.05 * cell_width};
+  }
+  return solids;
+}
+
+// The solid that blocks a piece: of two boxes at the same distance from the piece's centre, the lower solid index; a
+// nearer box wins over the lower index; a box of slip length +infinity is left out even when it is the nearer; the
+// domain box is never taken; and with no box within kBlockingSolidReach (1.5) cell widths, -1.
+TEST(FindBlockingSolidOfPiece, EqualDistances_TakeTheLowerIndexOfFiniteSlip) {
+  const testing::ClosedBoxSettings settings{.n = 4};
+  const std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(settings);
+  ASSERT_NE(fixture, nullptr);
+  std::vector<double> cell_viscosity;
+  EdgeShearInputs inputs = fixture->ToStepInputs(cell_viscosity);
+  ASSERT_GE(inputs.solid_count, 1);
+  ASSERT_EQ(inputs.solids[0].shape, contact::SolidShape::kDomainBox);
+  const grid::CellPlaceIndex cell =
+      grid::FindCellPlace(inputs.tables, grid::ToCellId(grid::SizeLevel{0}, {.x = 1, .y = 1, .z = 1}));
+  ASSERT_NE(cell.value, grid::kNoIndex);
+  const grid::FacePlaceIndex face = grid::FindFacePieces(inputs.tables, cell).faces[0];
+  const Vec3 piece_centre = grid::ComputeFacePosition(inputs.tables, face);
+  std::array<contact::Solid, 3> solids = BuildTwinBoxesBesideAPoint(inputs, piece_centre, settings.w);
+  std::array<double, 3> slip_lengths = {0.0, 0.0, 0.0};
+  inputs.solids = solids.data();
+  inputs.solid_slip_length = slip_lengths.data();
+  inputs.solid_count = static_cast<int>(solids.size());
+  EXPECT_EQ(FindBlockingSolidOfPiece(inputs, face, settings.w), 1);
+
+  slip_lengths[1] = std::numeric_limits<double>::infinity();
+  EXPECT_EQ(FindBlockingSolidOfPiece(inputs, face, settings.w), 2);
+
+  slip_lengths[1] = 0.0;
+  solids[2].pose_at_step_start.origin.x = piece_centre.x + (0.2 * settings.w);
+  EXPECT_EQ(FindBlockingSolidOfPiece(inputs, face, settings.w), 2);
+  slip_lengths[2] = std::numeric_limits<double>::infinity();
+  EXPECT_EQ(FindBlockingSolidOfPiece(inputs, face, settings.w), 1);
+
+  solids[1].pose_at_step_start.origin.x = piece_centre.x + (3.0 * settings.w);
+  EXPECT_EQ(FindBlockingSolidOfPiece(inputs, face, settings.w), -1);
+}
+
+// The solid point of a fitted cell: of two boxes at the same distance from the covered centre, the lower solid index; a
+// nearer box wins over the lower index; a box of slip length +infinity is left out; and with only free-slip boxes in
+// reach the cell has no solid point and is not at a material.
+TEST(FindFittedSolidPoint, EqualDistances_TakeTheLowerIndexOfFiniteSlip) {
+  const testing::ClosedBoxSettings settings{.n = 4};
+  const std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(settings);
+  ASSERT_NE(fixture, nullptr);
+  std::vector<double> cell_viscosity;
+  EdgeShearInputs inputs = fixture->ToStepInputs(cell_viscosity);
+  ASSERT_GE(inputs.solid_count, 1);
+  ASSERT_EQ(inputs.solids[0].shape, contact::SolidShape::kDomainBox);
+  const grid::CellPlaceIndex cell =
+      grid::FindCellPlace(inputs.tables, grid::ToCellId(grid::SizeLevel{0}, {.x = 1, .y = 1, .z = 1}));
+  ASSERT_NE(cell.value, grid::kNoIndex);
+  // The cell's liquid touches a solid surface at its centre, 1.5 cell widths from the domain box's sides, out of reach.
+  const std::size_t place_count = std::size_t{inputs.tables.block_count} * grid::kCellPlacesPerBlock;
+  const std::span<const pressure::CellEighthGeometry> held_eighths(inputs.geometry.cell_eighths, place_count);
+  std::vector<pressure::CellEighthGeometry> cell_eighths(held_eighths.begin(), held_eighths.end());
+  const Vec3 covered_centre = grid::ComputeCellCenter(inputs.tables, cell);
+  cell_eighths[cell.value].liquid_covered_area = 1e-5;
+  cell_eighths[cell.value].liquid_covered_solid_centre = covered_centre;
+  inputs.geometry.cell_eighths = cell_eighths.data();
+  std::array<contact::Solid, 3> solids = BuildTwinBoxesBesideAPoint(inputs, covered_centre, settings.w);
+  std::array<double, 3> slip_lengths = {0.0, 0.0, 0.0};
+  inputs.solids = solids.data();
+  inputs.solid_slip_length = slip_lengths.data();
+  inputs.solid_count = static_cast<int>(solids.size());
+  const FittedSolidPoint tie = FindFittedSolidPoint(inputs, cell);
+  EXPECT_TRUE(tie.is_found);
+  EXPECT_EQ(tie.solid_index, 1);
+
+  slip_lengths[1] = std::numeric_limits<double>::infinity();
+  EXPECT_EQ(FindFittedSolidPoint(inputs, cell).solid_index, 2);
+
+  slip_lengths[1] = 0.0;
+  solids[2].pose_at_step_start.origin.x = covered_centre.x + (0.2 * settings.w);
+  EXPECT_EQ(FindFittedSolidPoint(inputs, cell).solid_index, 2);
+
+  slip_lengths[1] = std::numeric_limits<double>::infinity();
+  slip_lengths[2] = std::numeric_limits<double>::infinity();
+  const FittedSolidPoint free_slip_only = FindFittedSolidPoint(inputs, cell);
+  EXPECT_FALSE(free_slip_only.is_found);
+  EXPECT_FALSE(free_slip_only.is_material);
+}
 
 }  // namespace
 }  // namespace fluidity::viscosity

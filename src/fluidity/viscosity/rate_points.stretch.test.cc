@@ -418,7 +418,8 @@ InvariantCount CheckStretchMatchesPressure(Fixture& fixture, double velocity_sca
 TEST(BuildRatePoints, StretchMatchesPressureWithDrivenSolid) {
   // 1 A box of liquid stretched in X and Z, its sides given at the velocity u = (x - 0.5, 0, 0.5 - z) in both arrays:
   //   the solid volume rate at the sides is area x velocity, up to 0.5 m/s.
-  // 2 A sheared channel whose ends are given at a profile of 0.1 m/s x z (both arrays), so the plates' flow is nonzero.
+  // 2 A sheared channel whose ends are given at a profile of 0.1 m/s x z (both arrays), so the domain box's x ends
+  //   have a flow other than 0 (the plate moves along +x, along its faces, and has none).
   const std::unique_ptr<Fixture> stretched = BuildFixture(testing::PlanarExtensionSettings{.n = 8});
   ASSERT_NE(stretched, nullptr);
   const InvariantCount stretched_count = CheckStretchMatchesPressure(*stretched, 0.1, kSeed);

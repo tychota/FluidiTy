@@ -216,7 +216,7 @@ TEST(InclinedSolid, ShearBetweenTiltedPlates_MiddleBoxPushIsMuUOverSpacing) {
             << measurement->velocity_solve_count << " inner solves, " << measurement->velocity_iteration_count
             << " inner iterations, " << measurement->seconds << " s\n";
   EXPECT_LT(relative_error, kRelativeLimit);
-  if (kIsReleaseBuild) {
+  if constexpr (kIsReleaseBuild) {
     EXPECT_LT(measurement->seconds, kSecondsLimit);
   }
 }

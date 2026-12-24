@@ -411,7 +411,7 @@ TEST(CoupledTermsReference, PressureOperator_IsPositiveDefinite) {
 }
 
 // With no viscosity the operator is the one of the eliminated forms: a two-point weight dt A^2 / m for each liquid face
-// and for the near face (A24, eq:material-face), the squeeze allowance of the blob, and the rank-one terms of the
+// and for the near face (eq:material-face), the squeeze allowance of the blob, and the rank-one terms of the
 // solid. The entries below are those of the blob and of cells 1 and 3, which the solid does not touch.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(CoupledTermsReference, PressureOperatorWithoutViscosity_HasTheTwoPointWeights) {
