@@ -1,0 +1,48 @@
+src/fluidity/viscosity/viscosity_memory_estimate.test.cc
+  s_3c9d154010e85d::t_da0e915b65a992 150
+  s_3c9d154010e85d::t_cc1e2aa3e7d836 171-174,177-185,191,201,288-289,294,311-312
+src/fluidity/viscosity/rate_point_build_steps.h
+  s_3c9d154010e85d::t_30044b31bb1403 60-61,69,107,110-122,125-127,411-413,416-426,434-435,437-482,590,592-600
+src/fluidity/viscosity/rate_point_build_steps.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_50fcd5c864989d 39-40
+src/fluidity/viscosity/rate_points.h
+  s_3c9d154010e85d::t_2cf44e80911c95 193-196
+src/fluidity/viscosity/rate_points_cpu.cc
+  s_3c9d154010e85d::t_8bbd93a20e7132 219-222,224-237,239,242-246,784-785,795-806,900-908,921-929,959-970,1038,1040-1041
+src/fluidity/viscosity/rate_points_gpu.cu
+  s_3c9d154010e85d::t_4a88b8d671c0e1 121-136,237-255,257,267-268
+src/fluidity/viscosity/rate_points_gpu.h
+  s_3c9d154010e85d::t_919814fbbdc318 33-34,101-106
+src/fluidity/viscosity/testing/gpu_rate_point_mirror.cc
+  s_3c9d154010e85d::t_45f1dbb6676a7c 74-76,208-214,221-222,246-248
+src/fluidity/viscosity/testing/gpu_rate_point_mirror.h
+  s_3c9d154010e85d::t_33c55ad29b6986 68-70
+src/fluidity/viscosity/viscosity_buffers.cc
+  s_3c9d154010e85d::t_b1a9cb31f068ff 24,317-320
+src/fluidity/viscosity/viscosity_buffers.h
+  s_3c9d154010e85d::t_feea48e0a7fd30 251-256
+src/fluidity/viscosity/viscosity_memory_estimate.cc
+  s_3c9d154010e85d::t_22d9c00d1bef6f 17,199-205
+src/fluidity/viscosity/viscous_solid_types.h
+  s_3c9d154010e85d::t_b383ea4b91ce10 30,114-122
+tests/viscosity/rate_points_on_gpu.test.cc
+  s_3c9d154010e85d::t_45f21db82fbe32 54-60,85-93,125-132,134-149,231-238,241-243,245
+tests/viscosity/rate_points_steps_in_every_thread_order.test.cc
+  s_3c9d154010e85d::t_0aaf8694c92ae9 40,43,50,70-71,122-123,132-157,186-204,231-238,300,321-339,364-368,377,403-412,415
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8b895ed3b9cad486cd39a3ce231075763729408d",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
