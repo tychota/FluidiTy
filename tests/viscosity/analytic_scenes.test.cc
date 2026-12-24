@@ -1211,9 +1211,8 @@ TEST(AnalyticScenes, StretchedLayerSizeChange_SurfaceOnABigCellPlane_PressureIsM
 }
 
 // The surface cuts the big cells just above the size change, at z 0.53 and 0.55 m (24 % and 40 % of the layer from
-// z 0.5 to 0.625): the solve fails with kTooFewNearbyFaces, the error the pinned layer gives
-// (RatePointsSolids.MaterialLayerOnTheFineSideOfASizeChange_FailsTooFewNearbyFaces). Pinned here, not asked to pass:
-// known open (docs/known-open-physics.md); the fit is not loosened.
+// z 0.5 to 0.625): the solve fails with kTooFewNearbyFaces. Pinned here; the design value is asked by the known open
+// test below (docs/known-open-physics.md); the fit is not loosened.
 TEST(AnalyticScenes, StretchedLayerSizeChange_SurfaceInTheBigCellsOverTheChange_FailsTooFewNearbyFaces) {
   for (const double surface_height : {0.53, 0.55}) {
     SCOPED_TRACE("surface " + std::to_string(surface_height));
@@ -1223,6 +1222,23 @@ TEST(AnalyticScenes, StretchedLayerSizeChange_SurfaceInTheBigCellsOverTheChange_
         testing::RunViscousSceneSteps(*run->fixture, *run->solved, 1, BuildStretchedLayerStopRules());
     ASSERT_FALSE(results.has_value());
     EXPECT_EQ(results.error().error, ViscosityError::kTooFewNearbyFaces);
+  }
+}
+
+// The same two surfaces, z 0.53 and 0.55 m, asked the design's pressure -2 mu a in the surface cells to 5 %, as the
+// test below. Known open (docs/known-open-physics.md): the solve fails with kTooFewNearbyFaces, so no pressure is
+// measured. The ctest entry of this disabled test expects it to fail. Tightened stop rules; no tolerance widened.
+TEST(
+    AnalyticScenes,
+    DISABLED_StretchedLayerSizeChange_SurfaceJustOverTheChange_PressureIsMinusTwoViscosityRate_KnownOpen
+) {
+  for (const double surface_height : {0.53, 0.55}) {
+    SCOPED_TRACE("surface " + std::to_string(surface_height));
+    const std::optional<std::pair<double, std::size_t>> measured = ComputeSurfacePressureError(surface_height);
+    if (!measured.has_value()) {
+      continue;  // The step's failure is reported; the next surface is still run.
+    }
+    EXPECT_LT(measured->first, 0.05);
   }
 }
 
