@@ -122,6 +122,22 @@ double ComputeDistanceToLiquidCube(Vec3 position, const void* context) {
   return std::max({along_x, along_y, along_z});
 }
 
+// The block of liquid [low, high] in x and y and [low_height, high] in z (m, lattice values).
+struct LiquidBlock {
+  double low = 0;
+  double low_height = 0;
+  double high = 0;
+};
+
+// As ComputeDistanceToLiquidCube, for a block whose bottom plane is `low_height`.
+double ComputeDistanceToLiquidBlock(Vec3 position, const void* context) {
+  const LiquidBlock& block = *static_cast<const LiquidBlock*>(context);
+  const double along_x = std::max(block.low - position.x, position.x - block.high);
+  const double along_y = std::max(block.low - position.y, position.y - block.high);
+  const double along_z = std::max(block.low_height - position.z, position.z - block.high);
+  return std::max({along_x, along_y, along_z});
+}
+
 // The given velocity of a shear channel's x ends: `profile` at the height of a face at either end, 0 elsewhere.
 struct ShearEnds {
   const std::function<double(double)>* profile = nullptr;
@@ -1496,8 +1512,12 @@ SceneResult BuildViscousScene(const LiquidBlockInAirSettings& settings) {
   if (!test_grid.has_value()) {
     return std::unexpected(test_grid.error());
   }
-  // The liquid cube [2/n, 1 - 2/n]^3, on the lattice planes of both layouts.
-  const LiquidCube liquid = {.low = 2.0 * small_width, .high = static_cast<double>(settings.n - 2) * small_width};
+  // The liquid block [2/n, 1 - 2/n] in x and y and, by default, in z, on the lattice planes of both layouts.
+  const LiquidBlock liquid = {
+      .low = 2.0 * small_width,
+      .low_height = settings.liquid_low_height > 0.0 ? settings.liquid_low_height : 2.0 * small_width,
+      .high = static_cast<double>(settings.n - 2) * small_width,
+  };
   std::vector<contact::Solid> solids = {BuildDomainSolid(high_corner, kAllSidesClosed)};
   std::vector<double> slip_length = {kInfinity};
   for (const contact::Box& box : settings.solids) {
@@ -1511,7 +1531,7 @@ SceneResult BuildViscousScene(const LiquidBlockInAirSettings& settings) {
       .solids = std::move(solids),
       .solid_slip_length = std::move(slip_length),
       .free_solids = {},
-      .distance_to_surface = ComputeDistanceToLiquidCube,
+      .distance_to_surface = ComputeDistanceToLiquidBlock,
       .surface_context = &liquid,
       .given_velocity = nullptr,
       .given_velocity_context = nullptr,

@@ -161,6 +161,9 @@ struct LiquidBlockInAirSettings {
   int n = 8;  // At least 5, so the liquid has a cell; a multiple of 4 for kSizeChange.
   std::vector<contact::Box> solids;
   double dt = pressure::kEquationStepDuration;  // s.
+  // m, the plane of the liquid's bottom, on the lattice of both layouts; 0 keeps 2/n. The liquid's sides and top stay
+  // at 2/n and 1 - 2/n.
+  double liquid_low_height = 0.0;
 };
 
 // A column of syrup under gravity: 0.1 x 0.1 x 0.2 m, cells of `cell_width` (8 x 8 x 16 cells at 0.0125 m), syrup of

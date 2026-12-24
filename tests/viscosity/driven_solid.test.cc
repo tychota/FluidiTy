@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "fluidity/base/axis.h"
@@ -23,6 +24,8 @@
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
+#include "fluidity/pressure/geometry_types.h"
+#include "fluidity/viscosity/rate_point_steps.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
@@ -256,6 +259,7 @@ TEST(DrivenSolid, DISABLED_PlateAt0515625_PushIsMuUOverHeight_KnownOpen) {
 
 constexpr std::uint64_t kBoxSeed = 20261221;
 constexpr int kBoxChannelCount = 20;
+constexpr double kChangeHeight = 0.5;  // m, the plane where the size change of a size change scene lies.
 constexpr double kSmallestBoxSide = 1.5;  // Cell widths.
 constexpr double kLargestBoxSide = 4.0;  // Cell widths.
 // The share of a cell, from either of its planes, that a box plane keeps away from: a plane at 0.1 to 0.9 of a cell.
@@ -341,6 +345,117 @@ TEST(DrivenSolid, FixedBoxOffTheCellPlanesInTwentyChannels_RatePointsBuild) {
   }
   std::cout << "  " << built_count << " of " << kBoxChannelCount << " channels built\n";
   EXPECT_EQ(built_count, kBoxChannelCount);
+}
+
+// ---- Biggest cells beside smaller cells, built only ----
+
+// What the fitted points of every active cell of a fixture gave.
+struct FittedCellCount {
+  int active_cell_count = 0;
+  int fitted_cell_count = 0;  // Cells that built fitted points.
+  int failed_cell_count = 0;  // Cells whose fit failed with kTooFewNearbyFaces.
+  int other_failure_count = 0;  // Cells that failed with any other error.
+  int fitted_point_count = 0;  // The fitted points the building cells made.
+};
+
+// Builds the fitted points of every active cell of `fixture` and counts the cells that fail.
+FittedCellCount ComputeFittedCellCount(const RatePointFixture& fixture) {
+  FittedCellCount count;
+  std::vector<double> cell_viscosity;
+  const EdgeShearInputs inputs = fixture.ToStepInputs(cell_viscosity);
+  const grid::GridTables tables = fixture.staggered_grid().tables(RunOn::kCpu);
+  const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  for (std::uint32_t place = 0; place < cell_place_count; ++place) {
+    const grid::CellPlaceIndex cell{.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
+      continue;
+    }
+    ++count.active_cell_count;
+    CellFittedPoints points;
+    const RatePointItemResult built = BuildFittedPointsOfCell(inputs, cell, points);
+    if (built.error == ViscosityError::kTooFewNearbyFaces) {
+      ++count.failed_cell_count;
+    } else if (built.error != ViscosityError::kNone) {
+      ++count.other_failure_count;
+    } else if (points.point_count > 0) {
+      ++count.fitted_cell_count;
+      count.fitted_point_count += points.point_count;
+    }
+  }
+  return count;
+}
+
+// A block of liquid whose bottom plane `liquid_low_height` is set holds no liquid cell below it; the default block
+// reaches down to 2/n.
+TEST(DrivenSolid, LiquidBlockInAir_LowHeightSetsTheBottomOfTheLiquid) {
+  for (const double liquid_low_height : {0.0, kChangeHeight}) {
+    const std::unique_ptr<RatePointFixture> fixture = BuildRatePointFixture(
+        testing::LiquidBlockInAirSettings{
+            .layout = testing::SceneLayout::kSizeChange,
+            .n = 16,
+            .solids = {},
+            .liquid_low_height = liquid_low_height,
+        }
+    );
+    ASSERT_NE(fixture, nullptr);
+    const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
+    const pressure::CellGeometry* cells = fixture->geometry.cells->data();
+    const std::uint32_t cell_place_count = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+    double lowest_liquid_centre = 1.0;
+    for (std::uint32_t place = 0; place < cell_place_count; ++place) {
+      const grid::CellPlaceIndex cell{.value = place};
+      if (grid::ComputeIsActiveCellPlace(tables, cell) && cells[place].content == pressure::CellContent::kLiquid) {
+        lowest_liquid_centre = std::min(lowest_liquid_centre, grid::ComputeCellCenter(tables, cell).z);
+      }
+    }
+    // Cells of 1/16 m below z 0.5 and of 1/8 m above: the default block, from z 0.125, has its lowest cell centre at
+    // 0.15625, the raised block's lowest cell centre is 0.5625.
+    EXPECT_EQ(lowest_liquid_centre, liquid_low_height > 0.0 ? 0.5625 : 0.15625);
+  }
+}
+
+// The layouts of a pour or a splash, where new biggest cells (2/n m, z from 0.5) enter the empty space beside and over
+// smaller committed cells (1/n m, z below 0.5), on the grid of LiquidBlockInAirSettings kSizeChange: the block of
+// liquid across the change (the biggest cells hold its upper part, the smaller cells its lower part), and the block
+// whose bottom is on the change (the biggest cells hold all of it, with smaller cells of air under and beside it). The
+// build reports; it does not assert success (kTooFewNearbyFaces there stays as designed, an item for the owner):
+// its result is a success or kTooFewNearbyFaces, and the count of the cells that fail is printed with the share of the
+// rate points they would hold (each failing cell taken to hold as many fitted points as a building one does on
+// average).
+TEST(DrivenSolid, BiggestCellsBesideSmallerCells_ReportsTooFewNearbyFaces) {
+  for (const bool is_bottom_on_change : {false, true}) {
+    for (const int cells_across : {16, 32}) {
+      const std::unique_ptr<RatePointFixture> fixture = BuildRatePointFixture(
+          testing::LiquidBlockInAirSettings{
+              .layout = testing::SceneLayout::kSizeChange,
+              .n = cells_across,
+              .solids = {},
+              .liquid_low_height = is_bottom_on_change ? kChangeHeight : 0.0,
+          }
+      );
+      ASSERT_NE(fixture, nullptr);
+      const std::expected<void, ViscosityFailure> built = testing::ApplyRatePointsAndWorkArrays(*fixture);
+      const FittedCellCount count = ComputeFittedCellCount(*fixture);
+      const std::string build_result = built.has_value()
+          ? "succeeded"
+          : "failed with error " + std::to_string(static_cast<int>(built.error().error));
+      const double points_per_fitted_cell = count.fitted_cell_count > 0
+          ? static_cast<double>(count.fitted_point_count) / static_cast<double>(count.fitted_cell_count)
+          : 0.0;
+      const double failed_point_share = static_cast<double>(count.failed_cell_count) * points_per_fitted_cell
+          / static_cast<double>(fixture->buffers().rate_point_count());
+      std::cout << "  " << (is_bottom_on_change ? "bottom on the change" : "across the change") << ", n "
+                << cells_across << ": build " << build_result << ", " << fixture->buffers().rate_point_count()
+                << " rate points, " << count.active_cell_count << " active cells, " << count.fitted_cell_count
+                << " with fitted points (" << count.fitted_point_count << " points), " << count.failed_cell_count
+                << " cells failed kTooFewNearbyFaces (" << failed_point_share << " of the rate points), "
+                << count.other_failure_count << " another error\n";
+      if (!built.has_value()) {
+        EXPECT_EQ(built.error().error, ViscosityError::kTooFewNearbyFaces);
+      }
+      EXPECT_EQ(count.other_failure_count, 0);
+    }
+  }
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
