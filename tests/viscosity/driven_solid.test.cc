@@ -16,7 +16,6 @@
 #include <memory>
 #include <optional>
 #include <random>
-#include <string>
 #include <vector>
 
 #include "fluidity/base/axis.h"
@@ -25,7 +24,9 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/rate_point_steps.h"
+#include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
@@ -257,6 +258,32 @@ TEST(DrivenSolid, DISABLED_PlateAt0515625_PushIsMuUOverHeight_KnownOpen) {
   CheckPlatePushIsMuUOverHeight(0.515625);
 }
 
+// The shear points of the cells that the plate crosses (cell layer 16) are fitted points that store the plate: six
+// faces each, and the plate's solid index. An edge point beside a crossed cell is not a fitted point, so this rejects
+// it without reading the push.
+TEST(DrivenSolid, PlateAt051_CrossedCellsTakeFittedPointsThatStoreThePlate) {
+  constexpr std::int32_t kCrossedLayer = 16;
+  constexpr int kFittedFaceCount = 6;
+  const std::unique_ptr<PlateRun> run = BuildPlateRun(0.51);
+  ASSERT_NE(run, nullptr);
+  ASSERT_TRUE(testing::ApplyRatePointsAndWorkArrays(*run->fixture).has_value());
+  const RatePointsSnapshot snapshot = ReadRatePoints(run->fixture->buffers());
+  const std::int32_t* solid_index_of_point = run->fixture->buffers().arrays().solid_index_of_point.data();
+  int crossed_shear_point_count = 0;
+  for (std::size_t point_number = 0; point_number < snapshot.points.size(); ++point_number) {
+    const DeformationRatePoint& point = snapshot.points[point_number];
+    if (point.kind == RatePointKind::kStretch || grid::ToCellCoord(point.cell).z != kCrossedLayer) {
+      continue;
+    }
+    ++crossed_shear_point_count;
+    EXPECT_EQ(point.kind, RatePointKind::kFittedShear) << "point " << point_number;
+    EXPECT_EQ(point.coefficient_count, kFittedFaceCount) << "point " << point_number;
+    EXPECT_EQ(solid_index_of_point[point_number], static_cast<std::int32_t>(kPlateEntry)) << "point " << point_number;
+  }
+  // Three axis pairs in each of the four cells of the layer.
+  EXPECT_EQ(crossed_shear_point_count, 12);
+}
+
 // ---- Fixed boxes off the cell planes, built only ----
 
 constexpr std::uint64_t kBoxSeed = 20261221;
@@ -416,15 +443,15 @@ TEST(DrivenSolid, LiquidBlockInAir_LowHeightSetsTheBottomOfTheLiquid) {
   }
 }
 
-// The layouts of a pour or a splash, where new biggest cells (2/n m, z from 0.5) enter the empty space beside and over
-// smaller committed cells (1/n m, z below 0.5), on the grid of LiquidBlockInAirSettings kSizeChange: the block of
-// liquid across the change (the biggest cells hold its upper part, the smaller cells its lower part), and the block
-// whose bottom is on the change (the biggest cells hold all of it, with smaller cells of air under and beside it). The
-// build reports; it does not assert success (kTooFewNearbyFaces there stays as designed, an item for the owner):
-// its result is a success or kTooFewNearbyFaces, and the count of the cells that fail is printed with the share of the
-// rate points they would hold (each failing cell taken to hold as many fitted points as a building one does on
-// average).
-TEST(DrivenSolid, BiggestCellsBesideSmallerCells_ReportsTooFewNearbyFaces) {
+// A block of liquid on the size change scene of LiquidBlockInAirSettings kSizeChange (cells of 1/n m below z 0.5, of
+// 2/n m above): across the change, the bigger cells holding the upper part of the block and the smaller cells the lower
+// part, and with its bottom on the change, the bigger cells holding all of it with smaller cells of air under and
+// beside it, at n 16 and 32. The rate points build, and every active cell builds its fitted points; the counts are
+// printed. This is not the layout of a pour or a splash that the cell size rule makes (new biggest cells entering empty
+// space beside smaller committed cells), and not the layout known to fail (a material layer on the fine side of a size
+// change, with near faces, as RatePointsSolids.MaterialLayerOnTheFineSideOfASizeChange_FailsTooFewNearbyFaces builds
+// it): neither is built here.
+TEST(DrivenSolid, BlockAcrossSizeChange_FittedPointsBuild) {
   for (const bool is_bottom_on_change : {false, true}) {
     for (const int cells_across : {16, 32}) {
       const std::unique_ptr<RatePointFixture> fixture = BuildRatePointFixture(
@@ -438,23 +465,13 @@ TEST(DrivenSolid, BiggestCellsBesideSmallerCells_ReportsTooFewNearbyFaces) {
       ASSERT_NE(fixture, nullptr);
       const std::expected<void, ViscosityFailure> built = testing::ApplyRatePointsAndWorkArrays(*fixture);
       const FittedCellCount count = ComputeFittedCellCount(*fixture);
-      const std::string build_result = built.has_value()
-          ? "succeeded"
-          : "failed with error " + std::to_string(static_cast<int>(built.error().error));
-      const double points_per_fitted_cell = count.fitted_cell_count > 0
-          ? static_cast<double>(count.fitted_point_count) / static_cast<double>(count.fitted_cell_count)
-          : 0.0;
-      const double failed_point_share = static_cast<double>(count.failed_cell_count) * points_per_fitted_cell
-          / static_cast<double>(fixture->buffers().rate_point_count());
       std::cout << "  " << (is_bottom_on_change ? "bottom on the change" : "across the change") << ", n "
-                << cells_across << ": build " << build_result << ", " << fixture->buffers().rate_point_count()
-                << " rate points, " << count.active_cell_count << " active cells, " << count.fitted_cell_count
-                << " with fitted points (" << count.fitted_point_count << " points), " << count.failed_cell_count
-                << " cells failed kTooFewNearbyFaces (" << failed_point_share << " of the rate points), "
-                << count.other_failure_count << " another error\n";
-      if (!built.has_value()) {
-        EXPECT_EQ(built.error().error, ViscosityError::kTooFewNearbyFaces);
-      }
+                << cells_across << ": " << fixture->buffers().rate_point_count() << " rate points, "
+                << count.active_cell_count << " active cells, " << count.fitted_cell_count << " with fitted points ("
+                << count.fitted_point_count << " points), " << count.failed_cell_count
+                << " cells failed kTooFewNearbyFaces, " << count.other_failure_count << " another error\n";
+      EXPECT_TRUE(built.has_value());
+      EXPECT_EQ(count.failed_cell_count, 0);
       EXPECT_EQ(count.other_failure_count, 0);
     }
   }
