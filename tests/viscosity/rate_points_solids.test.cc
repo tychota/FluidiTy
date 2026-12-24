@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <iostream>
 #include <memory>
 #include <span>
 #include <string>
@@ -158,9 +159,11 @@ FittedPointsAtAMaterial BuildFittedPointsAtAMaterial(const testing::RatePointFix
 // The liquid block of LiquidBlockInAirSettings, kSizeChange, n 8 (cells of 1/8 m below z 0.5, of 1/4 m above), with
 // the near faces of the layer in the range of z [low_z, high_z] (FindNearFacesInLayer) as material faces. The
 // geometry is the pressure module's, with no hand edit. Null when the scene or its near faces could not be made.
-std::unique_ptr<testing::RatePointFixture> BuildSizeChangeSceneWithLayer(double low_z, double high_z) {
+std::unique_ptr<testing::RatePointFixture>
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+BuildSizeChangeSceneWithLayer(double low_z, double high_z, int cells_across = 8) {
   std::unique_ptr<testing::RatePointFixture> fixture = testing::BuildRatePointFixture(
-      testing::LiquidBlockInAirSettings{.layout = testing::SceneLayout::kSizeChange, .n = 8, .solids = {}}
+      testing::LiquidBlockInAirSettings{.layout = testing::SceneLayout::kSizeChange, .n = cells_across, .solids = {}}
   );
   if (fixture == nullptr) {
     return nullptr;
@@ -283,6 +286,39 @@ TEST(RatePointsSolids, MaterialLayerOnTheFineSideOfASizeChange_FailsTooFewNearby
   }
   EXPECT_EQ(coarse_cell_count, 4);
   EXPECT_EQ(fine_cell_count, 16);
+}
+
+// The cells that fail the fit on the pinned layout above, counted against all the cells that want a fitted point (the
+// failing cells and the cells that built one), at n 8 and at n 32 (the layer is the one fine layer under the change, z
+// in [0.5 - 1/n, 0.5], the liquid [2/n, 1 - 2/n] across). Every fine cell of the layer fails: (n - 4)^2 of them, 16 and
+// 784. The coarse cells over it, ((n - 4) / 2)^2 = 4 and 196, all fail at n 8 and none at n 32, as measured: this test
+// pins the counts and does not say why they differ. The share is 20 of 20 and 784 of 980. The fit is not loosened.
+TEST(RatePointsSolids, MaterialLayerOnTheFineSideOfASizeChange_CountsTheFailingCells) {
+  struct ExpectedCounts {
+    int cells_across = 0;
+    int failed_count = 0;
+    int built_count = 0;
+  };
+  const std::array<ExpectedCounts, 2> expected_counts = {
+      ExpectedCounts{.cells_across = 8, .failed_count = 20, .built_count = 0},
+      ExpectedCounts{.cells_across = 32, .failed_count = 784, .built_count = 196},
+  };
+  for (const ExpectedCounts& expected : expected_counts) {
+    SCOPED_TRACE(expected.cells_across);
+    const double fine_width = 1.0 / expected.cells_across;
+    const std::unique_ptr<testing::RatePointFixture> fixture =
+        BuildSizeChangeSceneWithLayer(0.5 - fine_width, 0.5, expected.cells_across);
+    ASSERT_NE(fixture, nullptr);
+    const FittedPointsAtAMaterial gathered = BuildFittedPointsAtAMaterial(*fixture);
+    const auto failed_count = static_cast<int>(gathered.failed_cell_places.size());
+    const int fitted_count = failed_count + gathered.fitted_cell_count;
+    std::cout << "  n " << expected.cells_across << ": " << failed_count << " of " << fitted_count
+              << " fitted cells fail kTooFewNearbyFaces, share " << static_cast<double>(failed_count) / fitted_count
+              << "\n";
+    EXPECT_EQ(gathered.first_error, ViscosityError::kTooFewNearbyFaces);
+    EXPECT_EQ(failed_count, expected.failed_count);
+    EXPECT_EQ(gathered.fitted_cell_count, expected.built_count);
+  }
 }
 
 // The torque arm of a free solid's coefficient runs from its origin to the point Q of the stick, not to the centre of
