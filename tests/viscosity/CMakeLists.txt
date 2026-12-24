@@ -315,6 +315,18 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  round_solid_scenes_functional_test
+  SOURCES
+  round_solid_scenes.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
   analytic_scenes_functional_test
   SOURCES
   analytic_scenes.test.cc
@@ -369,6 +381,36 @@ if(BUILD_TESTING)
   )
   set_tests_properties(
     DrivenSolid.PlateAt0515625_PushIsMuUOverHeight_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;viscosity;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
+
+  add_test(
+    NAME LiquidForce.RotatingCylinder_TorquePerLength_KnownOpen
+    COMMAND
+      round_solid_scenes_functional_test
+      --gtest_filter=LiquidForce.DISABLED_RotatingCylinder_TorquePerLength_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    LiquidForce.RotatingCylinder_TorquePerLength_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;viscosity;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
+
+  add_test(
+    NAME LiquidForce.SettlingSphere_BalancesNetWeight_KnownOpen
+    COMMAND
+      round_solid_scenes_functional_test
+      --gtest_filter=LiquidForce.DISABLED_SettlingSphere_BalancesNetWeight_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    LiquidForce.SettlingSphere_BalancesNetWeight_KnownOpen
     PROPERTIES
       WILL_FAIL TRUE
       LABELS "cpu;viscosity;functional;known_open"
