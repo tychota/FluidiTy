@@ -599,11 +599,12 @@ TEST(AnalyticScenes, DISABLED_LinearShearSizeChange_ForceAtRatio1000N16_KnownOpe
 }
 
 // The sticking end walls of the size-change channel at the ratio 1 take no push along x: the Couette flow has no
-// normal stress (du/dx is 0), and the X faces through the walls carry the flow they are given (decision 47). Before the
-// fitted solid point read that given flow, a big cell's fit beside an end read the wall at rest along x where the given
-// profile is 0.5 to 1 m/s, and the walls' push gave 0.46 to 0.50 Pa of mean normal stress over their area (1.24e-3 N s
-// at n 16, dt 0.005 s). The bound is 1e-3 of the Couette stress as that mean: over 460 times below what the end walls
-// gave then, and 12 times above the largest measured since (7.8e-5 Pa at n 32, dt 0.005 s).
+// normal stress (du/dx is 0), and the X faces through the walls carry the flow they are given, in the velocity before
+// pressure and in the geometry. Before the fitted solid point read that given flow, a big cell's fit beside an end read
+// the wall at rest along x where the given profile is 0.5 to 1 m/s, and the walls' push gave 0.46 to 0.50 Pa of mean
+// normal stress over their area (1.24e-3 N s at n 16, dt 0.005 s). The bound is 1e-3 of the Couette stress as that
+// mean: over 460 times below what the end walls gave then, and 12 times above the largest measured since (7.8e-5 Pa at
+// n 32, dt 0.005 s).
 TEST(AnalyticScenes, LinearShearSizeChange_EndWallsTakeNoPushAlongXAtRatio1) {
   constexpr double kHeight = 1.0;  // m, the liquid's depth between the base and the plate.
   int case_count = 0;

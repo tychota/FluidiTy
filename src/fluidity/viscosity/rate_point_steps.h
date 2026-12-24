@@ -2116,9 +2116,11 @@ struct GivenNormalVelocity {
 // the first one, in ascending face place order (FindFacePieces), that has a blocked part (open_area below its area),
 // whose axis is the normal's to within kSolidPlaneTolerance, whose plane lies within kSolidPlaneTolerance x
 // `cell_width` of the point and whose extent on the two other axes, widened by the same length, holds the point. Its
-// velocity is the piece's solid_volume_rate over its blocked area: the geometry's solid_normal_velocity, which a face
-// given at a profile on a closed side carries (decision 47), and the solid's own motion otherwise. None found:
-// is_found false.
+// velocity is the piece's solid_volume_rate over its blocked area: the geometry's solid_normal_velocity, the mean over
+// the blocked part of the piece. A face given at a profile on a closed side carries that profile there as well as in
+// the velocity before pressure; on any other piece it is the mean of the solids' motion over the blocked part, which
+// is the solid's velocity at the surface point for a solid that does not turn, and differs from it for a turning
+// one when the point is not the blocked part's centre. None found: is_found false.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters): the point and the normal are named at the one call.
 FLUIDITY_CPU_AND_GPU inline GivenNormalVelocity FindGivenNormalVelocity(
     const EdgeShearInputs& inputs,
@@ -2189,9 +2191,9 @@ FLUIDITY_CPU_AND_GPU inline GivenNormalVelocity FindGivenNormalVelocity(
 //   face centre. No near face outside the cell's own is read.
 //   The velocity of a solid point is the solid's at the surface point, except for its component along the normal
 //   when the point lies on a blocked face piece of the cell perpendicular to the normal (FindGivenNormalVelocity):
-//   that component is the piece's given normal velocity, so a face given at a profile on a closed side (decision 47)
-//   gives the fit the flow it gives the pressure stages. A free solid keeps its own motion: its point is the unknown
-//   R xi.
+//   that component is the piece's given normal velocity, so a face given at a profile on a closed side (given in
+//   both the velocity before pressure and the geometry) gives the fit the flow it gives the pressure stages. A free
+//   solid keeps its own motion: its point is the unknown R xi.
 // Units: positions in m and in cell widths as stated; velocity in m/s.
 // Requires: `cell` is an active place of the tables; solids and the geometry cover it.
 FLUIDITY_CPU_AND_GPU inline FittedSolidPoint
