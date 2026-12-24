@@ -1,6 +1,6 @@
 // Needs a CUDA GPU: label gpu. Built in the CUDA container, run only on the owner's machine with a GPU.
 //
-// The syrup sizing of design 06 section 6 (decision 6), measured on the GPU: a column of syrup (10 Pa s, 1400 kg/m3,
+// The syrup sizing of design 06 section 6, measured on the GPU: a column of syrup (10 Pa s, 1400 kg/m3,
 // 0.1 x 0.1 x 0.2 m, liquid to z 0.145 m, the domain box closed on its sides and bottom) under gravity, in cells of 2.5
 // mm and of 1.25 mm, stepped three times with a step of 5 ms from rest. Each size prints, for the owner's reading:
 //   - the cells, faces, rate points and coefficients of the scene, and the bytes of the viscosity buffers (the exact
@@ -11,7 +11,7 @@
 //     mm, above the limit of 256), the seconds of the solve and the seconds for each outer iteration, and the largest
 //     speed of the solved velocity (a column of syrup at rest keeps 0);
 // and writes the same lines to the notes file. A step that does not converge fails the test with its error; the
-// decision on the inner limit of 256 and on the outer direction is taken on these numbers (decision 36), so a run that
+// decision on the inner limit of 256 and on the outer direction is taken on these numbers, so a run that
 // needs more is a finding to send back, not a number to hide.
 //
 // Memory: the rate point buffers, on the GPU and in the CPU copy of the scene, keep room for 6 rate points for each
@@ -52,7 +52,7 @@ using testing::RatePointFixture;
 
 constexpr double kSizingStepDuration = 0.005;  // s.
 constexpr int kSizingStepCount = 3;
-constexpr double kDesignBytesPerCell = 2180.0;  // Design 06 section 6, decision 6.
+constexpr double kDesignBytesPerCell = 2180.0;  // Design 06 section 6.
 // The room of the rate point buffers: above the 5.03 rate points for each cell and the 2.93 coefficients for each rate
 // point that the syrup column measured.
 constexpr testing::RatePointRoom kSyrupRoom = {.rate_points_per_cell = 6, .coefficients_per_rate_point = 4};

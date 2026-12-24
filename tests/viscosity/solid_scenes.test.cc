@@ -2,11 +2,11 @@
 // in shear, a box floating in syrup and a box in a block of liquid. Each calls the solve directly, whatever the
 // exclusions of the step (a round or inclined solid is not built here; every solid is axis-aligned).
 //
-// A multi-step scene holds the pose and the geometry it was built with, as the scenes of pressure's own tests do
-// (coordinator Ruling 33): a step changes only the velocities. The velocity before pressure of a step is the last
-// solved velocity plus g dt, and a free solid's motion before pressure is its last solved motion plus g dt on V. Each
-// free cube scene first runs Task 13's plane rule (SnapSolidDistance at the points of its six planes) and
-// CheckSolidFacesClosed, so its faces are known to lie on cell planes.
+// A multi-step scene holds the pose and the geometry it was built with, as the scenes of pressure's own tests do: a
+// step changes only the velocities. The velocity before pressure of a step is the last solved velocity plus g dt, and a
+// free solid's motion before pressure is its last solved motion plus g dt on V. Each free cube scene first runs the
+// plane rule (SnapSolidDistance at the points of its six planes) and CheckSolidFacesClosed, so its faces are known to
+// lie on cell planes.
 //
 // The expected value of every check is derived in the test from the scene's numbers; no number is copied from a run.
 //
@@ -147,7 +147,7 @@ double ComputeMeanOverSteps(const std::vector<double>& values, std::size_t first
   return sum / static_cast<double>(last_step - first_step + 1);
 }
 
-// Task 13's plane rule for the free cube, solid `solid_id` of the scene: at the point of each of the cube's six planes
+// The plane rule for the free cube, solid `solid_id` of the scene: at the point of each of the cube's six planes
 // (the cube's centre with the plane's coordinate) the distance to the cube, snapped by SnapSolidDistance, is exactly 0,
 // and CheckSolidFacesClosed finds its faces closed. A plane at 0.04 m with cells of 0.01 m is not a binary fraction,
 // so the unsnapped distance is a round-off away from 0.
@@ -228,7 +228,7 @@ SettlingRun SolveSettlingCube(double viscosity, double cube_density, const std::
 // proportional to the viscosity (Stokes linearity, the discrete drag mu c V with c a number of the held geometry). The
 // net weight is the cube's weight less the push of the pressure on its faces: the pressure under the cube is read at
 // the centres of the cells beside its faces, half a cell outside, so the hydrostatic difference between the bottom and
-// top faces spans s + w and not s, and the buoyancy is (n + 1) / n x rho_liquid g s^3 (coordinator Ruling 116; at n = 2
+// top faces spans s + w and not s, and the buoyancy is (n + 1) / n x rho_liquid g s^3 (at n = 2
 // a buoyancy of 1.5 x). The ratios of the speeds are then
 //   speed(mu 20) / speed(mu 10)          = 1 / 2
 //   speed(4200 kg/m3) / speed(2800)      = (4200 - 1400 x 3/2) / (2800 - 1400 x 3/2) = 2100 / 700 = 3.
@@ -281,7 +281,7 @@ constexpr double kShearDomainSide = 0.12;  // m.
 // The channel of the neutral cube: domain [0, `domain_length_x`] x [0, 0.12]^2 m, cells of 0.12 / 18 m, liquid 1400
 // kg/m3 at 10 Pa s, no gravity; the solids of ShearChannelSettings with the plate moving +x at 0.2 x 0.12 = 0.024 m/s;
 // a cube of 0.02 m (3 cells across) of 1400 kg/m3 centred at `centre_x_in_cells` w along x and at 9.5 w along y and z,
-// its faces on cell planes. The brief's channel is 0.12 m long (5,832 cells, the cube at 9.5 w).
+// its faces on cell planes. The design's channel is 0.12 m long (5,832 cells, the cube at 9.5 w).
 testing::FloatingCubeSettings BuildNeutralCubeSettings(double domain_length_x, double centre_x_in_cells) {
   const double w = kShearDomainSide / kShearCellsAcross;
   const double centre = 9.5 * w;
@@ -374,8 +374,8 @@ TEST(ViscosityScene, NeutralCubeInShear_TurnsAtHalfTheShearRate) {
   EXPECT_NEAR(centred.speed_along_x, centred.liquid_speed_at_centre, 0.05 * centred.liquid_speed_at_centre);
 }
 
-// The brief's channel, 0.12 m long with the cube at 9.5 w along x, 8 and 7 cells from the ends (the cube's faces are on
-// the planes 8 w and 11 w of 18 w), kept as the record of the end effect that the test above removes: the cube turns
+// The design's channel, 0.12 m long with the cube at 9.5 w along x, 8 and 7 cells from the ends (the cube's faces are
+// on the planes 8 w and 11 w of 18 w), kept as the record of the end effect that the test above removes: the cube turns
 // 17 % too fast there, 0.1174 rad/s for 0.1 rad/s (the centred run in the 0.24 m channel gives 0.0985 rad/s). The
 // solve is not the cause (acceptance 1e-6 and inner tolerance 1e-10 give 0.11741 again) and neither are the y sides
 // (doubling the channel along y: 0.11747). V_x passes the design's 5 % here too (0.0128 for the liquid's 0.0127 m/s).
@@ -527,7 +527,7 @@ double FindLargestSpeed(const std::vector<double>& speeds) {
 //   rho_l g A (d + w / 2)     with A = H^2
 // against the weight rho_box g A H. The box is therefore at rest when
 //   rho_box = rho_l (d + w / 2) / H = 1000 x 0.025 / 0.04 = 625 kg/m3.
-// (The brief's 500 kg/m3 is at rest for the continuum draft d = rho_box H / rho_l = 0.02 m; the discrete buoyancy of
+// (The design's 500 kg/m3 is at rest for the continuum draft d = rho_box H / rho_l = 0.02 m; the discrete buoyancy of
 // that box is 1.25 times its weight, and it rises: Plan decision; see the second test.) At that density the syrup,
 // 10 Pa s, adds nothing at rest: after 20 steps (0.2 s) the box has not moved to the design's 1e-6 w (its V_z stays
 // below 1e-6 w / 0.2 s = 5e-8 m/s, so that it moves under 1e-6 w in the whole run) and the viscous run agrees with
@@ -569,11 +569,11 @@ TEST(ViscosityScene, FloatingBoxInSyrup_SameRestAsInviscid) {
   EXPECT_LT(largest_face_difference, bounds.velocity);
 }
 
-// The brief's box of 500 kg/m3 (continuum draft 0.02 m): the pressure's push is the discrete buoyancy, (d + w / 2) / d
-// = 0.025 / 0.02 = 1.25 times the weight (the (n + 1) / n of Ruling 116 at n = d / w = 2), so the net force is 0.25
-// weights, an upward acceleration of g x (1.25 - 1) = 2.4525 m/s2 on the box's own mass. The syrup only resists the
-// rise and the liquid's inertia only adds to the mass, so after each step the viscous speed is positive and not above
-// the free rise at that acceleration, 2.4525 m/s2 x t, and not above the inviscid run's of the same scene
+// The design's box of 500 kg/m3 (continuum draft 0.02 m): the pressure's push is the discrete buoyancy, (d + w / 2) / d
+// = 0.025 / 0.02 = 1.25 times the weight (the (n + 1) / n of the buoyancy above at n = d / w = 2), so the net force is
+// 0.25 weights, an upward acceleration of g x (1.25 - 1) = 2.4525 m/s2 on the box's own mass. The syrup only resists
+// the rise and the liquid's inertia only adds to the mass, so after each step the viscous speed is positive and not
+// above the free rise at that acceleration, 2.4525 m/s2 x t, and not above the inviscid run's of the same scene
 // (SolvePressure) by more than the stop rule's bound. This records the counterexample to a rest at 500 kg/m3 as
 // measured; no tolerance of the rest test is widened for it.
 TEST(ViscosityScene, FloatingBoxOfFiveHundred_RisesByTheDiscreteBuoyancy) {

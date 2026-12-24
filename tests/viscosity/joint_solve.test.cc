@@ -281,7 +281,7 @@ StepCounts ToStepCounts(std::span<const ViscosityResult> results) {
   return counts;
 }
 
-// Prints the counts of a run of steps (decision 36: the owner chooses the outer direction on them).
+// Prints the counts of a run of steps (the project owner reads them to choose the outer direction).
 void PrintCounts(const std::string& name, std::span<const ViscosityResult> results) {
   const StepCounts counts = ToStepCounts(results);
   std::cout << name << ": " << counts.step_count << " steps, " << counts.outer_iteration_count
@@ -614,7 +614,7 @@ constexpr double kEndReach = 5.0 / kShearCellCount;  // m, the distance from an 
 // change at z 0.5 (alternating sign from cell to cell, the same at every x between the ends). It is not the fit: every
 // interior rate is exact for u = z. The cause is that the sum of weight x coefficient x stress at a face does not
 // vanish where edge points meet fitted points, so a constant stress still gives a force near the size change. That is a
-// property of the design's method, kept for the owner (Rulings 86 and 88). The bound is 2.5e-3 relative to the plate
+// property of the design's method, kept for the project owner to decide. The bound is 2.5e-3 relative to the plate
 // speed; the same-size channel has no such error.
 constexpr double kSizeChangeInteriorBound = 2.5e-3;
 

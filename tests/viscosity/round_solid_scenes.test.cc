@@ -1,11 +1,11 @@
-// Functional tests of the round solids of design 06 section 7 (decision 33 as amended): the torque of a
+// Functional tests of the round solids of design 06 section 7: the torque of a
 // liquid on a driven cylinder that turns in a square, and the force balance of a free sphere that settles in syrup.
 // Both read fitted points at a round solid's surface (the inclined solid lift), and the cylinder is a driven solid
 // through the cells (whose lift, kSolidThroughCellsNotSupported, did not pass), so the solve is called below the
 // capability check, as the plate tests of driven_solid.test.cc call it.
 //
 // Each expected value is derived in the test from the scene's numbers: no number is copied from a run. Every solve
-// prints the outer and inner iteration counts and its seconds (decision 36).
+// prints the outer and inner iteration counts and its seconds.
 
 #include <gtest/gtest.h>
 
@@ -248,7 +248,7 @@ TEST(LiquidForce, RotatingCylinder_SceneBuilds_FixedBoxesClosed_BlockedFacesAtCy
 // beyond R2, so the flow in a square, steady, lies between 1.795e-3 and 2.094e-3 N m over 0.05 m, and in 0.1 s the
 // corners' disturbance spreads sqrt(nu t) = 0.01 m. The liquid turns the cylinder back, so the push is minus.
 //
-// The mixed cells (decision 46): the cylinder's cells in the bottom and top layers touch the domain box's closed end
+// The mixed cells: the cylinder's cells in the bottom and top layers touch the domain box's closed end
 // too, and their fitted solid point is the cylinder's (the domain box has slip length +infinity); cells at the square's
 // corners hold only the two fixed boxes, on the cell planes (0.1 m with w 0.005 m is on them within
 // kSolidPlaneTolerance, the plane-rule case), so they take edge points and rule (a) by the face the pair meets.

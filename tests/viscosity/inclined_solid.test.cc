@@ -3,7 +3,7 @@
 // plate against the stress mu U / spacing.
 //
 // The expected value is derived in the test from the scene's numbers: no number is copied from a run. Every solve
-// prints the outer and inner iteration counts and its seconds (decision 36).
+// prints the outer and inner iteration counts and its seconds.
 
 #include <gtest/gtest.h>
 
@@ -183,7 +183,8 @@ TEST(InclinedSolid, SceneBuilds_PressureOfTheFirstStepConverges) {
 // liquid-covered area, 1/3 m x 1/8 m = 1/24 m2. The three boxes' sum and the lower plate's push over the
 // liquid-covered part of the plate in the domain (1 / cos 30 x 1/8 = 0.1443 m2) are printed beside it. The domain box
 // closes the x and y sides at slip length +infinity; the X faces of the x sides between the plates are given at the
-// linear profile in both arrays (decision 47), the plate's part of an end face at the plate's velocity.
+// linear profile in both arrays (the velocity before pressure and the geometry's solid normal velocity), the plate's
+// part of an end face at the plate's velocity.
 //
 // The linear profile the steps start at is the steady state of the equations, not of the discrete scheme at 30 degrees,
 // so the stress is still rising at the design's 10 steps. Measured: 0.575, 1.94, 2.156 and 2.253 Pa on the middle box
@@ -198,7 +199,7 @@ TEST(InclinedSolid, SceneBuilds_PressureOfTheFirstStepConverges) {
 //
 // The mixed cells, where the fit meets more than one solid: those beside a y side or an x side and a plate, whose
 // fitted solid point is the plate's (the domain box has slip length +infinity, so the search for a solid point leaves
-// it out), and those across a seam of the upper boxes (the nearest box, the lower index on a tie, decision 46).
+// it out), and those across a seam of the upper boxes (the nearest box, the lower index on a tie).
 TEST(InclinedSolid, ShearBetweenTiltedPlates_MiddleBoxPushIsMuUOverSpacing) {
   const std::unique_ptr<InclinedRun> run = BuildInclinedRun();
   ASSERT_NE(run, nullptr);

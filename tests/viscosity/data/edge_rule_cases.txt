@@ -1,4 +1,4 @@
-# The hand cases of the edge rules (design 06 D5 step 3 "Rule M" and "Rule (a)", "Stick", "Slip length"; decision 46).
+# The hand cases of the edge rules (design 06 D5 step 3 "Rule M" and "Rule (a)", "Stick", "Slip length").
 # Each value below was worked by hand from the rules, not read from the reference. Read by ReadEdgeRuleCases.
 #
 # Line: name scene size_level x y z edge_axis corner derivative class_low class_high solid d coefficient vx vy vz status pair

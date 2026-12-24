@@ -225,8 +225,9 @@ struct StepsCost {
   std::vector<ViscousPushOnSolid> last_push_on_solids;  // N s, the push the last step reports, by solid.
 };
 
-// Runs `step_count` steps of the run's scene under `settings` and prints the counts under `name` (decision 36). A null
-// optional, with a test failure, when a step fails. `after_each_step` is called after each step (may be empty).
+// Runs `step_count` steps of the run's scene under `settings` and prints the counts under `name`, which the project
+// owner reads to choose the outer direction. A null optional, with a test failure, when a step fails.
+// `after_each_step` is called after each step (may be empty).
 std::optional<StepsCost> SolveSteps(
     AnalyticRun& run,
     int step_count,

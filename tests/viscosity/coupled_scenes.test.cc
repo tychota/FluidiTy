@@ -1315,7 +1315,8 @@ DraggedRun SolveDraggedLayerSteps(const testing::DraggedLayerSettings& settings,
 // The scene is 16 cells along x, not the design's 4 x 2 x 3. The 4 x 2 x 3 scene misses the 2 % (4.47 % against the
 // column, the faces next to the ends 8.3 % low at step 26): the ends are free slip with given velocities, and an edge
 // point at a domain end has half the weight of the others, so the faces within about 2 cells of an end differ from the
-// 1D profile, as Tasks 23 and 30 measured. At 16 cells the faces 3 or more cells from an end agree with the column.
+// 1D profile, as the earlier runs of this scene measured. At 16 cells the faces 3 or more cells from an end agree with
+// the column.
 TEST(CoupledScenes, SpringyLayerDraggedByShear_ReachesLiquidSpeed) {
   testing::DraggedLayerSettings settings = {};
   settings.cells_along_x = 16;

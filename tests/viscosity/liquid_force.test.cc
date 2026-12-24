@@ -246,7 +246,7 @@ constexpr double kChannelStepDuration = 0.005;  // s.
 constexpr int kChannelStepCount = 10;
 constexpr double kFreeSlipRecordBound = 0.05;  // About twice the measured 1.83e-2: a record, not the design's.
 constexpr double kFarFromEndsRecordBound = 0.01;  // About twice the measured 5.3e-3: a record, not the design's.
-constexpr double kFarFromEndsInCells = 3.0;  // Ruling 113: the design's tolerance holds at least 3 cells from an x end.
+constexpr double kFarFromEndsInCells = 3.0;  // The design's tolerance holds at least 3 cells from an x end.
 
 // The channel of n 16: `x_cell_count` cells along x (0: the default 2), 2 cells in y, 16 in z, the domain box +infinity
 // at the sides, the base and the plate at the slip lengths given, the plate at `plate_speed` m/s, the x ends given at
@@ -308,7 +308,7 @@ ProfileError ComputeLargestRelativeXError(
   return error;
 }
 
-// What a Couette run found: the design size with free-slip x ends (the brief's scene), a longer channel with the same
+// What a Couette run found: the design size with free-slip x ends (the design's scene), a longer channel with the same
 // ends, and the design size with the liquid sticking at the x ends.
 struct CouetteRuns {
   ProfileError free_slip_ends;  // The design size (2 cells along x), every X face.
@@ -382,7 +382,7 @@ void WriteCouetteErrors(const std::string& name, const CouetteRuns& runs) {
 // has no pressure gradient, so every X face stays at U z / H; the faces are at heights (j + 1/2) / 16, never 0, so the
 // relative error is defined at every face.
 //
-// Ruling 113 (the free-slip x ends). The brief's scene closes the x sides with the domain box at slip length
+// The free-slip x ends. The design's scene closes the x sides with the domain box at slip length
 // +infinity: the first layer of z faces of the shear then has no opposite side at the ends (the note of
 // JointSolve.LinearShearSameSize). At the design size of 2 cells along x the largest relative error is 1.8 % (the X
 // faces of the first layer of cells above the base, at the ends), and it is not solve error: the acceptance 1e-12 and
@@ -434,8 +434,8 @@ TEST(LiquidForce, CouetteFreeSlip_PlugFlow) {
 // plate, u_plate - u(H) = lambda du/dz, with the plate at U = 1 m/s and a linear profile of slope s gives
 // u(H) = s H and U - s H = lambda s, so s = U / (H + lambda) = 0.5 1/s and u(H) = U H / (H + lambda) = U / 2: the
 // profile is u = U z / (H + lambda), which the ends and the start hold. With the liquid sticking at the x ends every X
-// face stays on it to 1e-6 of its value (decision 46: the slip coefficient is 0.5 / sqrt(d (d + lambda)) at a wall
-// point at distance d). Ruling 113 as for the full stick: with free-slip ends the whole-domain error at the design
+// face stays on it to 1e-6 of its value (the slip coefficient is 0.5 / sqrt(d (d + lambda)) at a wall
+// point at distance d). As for the full stick: with free-slip ends the whole-domain error at the design
 // size is 1.8 % and 5.3e-3 at 3 cells from an end of the longer channel, recorded with the same bounds.
 TEST(LiquidForce, CouettePartialSlip_NavierProfile) {
   constexpr double kHeight = 1.0;  // m.

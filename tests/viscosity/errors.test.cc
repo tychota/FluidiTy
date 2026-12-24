@@ -840,7 +840,7 @@ TEST(ViscosityErrors, EachMarkOfZeroOrAnotherTry_IsWrongStageOrder) {
 // Design section 7 asks, for each marked input, for a mark of 0 and a mark of another try. The rate points' "mark of
 // another try" has no case: a pass takes no step try to compare the mark with (it reads only whether it is 0), and the
 // joint solve rebuilds the rate points itself, so no call can meet rate points of another try. The question of whether
-// the passes should take the step try is the design's, and is left to the coordinator.
+// the passes should take the step try is the design's, and is left to the project owner.
 TEST(ViscosityErrors, RatePointsNeverBuilt_AreWrongStageOrderInEachPass) {
   const std::unique_ptr<ErrorRun> run = BuildChannelRun();
   ASSERT_NE(run, nullptr);
