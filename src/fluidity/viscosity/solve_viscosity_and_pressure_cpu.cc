@@ -249,11 +249,13 @@ ViscosityFailure CheckInputs(
   const grid::StaggeredGrid& grid = *liquid.grid;
   // Every part is on the processor of the buffers, the CPU or the GPU; a build without GPU code holds no GPU array.
   const RunOn run_on = buffers.run_on();
-  bool is_every_part_on_one_processor = grid.run_on() == run_on && inputs.pressure_buffers->run_on() == run_on
+  const bool is_every_part_on_run_on = grid.run_on() == run_on && inputs.pressure_buffers->run_on() == run_on
       && outputs.pressure->run_on() == run_on && outputs.velocity_after_pressure->run_on() == run_on
       && liquid.velocity_before_pressure->run_on() == run_on;
-#if !defined(FLUIDITY_HAS_GPU)
-  is_every_part_on_one_processor = is_every_part_on_one_processor && run_on == RunOn::kCpu;
+#if defined(FLUIDITY_HAS_GPU)
+  const bool is_every_part_on_one_processor = is_every_part_on_run_on;
+#else
+  const bool is_every_part_on_one_processor = is_every_part_on_run_on && run_on == RunOn::kCpu;
 #endif
   if (!is_every_part_on_one_processor) {
     return BuildFailure(ViscosityError::kRunOnCallFailed);

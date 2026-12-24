@@ -1060,7 +1060,11 @@ ViscosityFailure ApplyRatePointPrefixSumForTest(
     std::size_t held_count,
     ViscosityBuffers& buffers
 ) {
-  return ApplyPrefixSum({.values = values, .count = count, .held_count = held_count}, *buffers.arrays().order_buffers);
+  ViscosityArrays& arrays = buffers.arrays();
+  if (!arrays.order_buffers.has_value()) {
+    return BuildFailure(ViscosityError::kInternalFault);
+  }
+  return ApplyPrefixSum({.values = values, .count = count, .held_count = held_count}, *arrays.order_buffers);
 }
 #endif  // defined(FLUIDITY_HAS_GPU)
 
