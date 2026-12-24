@@ -2,7 +2,7 @@
 // kSolidThroughCellsNotSupported: a driven plate through a shear channel, and fixed boxes off the cell planes.
 //
 // The expected values are derived in the test from the scene's numbers: no number is copied from a run. Every solve
-// prints the outer and inner iteration counts and its seconds (decision 36).
+// prints the outer and inner iteration counts and its seconds.
 
 #include <gtest/gtest.h>
 
@@ -72,7 +72,7 @@ struct PlateRun {
 
 // Builds the channel with a driven plate from `plate_bottom_height` and starts every X face that has an open part at
 // u_x = min(z, z_w) / z_w. The X faces at the x ends, which the domain box closes, take the same value in both
-// arrays through the scene's profile (decision 47). Null, with a test failure, when a piece does not build.
+// arrays through the scene's profile, in both arrays. Null, with a test failure, when a piece does not build.
 std::unique_ptr<PlateRun> BuildPlateRun(double plate_bottom_height) {
   auto run = std::make_unique<PlateRun>();
   run->plate_bottom_height = plate_bottom_height;
@@ -162,7 +162,7 @@ struct PlateResult {
   double base_error = 0;  // The base box's, likewise.
 };
 
-// Runs the plate at `plate_bottom_height`, prints what it measured and the counts of its solves (decision 36). A null
+// Runs the plate at `plate_bottom_height`, prints what it measured and the counts of its solves. A null
 // optional, with a test failure, when a piece fails.
 std::optional<PlateResult> ComputePlateResult(double plate_bottom_height) {
   const std::unique_ptr<PlateRun> run = BuildPlateRun(plate_bottom_height);
@@ -223,12 +223,12 @@ TEST(DrivenSolid, ThreePlates_BaseBoxPushIsMuUOverHeight) {
 // The plate's push over the area 1/256 m2 against mu U / z_w, within 5 %, for the plate through cell 16 at z_w 0.53,
 // 0.51 and 0.515625 (0.96, 0.32 and 0.5 of a cell of liquid in it). The channel is a strip of 2 x 2 x 32 cells of 1/32
 // m with the plate a driven box from z_w in place of the top FlatSolid, the base box fixed, each X face started at u_x
-// = min(z, z_w) / z_w and the X faces at both x ends given at that profile in both arrays (decision 47); the part of
-// every other X face that the plate covers is given the plate's speed. Expected: the steady shear of a liquid of
-// viscosity 1 Pa s between a base at rest and a plate at 1 m/s a height z_w above it is U / z_w of stress on each, 1 /
-// z_w Pa (a 1D model of the fitted points gives the base 4.0 %, 0.8 % and 1.5 % low). The mixed cells are the crossed
-// cells beside a y side or an x end, whose fitted solid point is the plate's (the domain box has slip length
-// +infinity, so the search for a solid point leaves it out).
+// = min(z, z_w) / z_w and the X faces at both x ends given at that profile in both arrays (the velocity before pressure
+// and the solid normal velocity); the part of every other X face that the plate covers is given the plate's speed.
+// Expected: the steady shear of a liquid of viscosity 1 Pa s between a base at rest and a plate at 1 m/s a height z_w
+// above it is U / z_w of stress on each, 1 / z_w Pa (a 1D model of the fitted points gives the base 4.0 %, 0.8 %
+// and 1.5 % low). The mixed cells are the crossed cells beside a y side or an x end, whose fitted solid point is the
+// plate's (the domain box has slip length +infinity, so the search for a solid point leaves it out).
 void CheckPlatePushIsMuUOverHeight(double plate_bottom_height) {
   EXPECT_EQ(ComputePushesAtSeveralSteps(plate_bottom_height).size(), 4U);
   const std::optional<PlateResult> result = ComputePlateResult(plate_bottom_height);
