@@ -18,6 +18,7 @@
 #include <iostream>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -366,6 +367,106 @@ TEST(LiquidForce, SettlingSphere_SceneHoldsMassInertia_SurfacePushesSumToZero) {
   std::cout << "  " << pushes.size() << " cells push the sphere\n";
 }
 
+// What a run of the settling sphere measured: every step, and the counts.
+struct SphereRun {
+  std::vector<SphereStep> steps;
+  RunCounts counts;
+};
+
+// Runs the settling sphere scene of `settings` for kSphereStepCount steps from rest, the pose held, and measures each
+// step (ComputeSphereStep). Empty, with a test failure, when a piece does not build or a step fails.
+std::optional<SphereRun> BuildSettlingSphereRun(const SettlingSphereSettings& settings) {
+  const std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(settings);
+  if (fixture == nullptr) {
+    ADD_FAILURE() << "the scene did not build";
+    return std::nullopt;
+  }
+  testing::ApplyLiquidViscosity(*fixture, settings.viscosity);
+  const std::unique_ptr<HeldSolvedArrays> solved = testing::BuildHeldSolvedArrays(*fixture);
+  if (solved == nullptr) {
+    ADD_FAILURE() << "the solved arrays did not build";
+    return std::nullopt;
+  }
+  EXPECT_EQ(fixture->scene->solids.size(), testing::kSettlingSphereEntry + 1);
+  EXPECT_EQ(fixture->scene->free_solids.size(), 1U);
+  SphereRun run;
+  const ViscositySettings viscosity_settings;
+  const auto start = std::chrono::steady_clock::now();
+  const std::expected<std::vector<ViscosityResult>, ViscosityFailure> results =
+      testing::RunViscousSceneSteps(*fixture, *solved, kSphereStepCount, viscosity_settings, [&](int /*step_index*/) {
+        run.steps.push_back(ComputeSphereStep(*fixture, *solved, settings));
+      });
+  const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+  if (!results.has_value()) {
+    ADD_FAILURE() << "a step failed after " << elapsed.count() << " s, error "
+                  << static_cast<int>(results.error().error) << " magnitude " << results.error().magnitude << " limit "
+                  << results.error().limit;
+    return std::nullopt;
+  }
+  if (run.steps.size() != static_cast<std::size_t>(kSphereStepCount)) {
+    ADD_FAILURE() << run.steps.size() << " steps measured";
+    return std::nullopt;
+  }
+  run.counts = ComputeRunCounts(*results, elapsed.count());
+  for (std::size_t step_index = 0; step_index < run.steps.size(); ++step_index) {
+    const SphereStep& step = run.steps[step_index];
+    std::cout << "  step " << step_index + 1 << ": pressure push " << step.pressure_force << " N, hydrostatic push "
+              << step.hydrostatic_force << " N, viscous push " << step.viscous_force << " N, speed " << step.speed
+              << " m/s\n";
+  }
+  PrintCounts(run.counts, kSphereStepCount);
+  return run;
+}
+
+// The sphere's motion against the scheme's own net force, which the balance below cannot see: at a steady speed its
+// drag is m g less the discrete hydrostatic push whatever the viscous scheme does. Two checks, on the scene of the
+// balance (below), 4,096 cells with the sphere 4 cells across, in under 60 s in a release build:
+//
+// (a) In every step the dynamic pressure push, the solved pressure's push less the push of the hydrostatic field rho g
+//     (z_top - z) at the same cells (both over the sphere's FreeSolidPush entries, as the balance forms them), opposes
+//     the sphere's motion along z: high under the falling sphere, as in Stokes flow.
+// (b) The sphere's largest speed is at most the Stokes speed of the scheme's net force, (m g - H) / (6 pi mu r), with H
+//     the discrete hydrostatic push (its mean over steps 10 to 20; the pose is held, so it is the same in every step):
+//     the box sides only slow the sphere.
+//
+// Rejects: a stretch point that reads the part of a face piece the sphere blocks at its motion before pressure, which
+// holds a step of gravity. The blocked parts then move faster than the sphere, the dynamic push points down, and the
+// sphere falls at 1.409e-2 m/s against the bound's 4.85e-3 (3.863e-3 when they move at its unknown motion).
+TEST(LiquidForce, SettlingSphere_DynamicPressureOpposesMotion_SpeedAtMostStokesOfNetForce) {
+  const SettlingSphereSettings settings;
+  const std::optional<SphereRun> run = BuildSettlingSphereRun(settings);
+  ASSERT_TRUE(run.has_value());
+  const double volume = 4.0 * std::numbers::pi * settings.radius * settings.radius * settings.radius / 3.0;
+  const double weight = settings.sphere_density * volume * settings.gravity;
+  double mean_hydrostatic_force = 0;
+  double largest_speed = 0;
+  int averaged_step_count = 0;
+  for (int step_number = kFirstAveragedStep; step_number <= kSphereStepCount; ++step_number) {
+    const SphereStep& step = run->steps[static_cast<std::size_t>(step_number - 1)];
+    mean_hydrostatic_force += step.hydrostatic_force;
+    largest_speed = std::max(largest_speed, std::abs(step.speed));
+    ++averaged_step_count;
+  }
+  mean_hydrostatic_force /= averaged_step_count;
+  for (std::size_t step_index = 0; step_index < run->steps.size(); ++step_index) {
+    const SphereStep& step = run->steps[step_index];
+    const double dynamic_pressure_force = step.pressure_force - step.hydrostatic_force;
+    EXPECT_LT(step.speed, 0.0) << "step " << step_index + 1;
+    EXPECT_GT(dynamic_pressure_force, 0.0) << "step " << step_index + 1 << ": the dynamic push does not oppose";
+  }
+  const double net_force = weight - mean_hydrostatic_force;
+  const double stokes_speed_of_net_force = net_force / (6.0 * std::numbers::pi * settings.viscosity * settings.radius);
+  const SphereStep& last_step = run->steps.back();
+  std::cout << "  dynamic pressure push at step " << kSphereStepCount << ": "
+            << last_step.pressure_force - last_step.hydrostatic_force << " N; net force m g - H " << net_force
+            << " N; largest speed " << largest_speed << " m/s, Stokes speed of the net force "
+            << stokes_speed_of_net_force << " m/s, ratio " << largest_speed / stokes_speed_of_net_force << "\n";
+  EXPECT_LE(largest_speed, stokes_speed_of_net_force);
+  if constexpr (kIsReleaseBuild) {
+    EXPECT_LT(run->counts.seconds, kSecondsLimit);
+  }
+}
+
 // KNOWN OPEN (docs/known-open-physics.md): the balance misses its target at this size. The drag on the sphere after 20
 // steps from rest, as the mean over steps 10 to 20 of the pressure push less the
 // hydrostatic push plus the viscous push, along z, is the net weight (rho_sphere - rho_liquid) g V = 4.1092e-3 N within
@@ -385,27 +486,9 @@ TEST(LiquidForce, SettlingSphere_SceneHoldsMassInertia_SurfacePushesSumToZero) {
 // weight (the hydrostatic part left in) is eleven times too large and is not the balance.
 TEST(LiquidForce, DISABLED_SettlingSphere_BalancesNetWeight_KnownOpen) {
   const SettlingSphereSettings settings;
-  const std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(settings);
-  ASSERT_NE(fixture, nullptr);
-  testing::ApplyLiquidViscosity(*fixture, settings.viscosity);
-  const std::unique_ptr<HeldSolvedArrays> solved = testing::BuildHeldSolvedArrays(*fixture);
-  ASSERT_NE(solved, nullptr);
-  ASSERT_EQ(fixture->scene->solids.size(), testing::kSettlingSphereEntry + 1);
-  ASSERT_EQ(fixture->scene->free_solids.size(), 1U);
-  std::vector<SphereStep> steps;
-  const ViscositySettings viscosity_settings;
-  const auto start = std::chrono::steady_clock::now();
-  const std::expected<std::vector<ViscosityResult>, ViscosityFailure> results =
-      testing::RunViscousSceneSteps(*fixture, *solved, kSphereStepCount, viscosity_settings, [&](int /*step_index*/) {
-        steps.push_back(ComputeSphereStep(*fixture, *solved, settings));
-      });
-  const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
-  ASSERT_TRUE(results.has_value()) << "a step failed after " << elapsed.count() << " s, error "
-                                   << static_cast<int>(results.error().error) << " magnitude "
-                                   << results.error().magnitude << " limit " << results.error().limit;
-  ASSERT_EQ(steps.size(), static_cast<std::size_t>(kSphereStepCount));
-  const RunCounts counts = ComputeRunCounts(*results, elapsed.count());
-
+  const std::optional<SphereRun> run = BuildSettlingSphereRun(settings);
+  ASSERT_TRUE(run.has_value());
+  const std::vector<SphereStep>& steps = run->steps;
   const double volume = 4.0 * std::numbers::pi * settings.radius * settings.radius * settings.radius / 3.0;
   const double density_excess = settings.sphere_density - settings.liquid_density;
   const double expected_net_weight = density_excess * settings.gravity * volume;
@@ -427,26 +510,18 @@ TEST(LiquidForce, DISABLED_SettlingSphere_BalancesNetWeight_KnownOpen) {
   }
   mean_drag /= averaged_step_count;
   mean_pressure_plus_viscous /= averaged_step_count;
-  for (std::size_t step_index = 0; step_index < steps.size(); ++step_index) {
-    const SphereStep& step = steps[step_index];
-    const double viscous_force = step.viscous_force;
-    std::cout << "  step " << step_index + 1 << ": pressure push " << step.pressure_force << " N, hydrostatic push "
-              << step.hydrostatic_force << " N, viscous push " << viscous_force << " N, speed " << step.speed
-              << " m/s\n";
-  }
   const double relative_error = std::abs(mean_drag - expected_net_weight) / expected_net_weight;
   std::cout << "  drag " << mean_drag << " N (mean over steps " << kFirstAveragedStep << " to " << kSphereStepCount
             << "), net weight " << expected_net_weight << " N, relative error " << relative_error << " (limit "
             << kBalanceRelativeLimit << "); pressure plus viscous " << mean_pressure_plus_viscous << " N, weight "
             << weight << " N; largest speed " << largest_speed << " m/s, Stokes speed " << stokes_speed << " m/s\n";
-  PrintCounts(counts, kSphereStepCount);
   EXPECT_LT(relative_error, kBalanceRelativeLimit);
   EXPECT_LE(largest_speed, stokes_speed);
   // The pressure push without the hydrostatic part taken out is the weight, eleven times the net weight: it is no
   // balance with the net weight.
   EXPECT_GT(mean_pressure_plus_viscous, 5.0 * expected_net_weight);
   if constexpr (kIsReleaseBuild) {
-    EXPECT_LT(counts.seconds, kSecondsLimit);
+    EXPECT_LT(run->counts.seconds, kSecondsLimit);
   }
 }
 
