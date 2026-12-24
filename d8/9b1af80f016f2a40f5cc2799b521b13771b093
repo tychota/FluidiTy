@@ -1,0 +1,45 @@
+src/fluidity/viscosity/deformation_rate.test.cc
+  s_3c9d154010e85d::t_55ac914dfb55d6 110-111
+src/fluidity/viscosity/rate_points.fitted.test.cc
+  s_3c9d154010e85d::t_ae12151e01fe36 636,967,969,997
+src/fluidity/viscosity/rate_points.solids.test.cc
+  s_3c9d154010e85d::t_474b24deaf5f37 20,40,473-475,808-810,824,1107-1203
+src/fluidity/viscosity/rate_points.stretch.test.cc
+  s_3c9d154010e85d::t_152bc668989604 421-422
+src/fluidity/viscosity/testing/coupled_terms_reference.test.cc
+  s_3c9d154010e85d::t_a63334ba12eb37 414
+src/fluidity/viscosity/testing/viscosity_scenes.h
+  s_3c9d154010e85d::t_03170cfc86975a 460-463,494
+src/fluidity/viscosity/viscosity_passes.test.cc
+  s_3c9d154010e85d::t_be6aa234f1746f 98-102,107-108,124
+src/fluidity/viscosity/viscous_solid_types.shared.gpu_compile.test.cu
+  s_3c9d154010e85d::t_ce7a0c9f2e3e91 4-5
+tests/viscosity/analytic_scenes.test.cc
+  s_3c9d154010e85d::t_91e7959631ec6a 374-377,907-909,1146-1148,1401-1403
+tests/viscosity/inclined_solid.test.cc
+  s_3c9d154010e85d::t_856115979a5371 219
+tests/viscosity/joint_solve.test.cc
+  s_3c9d154010e85d::t_6f7ec0bcca11c2 553-557
+tests/viscosity/round_solid_scenes.test.cc
+  s_3c9d154010e85d::t_651679cd594c91 390-396
+tests/viscosity/solid_scenes.test.cc
+  s_3c9d154010e85d::t_f3d4163dfa6881 385-396
+tests/viscosity/syrup_sizing_on_gpu.test.cc
+  s_3c9d154010e85d::t_42c47460540c82 18-20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d89b1af80f016f2a40f5cc2799b521b13771b093",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
