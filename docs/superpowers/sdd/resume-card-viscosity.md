@@ -247,3 +247,14 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   (fixes by agents, Task 41's Opus review, stacks repinned), the Ruling 124 local reword (also 17bf6eb2 "Lift"
   and 96c96aab "The other eleven"), the full gate and push, CI read once, owner items (add 144, 145, 147's
   length dependence). Rulings to 149.
+- 2026-12-24 (session 3, handover 18): ALL TASKS AND THE FINAL REVIEW DONE except what needs the CUDA check.
+  Final review (4 Opus areas) -> one fix wave 659c302c, 934c14db, d89b1af8 + residuals 1bdd366d (Ruling 150,
+  151); scoped re-reviews clean. Design 06 section 12 committed in planning. HEAD 1bdd366d, LOCAL, NOT PUSHED.
+  BLOCKED: host disk ~4 GiB free; colima's /var/lib/docker gives Input/output error (owner must free space and
+  `colima restart`). NEXT, in order: (1) coordinator CUDA check `--speed full` (Tasks 35-43 + fix wave); fixes by
+  an agent; repin kRatePointStackBytes, kJointSolveStackBytes, kVelocitySolveStackBytes, kViscousPushStackBytes;
+  (2) Task 41's Opus device review (and Task 35 closes); (3) update section 12's GPU figures; (4) Ruling 124 local
+  reword with notes copied (04e814b8 subject, 8b895ed3 body, c40ccfec and 17bf6eb2 "Lift", 3b1b5a28 GPU line,
+  96c96aab "The other eleven", joint m10's other banned words in final-review-joint.md) and widen the hook;
+  (5) full gate && push; read CI once (Windows C4127); (6) final message with every ledger "Ruling:" line and the
+  owner items. Rulings to 151.
