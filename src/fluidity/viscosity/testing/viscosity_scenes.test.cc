@@ -590,6 +590,69 @@ TEST(BuildViscousScene, CoupledTermsPlate_ClosedPiecesCarryThePlateMotion) {
   EXPECT_NEAR(face_pieces[cell_4_top.value].solid_volume_rate, -1.2e-4, 1e-18);
 }
 
+// The cylinder's surface velocity omega x r along `axis` at `position`: -omega y on an X face, omega x on a Y face, 0
+// on a Z face (m/s).
+double ComputeSpeedAlongAxis(const RotatingCylinderSettings& settings, Vec3 position, Axis axis) {
+  if (axis == Axis::kX) {
+    return -settings.angular_speed * position.y;
+  }
+  if (axis == Axis::kY) {
+    return settings.angular_speed * position.x;
+  }
+  return 0.0;
+}
+
+// The rotating cylinder scene on cells of 0.025 m (8 x 8 x 2 cells, the cylinder 2 cells in radius): the solids in
+// order, and the solid normal velocity and the velocity before pressure of every face the cylinder blocks, on all three
+// axes: the cylinder's surface velocity omega x r along the axis (-omega y on an X face, omega x on a Y face, 0 on a Z
+// face), not 0. A face that reads 0 where the cylinder moves it pushes the liquid the wrong way.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildViscousScene, RotatingCylinder_BlockedFacesReadTheCylinderSpeed) {
+  const RotatingCylinderSettings settings = {.cell_width = 0.025};
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(settings);
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->solids.size(), kRotatingCylinderEntry + 1);
+  EXPECT_EQ(scene->solid_slip_length[0], kInfinity);
+  for (std::size_t entry = 1; entry <= kRotatingCylinderEntry; ++entry) {
+    EXPECT_EQ(scene->solid_slip_length[entry], 0.0) << "entry " << entry;
+    EXPECT_EQ(scene->solids[entry].solid_id, entry + 1);
+  }
+  const contact::Solid& cylinder = scene->solids[kRotatingCylinderEntry];
+  EXPECT_EQ(cylinder.shape, contact::SolidShape::kCylinder);
+  EXPECT_EQ(cylinder.motion.angular_velocity.z, settings.angular_speed);
+  EXPECT_EQ(cylinder.motion.linear_velocity.x, 0.0);
+  EXPECT_FALSE(scene->solids[0].closed.left);
+  EXPECT_TRUE(scene->solids[0].closed.bottom);
+  EXPECT_TRUE(scene->solids[0].closed.top);
+  const grid::GridTables tables = FindTables(*scene);
+  const pressure::EquationScene& pressure_scene = *scene->pressure_scene;
+  const double* solid_normal_velocity = pressure_scene.solid.stored->solid_normal_velocity.data();
+  const double* velocity_before_pressure = pressure_scene.arrays.velocity_before_pressure.data();
+  const pressure::FacePieceGeometry* face_pieces = pressure_scene.geometry.face_pieces->data();
+  int blocked_x_count = 0;
+  int blocked_y_count = 0;
+  for (std::uint32_t place = 0; place < ComputeFacePlaceCount(tables); ++place) {
+    if (!IsPiece(tables, place)) {
+      continue;
+    }
+    const grid::FacePlaceIndex face{place};
+    const Vec3 position = grid::ComputeFacePosition(tables, face);
+    const double radius = std::sqrt((position.x * position.x) + (position.y * position.y));
+    const Axis axis = grid::ToAxis(face);
+    const double speed_along_axis = ComputeSpeedAlongAxis(settings, position, axis);
+    const bool is_beside_cylinder = radius - settings.inner_radius <= settings.cell_width;
+    EXPECT_EQ(solid_normal_velocity[place], is_beside_cylinder ? speed_along_axis : 0.0) << "face place " << place;
+    const bool is_blocked_inside = face_pieces[place].open_area == 0.0 && radius < settings.inner_radius;
+    if (is_blocked_inside) {
+      EXPECT_EQ(velocity_before_pressure[place], speed_along_axis) << "face place " << place;
+      blocked_x_count += (axis == Axis::kX && speed_along_axis != 0.0) ? 1 : 0;
+      blocked_y_count += (axis == Axis::kY && speed_along_axis != 0.0) ? 1 : 0;
+    }
+  }
+  EXPECT_GT(blocked_x_count, 0);
+  EXPECT_GT(blocked_y_count, 0);
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(CheckSolidFacesClosed, UnknownSolid_IsReported) {
   const std::unique_ptr<ViscousScene> scene = BuildOrFail(ClosedBoxSettings{});

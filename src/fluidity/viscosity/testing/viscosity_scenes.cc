@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <utility>
@@ -225,6 +226,8 @@ struct SceneParts {
   // The room of the buffers for blocking-material faces and sealed gas blobs: 0 for a scene with none.
   std::uint32_t max_blocking_material_faces = 0;
   std::uint32_t max_sealed_gas_blobs = 0;
+  // The room of the buffers for the pushes of the free solids on the cells.
+  std::uint32_t max_free_solid_pushes = 128;
   // Called after the viscosity is read and before the equations are built, to fill what the scene gives the equations
   // beyond the arrays every scene has: faces, blobs, pushes, velocities. Empty: nothing more.
   std::function<std::expected<void, pressure::PressureFailure>(ViscousScene&)> prepare_equation_inputs = nullptr;
@@ -243,7 +246,7 @@ pressure::BufferSizes BuildViscousBufferSizes(
       .max_corners = block_count * 125,
       .max_air_pockets = 8,
       .max_free_solids = 3,
-      .max_free_solid_pushes = 128,
+      .max_free_solid_pushes = parts.max_free_solid_pushes,
       .has_viscous_ingredient = true,
       .size_level_count = size_level_count,
       .max_blocking_material_faces = parts.max_blocking_material_faces,
@@ -2488,6 +2491,288 @@ SceneResult BuildViscousScene(const InclinedShearSettings& settings) {
   return BuildInclinedShearScene(settings);
 }
 
+// ---- The scenes of the round solids ----
+
+namespace {
+
+// m, how far the fixed boxes of the rotating cylinder reach below z 0 and above the domain's top.
+constexpr double kCylinderBoxOverhang = 0.05;
+constexpr double kInertiaOfSolidSphere = 0.4;  // I = 0.4 m r^2.
+
+// What the cylinder's given velocity reads: the cylinder, and how far from its surface a face centre still reads it.
+struct CylinderGivenVelocity {
+  contact::Solid cylinder;
+  double reach = 0;  // m.
+};
+
+// The cylinder's surface velocity along +axis at a face whose centre lies within `reach` of the cylinder's surface,
+// else 0: the faces that the cylinder closes in part take the cylinder's speed, every face farther away is not the
+// cylinder's.
+double ComputeCylinderGivenVelocity(Vec3 face_position, Axis axis, const void* context) {
+  const CylinderGivenVelocity& given = *static_cast<const CylinderGivenVelocity*>(context);
+  const contact::Solid& cylinder = given.cylinder;
+  const double distance =
+      contact::ComputeDistanceToSolid(cylinder, cylinder.pose_at_step_start, face_position).distance;
+  if (!(distance <= given.reach)) {
+    return 0.0;
+  }
+  const Vec3 velocity = contact::ComputeSolidVelocity(cylinder, cylinder.pose_at_step_start, face_position);
+  return math::ComputeAlongAxis(velocity, axis);
+}
+
+// The fixed box with corners `low` and `high` (m, world), axes the world's.
+contact::Box BuildBoxBetween(Vec3 low, Vec3 high) {
+  return {
+      .center = 0.5 * (low + high),
+      .axes = kIdentity,
+      .half_size = 0.5 * (high - low),
+  };
+}
+
+SceneResult BuildRotatingCylinderScene(const RotatingCylinderSettings& settings) {
+  const double half_width = settings.outer_half_width;
+  const double thickness = kRotatingCylinderBoxThickness;
+  const bool is_valid = settings.cell_width > 0.0 && std::isfinite(settings.cell_width) && settings.dt > 0.0
+      && std::isfinite(settings.angular_speed) && settings.inner_radius > 0.0 && settings.inner_radius < half_width
+      && settings.cylinder_half_height > 0.0;
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const int cells_across = ComputeWholeCellCount(2.0 * half_width, settings.cell_width);
+  const int cells_along_z = ComputeWholeCellCount(settings.height, settings.cell_width);
+  if (cells_across < 0 || cells_along_z < 0) {
+    return BuildBadInput();
+  }
+  const Vec3 low_corner = {.x = -half_width, .y = -half_width, .z = 0.0};
+  const Vec3 high_corner = {.x = half_width, .y = half_width, .z = settings.height};
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid = ToPressureResult(
+      pressure::BuildBoxGrid(
+          RunOn::kCpu,
+          low_corner,
+          settings.cell_width,
+          {.x = cells_across, .y = cells_across, .z = cells_along_z}
+      )
+  );
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  // Solid 1: the domain box closes the bottom and the top; the fixed boxes close the four sides.
+  const contact::ClosedSides ends_closed = {
+      .left = false,
+      .right = false,
+      .front = false,
+      .back = false,
+      .bottom = true,
+      .top = true,
+  };
+  const double box_low_z = -kCylinderBoxOverhang;
+  const double box_high_z = settings.height + kCylinderBoxOverhang;
+  const double outer = half_width + thickness;
+  const std::array<contact::Box, kRotatingCylinderFixedBoxCount> fixed_boxes = {
+      BuildBoxBetween({.x = half_width, .y = -outer, .z = box_low_z}, {.x = outer, .y = outer, .z = box_high_z}),
+      BuildBoxBetween({.x = -outer, .y = -outer, .z = box_low_z}, {.x = -half_width, .y = outer, .z = box_high_z}),
+      BuildBoxBetween(
+          {.x = -half_width, .y = half_width, .z = box_low_z},
+          {.x = half_width, .y = outer, .z = box_high_z}
+      ),
+      BuildBoxBetween(
+          {.x = -half_width, .y = -outer, .z = box_low_z},
+          {.x = half_width, .y = -half_width, .z = box_high_z}
+      ),
+  };
+  const contact::DomainBox domain_box = {.low_corner = low_corner, .high_corner = high_corner, .closed = ends_closed};
+  std::vector<contact::Solid> solids = {contact::ToSolid(domain_box, 1)};
+  std::uint32_t solid_id = 2;
+  for (const contact::Box& fixed_box : fixed_boxes) {
+    solids.push_back(contact::ToSolid(fixed_box, kNoMotion, solid_id));
+    ++solid_id;
+  }
+  const contact::Cylinder cylinder_shape = {
+      .center = {.x = 0.0, .y = 0.0, .z = 0.5 * settings.height},
+      .axis = {.x = 0.0, .y = 0.0, .z = 1.0},
+      .radius = settings.inner_radius,
+      .half_height = settings.cylinder_half_height,
+  };
+  const contact::SolidMotion turn = {.angular_velocity = {.x = 0.0, .y = 0.0, .z = settings.angular_speed}};
+  contact::Solid cylinder = contact::ToSolid(cylinder_shape, turn, solid_id);
+  cylinder.reports_reaction = true;
+  solids.push_back(cylinder);
+  const CylinderGivenVelocity given = {.cylinder = cylinder, .reach = settings.cell_width};
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = std::move(solids),
+      .solid_slip_length = {kInfinity, 0.0, 0.0, 0.0, 0.0, 0.0},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceInsideLiquid,
+      .surface_context = nullptr,
+      .given_velocity = ComputeCylinderGivenVelocity,
+      .given_velocity_context = &given,
+      .density = 1000.0,
+      .viscosity_at =
+          [](Vec3 /*cell_centre*/) {
+            return 1.0;
+          },
+      .step_duration = settings.dt,
+      .gravity = 0.0,
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+// Gives the settling sphere's scene its free solid: the mass and the inertia (0.4 m r^2) of the sphere, its record for
+// the rate points, its motion before pressure (-g dt on Vz), its entry in the free spheres and the pushes of the cells.
+// Each face piece between cells whose blocked area (area less open area) is above 0 and whose centre lies within
+// the radius plus a cell diagonal of the sphere's centre adds, to the push of each end that has an equation, the force
+// per pressure blocked area x the direction from that cell to the other end, and its torque about the centre: the area
+// vector of the surface in the cell. The pushes go in ascending equation index, as pressure expects; the flow of the
+// motion before pressure goes into the geometry.
+std::expected<void, pressure::PressureFailure>
+ApplySettlingSphere(ViscousScene& scene, const SettlingSphereSettings& settings) {
+  pressure::EquationScene& pressure_scene = *scene.pressure_scene;
+  const grid::StaggeredGrid& staggered_grid = pressure_scene.test_grid.grid;
+  const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
+  const double radius = settings.radius;
+  const double volume = 4.0 * std::numbers::pi * radius * radius * radius / 3.0;
+  const double mass = settings.sphere_density * volume;
+  const double inertia = kInertiaOfSolidSphere * mass * radius * radius;
+  const Mat3 inertia_at_start = {
+      .xx = inertia,
+      .xy = 0.0,
+      .xz = 0.0,
+      .yx = 0.0,
+      .yy = inertia,
+      .yz = 0.0,
+      .zx = 0.0,
+      .zy = 0.0,
+      .zz = inertia,
+  };
+  const double middle = 0.5 * settings.box_side;
+  const Vec3 centre = {.x = middle, .y = middle, .z = middle};
+  pressure_scene.arrays.free_solids = {{.mass = mass, .inertia_at_start = inertia_at_start}};
+  const FreeSolidForViscousSolve free_solid = {
+      .mass = mass,
+      .inertia_at_start = inertia_at_start,
+      .origin_at_start = centre,
+      .solid_entry = static_cast<std::uint32_t>(kSettlingSphereEntry),
+  };
+  scene.free_solids = {free_solid};
+  scene.free_solid_motion_before_pressure = {0.0, 0.0, -settings.gravity * settings.dt, 0.0, 0.0, 0.0};
+  scene.free_spheres = {{.centre = centre, .radius = radius, .free_solid_index = 0}};
+  std::optional<pressure::HeldCellValues<std::uint32_t>> equation_of_cell =
+      pressure::BuildHeldCellValues<std::uint32_t>(staggered_grid, 0);
+  if (!equation_of_cell.has_value()) {
+    return BuildFailureAt(pressure::PressureError::kOutOfMemory);
+  }
+  const std::expected<std::uint32_t, pressure::PressureFailure> equation_count =
+      pressure::ComputeEquationIndexes(pressure_scene.geometry, staggered_grid.all_blocks(), equation_of_cell->values);
+  if (!equation_count.has_value()) {
+    return std::unexpected(equation_count.error());
+  }
+  std::vector<pressure::FreeSolidPush> push_of_equation(*equation_count);
+  std::vector<bool> has_push(*equation_count, false);
+  const double reach = radius + (scene.smallest_cell_width * std::numbers::sqrt3);
+  const std::size_t face_place_count = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  for (std::size_t place = 0; place < face_place_count; ++place) {
+    const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+    if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells) {
+      continue;
+    }
+    const double blocked_area =
+        grid::ComputeFaceArea(tables, face) - pressure_scene.geometry.face_pieces->data()[place].open_area;
+    const Vec3 face_centre = grid::ComputeFacePosition(tables, face);
+    const Vec3 offset = face_centre - centre;
+    if (!(blocked_area > 0.0) || std::sqrt(math::Dot(offset, offset)) > reach) {
+      continue;
+    }
+    const Vec3 along_axis = math::UnitVector(grid::ToAxis(face));
+    const std::array<std::pair<grid::CellPlaceIndex, double>, 2> ends = {
+        std::pair{grid::FindCellLow(tables, face), 1.0},
+        std::pair{grid::FindCellHigh(tables, face), -1.0},
+    };
+    for (const auto& [end_cell, direction_sign] : ends) {
+      const std::uint32_t equation = equation_of_cell->values.data()[end_cell.value];
+      if (equation == pressure::kNoEquation) {
+        continue;
+      }
+      const Vec3 force = (blocked_area * direction_sign) * along_axis;
+      pressure::FreeSolidPush& push = push_of_equation[equation];
+      push.force_per_pressure = push.force_per_pressure + force;
+      push.torque_per_pressure = push.torque_per_pressure + math::Cross(offset, force);
+      has_push[equation] = true;
+    }
+  }
+  std::vector<pressure::FreeSolidPush> pushes;
+  for (std::uint32_t equation = 0; equation < *equation_count; ++equation) {
+    if (has_push[equation]) {
+      pushes.push_back({
+          .solid_index = 0,
+          .equation_index = equation,
+          .force_per_pressure = push_of_equation[equation].force_per_pressure,
+          .torque_per_pressure = push_of_equation[equation].torque_per_pressure,
+      });
+    }
+  }
+  pressure_scene.arrays.free_solid_pushes = std::move(pushes);
+  ApplyFreeSolidFlows(scene);
+  return {};
+}
+
+SceneResult BuildSettlingSphereScene(const SettlingSphereSettings& settings) {
+  const bool is_valid = settings.cell_width > 0.0 && std::isfinite(settings.cell_width) && settings.radius > 0.0
+      && settings.viscosity > 0.0 && settings.liquid_density > 0.0 && settings.sphere_density > 0.0 && settings.dt > 0.0
+      && std::isfinite(settings.gravity);
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const int cells_across = ComputeWholeCellCount(settings.box_side, settings.cell_width);
+  // The sphere's surface lies at least two cells from every side: a channel one cell across closes whole.
+  if (cells_across < 0 || settings.radius + (2.0 * settings.cell_width) > 0.5 * settings.box_side) {
+    return BuildBadInput();
+  }
+  const GridCells cells = {.x = cells_across, .y = cells_across, .z = cells_across};
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, settings.cell_width, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  const Vec3 high_corner = ToBoxCorner(cells, settings.cell_width);
+  const double middle = 0.5 * settings.box_side;
+  const contact::Sphere sphere_shape = {.center = {.x = middle, .y = middle, .z = middle}, .radius = settings.radius};
+  contact::Solid sphere = contact::ToSolid(sphere_shape, kNoMotion, 2);
+  sphere.reports_reaction = true;
+  const double viscosity = settings.viscosity;
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = {BuildDomainSolid(high_corner, kAllSidesClosed), sphere},
+      .solid_slip_length = {0.0, 0.0},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceInsideLiquid,
+      .surface_context = nullptr,
+      .density = settings.liquid_density,
+      .viscosity_at =
+          [viscosity](Vec3 /*cell_centre*/) {
+            return viscosity;
+          },
+      .step_duration = settings.dt,
+      .gravity = settings.gravity,
+      .max_free_solid_pushes = 1024,
+      .prepare_equation_inputs =
+          [settings](ViscousScene& scene) {
+            return ApplySettlingSphere(scene, settings);
+          },
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+}  // namespace
+
+SceneResult BuildViscousScene(const RotatingCylinderSettings& settings) {
+  return BuildRotatingCylinderScene(settings);
+}
+
+SceneResult BuildViscousScene(const SettlingSphereSettings& settings) {
+  return BuildSettlingSphereScene(settings);
+}
+
 void ApplyDraggedLayerEnds(ViscousScene& scene, const std::function<double(double height)>& profile) {
   pressure::EquationScene& pressure_scene = *scene.pressure_scene;
   const grid::GridTables tables = pressure_scene.test_grid.grid.tables(RunOn::kCpu);
@@ -2517,6 +2802,29 @@ void ApplyDraggedLayerEnds(ViscousScene& scene, const std::function<double(doubl
   }
 }
 
+namespace {
+
+// The motion of free solid `free_solid_index` before pressure: its linear velocity and its turn rate.
+contact::SolidMotion FindMotionBeforePressure(const ViscousScene& scene, std::uint32_t free_solid_index) {
+  const std::size_t first_motion_value = std::size_t{6} * free_solid_index;
+  const std::vector<double>& motion = scene.free_solid_motion_before_pressure;
+  return {
+      .linear_velocity =
+          {
+              .x = motion[first_motion_value],
+              .y = motion[first_motion_value + 1],
+              .z = motion[first_motion_value + 2],
+          },
+      .angular_velocity = {
+          .x = motion[first_motion_value + 3],
+          .y = motion[first_motion_value + 4],
+          .z = motion[first_motion_value + 5],
+      },
+  };
+}
+
+}  // namespace
+
 void ApplyFreeSolidFlows(ViscousScene& scene) {
   pressure::EquationScene& pressure_scene = *scene.pressure_scene;
   const grid::GridTables tables = pressure_scene.test_grid.grid.tables(RunOn::kCpu);
@@ -2524,18 +2832,7 @@ void ApplyFreeSolidFlows(ViscousScene& scene) {
   pressure::FacePieceGeometry* pieces =
       pressure::ToPressureArrays(*pressure_scene.held.buffers).face_piece_geometry.data();
   for (const FreeCubeShape& cube : scene.free_cubes) {
-    const std::size_t first_motion_value = std::size_t{6} * cube.free_solid_index;
-    const std::vector<double>& motion = scene.free_solid_motion_before_pressure;
-    const Vec3 linear_velocity = {
-        .x = motion[first_motion_value],
-        .y = motion[first_motion_value + 1],
-        .z = motion[first_motion_value + 2],
-    };
-    const Vec3 angular_velocity = {
-        .x = motion[first_motion_value + 3],
-        .y = motion[first_motion_value + 4],
-        .z = motion[first_motion_value + 5],
-    };
+    const contact::SolidMotion motion = FindMotionBeforePressure(scene, cube.free_solid_index);
     const auto is_inside_cube = [&cube](Vec3 point) {
       const Vec3 offset = point - cube.centre;
       return std::abs(offset.x) < cube.half_side && std::abs(offset.y) < cube.half_side
@@ -2556,9 +2853,29 @@ void ApplyFreeSolidFlows(ViscousScene& scene) {
         continue;
       }
       const Vec3 face_centre = grid::ComputeFacePosition(tables, face);
-      const Vec3 piece_velocity = linear_velocity + math::Cross(angular_velocity, face_centre - cube.centre);
+      const Vec3 piece_velocity =
+          motion.linear_velocity + math::Cross(motion.angular_velocity, face_centre - cube.centre);
       pieces[place].solid_volume_rate =
           grid::ComputeFaceArea(tables, face) * math::ComputeAlongAxis(piece_velocity, grid::ToAxis(face));
+    }
+  }
+  for (const FreeSphereShape& sphere : scene.free_spheres) {
+    const contact::SolidMotion motion = FindMotionBeforePressure(scene, sphere.free_solid_index);
+    const double reach = sphere.radius + (scene.smallest_cell_width * std::numbers::sqrt3);
+    for (std::size_t place = 0; place < face_place_count; ++place) {
+      const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+      if (tables.face_piece_kinds[place] != grid::FacePieceKind::kBetweenCells) {
+        continue;
+      }
+      const double blocked_area = grid::ComputeFaceArea(tables, face) - pieces[place].open_area;
+      const Vec3 face_centre = grid::ComputeFacePosition(tables, face);
+      const Vec3 offset = face_centre - sphere.centre;
+      const bool is_near_sphere = std::sqrt(math::Dot(offset, offset)) <= reach;
+      if (!(blocked_area > 0.0) || !is_near_sphere) {
+        continue;
+      }
+      const Vec3 piece_velocity = motion.linear_velocity + math::Cross(motion.angular_velocity, offset);
+      pieces[place].solid_volume_rate = blocked_area * math::ComputeAlongAxis(piece_velocity, grid::ToAxis(face));
     }
   }
 }

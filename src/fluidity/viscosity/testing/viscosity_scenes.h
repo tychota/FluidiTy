@@ -32,7 +32,9 @@
 //          HeatedPocketSettings, DraggedLayerSettings, BoxInLiquidBlockSettings, ShearedPlateSettings,
 //          InclinedShearSettings, kInclinedTiltSine, kInclinedTiltCosine, kInclinedPlateSpacing,
 //          kInclinedMiddleBoxLength, kInclinedDomainWidthY, kInclinedMiddleBoxEntry, ComputeInclinedShearVelocity,
-//          FreeCubeShape, ViscousScene, BuildViscousScene (sixteen overloads), ApplyDraggedLayerEnds,
+//          RotatingCylinderSettings, kRotatingCylinderBoxThickness, kRotatingCylinderEntry,
+//          kRotatingCylinderFixedBoxCount, SettlingSphereSettings, kSettlingSphereEntry, FreeCubeShape,
+//          FreeSphereShape, ViscousScene, BuildViscousScene (eighteen overloads), ApplyDraggedLayerEnds,
 //          ApplyFreeSolidFlows, SnapSolidDistance, SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, Solid, Box, ClosedSides (contact/solid_shapes.h),
 //          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
@@ -366,6 +368,69 @@ struct InclinedShearSettings {
 // the upper one. m/s, world. Its flow imbalance is 0 where it is not held.
 Vec3 ComputeInclinedShearVelocity(const InclinedShearSettings& settings, Vec3 position);
 
+// m, the thickness of each fixed box that closes a side of the rotating cylinder's square.
+inline constexpr double kRotatingCylinderBoxThickness = 0.05;
+// The fixed boxes of the rotating cylinder scene, solids 2 to 5 of its list (entries 1 to 4).
+inline constexpr std::size_t kRotatingCylinderFixedBoxCount = 4;
+// The cylinder's entry in ViscousScene::solids of the rotating cylinder scene: the domain box (0), the four fixed boxes
+// (1 to 4), then the cylinder.
+inline constexpr std::size_t kRotatingCylinderEntry = 5;
+// The sphere's entry in ViscousScene::solids of the settling sphere scene: the domain box (0), then the sphere.
+inline constexpr std::size_t kSettlingSphereEntry = 1;
+
+// A driven cylinder turning in a square of liquid, the scene of a torque per length (Taylor-Couette flow in a square).
+//
+// Grid: cells of `cell_width` over [-`outer_half_width`, `outer_half_width`]^2 x [0, `height`], a whole number of cells
+//   on each axis. Liquid: 1000 kg/m3, 1 Pa s, no gravity, filling the grid but the cylinder.
+// Solids, in this order (ascending solid_id from 1):
+//   1 the domain box, closed at the bottom and top only (the x and y sides are open: the fixed boxes close them), slip
+//     length +infinity;
+//   2 to 5 four fixed boxes of `kRotatingCylinderBoxThickness` m, slip length 0, z in [-0.05, height + 0.05]: two
+//     beyond x = +-`outer_half_width` with y in [-outer_half_width - thickness, outer_half_width + thickness] (past the
+//     corners), two beyond y = +-`outer_half_width` with x in [-outer_half_width, outer_half_width];
+//   6 the cylinder (contact kCylinder, axis z, centred at x 0, y 0, z `height` / 2), radius `inner_radius`, half height
+//     `cylinder_half_height`, driven at `angular_speed` about +z, slip length 0.
+// Given velocity: every face whose centre lies within one cell width of the cylinder's surface has the cylinder's
+//   surface velocity along its axis (omega x r, so an X face reads -omega y, a Y face omega x and a Z face 0) as its
+//   solid normal velocity and as its velocity before pressure; a test sets the liquid's own field on the faces that
+//   have an open part. Every other velocity is 0.
+// The mixed cells (decision 46): the cylinder's cells in the bottom and top layers also touch the domain box's closed
+//   end, and their fitted solid point is the cylinder's (the domain box has slip length +infinity); cells at the
+//   square's corners hold only the two fixed boxes, on the cell planes (0.1 m with w 0.005 m lies on them within
+//   kSolidPlaneTolerance, Task 14a's case).
+struct RotatingCylinderSettings {
+  double cell_width = 0.005;  // m.
+  double inner_radius = 0.05;  // m, R1: the cylinder's radius.
+  double outer_half_width = 0.1;  // m, R2: half the square's side in x and y.
+  double height = 0.05;  // m, the extent of the domain in z.
+  double cylinder_half_height = 0.06;  // m, enough to run through both ends of the domain.
+  double angular_speed = 1.0;  // rad/s about +z, of the cylinder.
+  double dt = 0.01;  // s.
+};
+
+// A free sphere settling in a closed box of liquid.
+//
+// Grid: `box_side`^3 over [0, `box_side`]^3 in cells of `cell_width` (a whole number of cells). Liquid:
+//   `liquid_density`, `viscosity`, filling the box but the sphere, under `gravity` along -z.
+// Solids: 1 the domain box, closed on every side, slip length 0; 2 the free sphere (contact kSphere) of `radius`
+//   centred at the middle of the box, `sphere_density`, slip length 0, at rest. Its mass is the density times the
+//   volume 4/3 pi r^3 and its inertia 0.4 m r^2 on each axis. The pushes of the equations are the sphere's own: each
+//   liquid cell pushes through the closed part of each of its faces that the sphere covers, with force per pressure
+//   sum of (face area - open area) times the direction from the cell to the sphere (and the torque of that force about
+//   the centre), the area vector of the surface in the cell, so the sum of the pushes over every cell is 0. The
+//   motion before pressure is -g dt on Vz, and the pieces the sphere closes carry the flow of that motion
+//   (ApplyFreeSolidFlows reads ViscousScene::free_spheres). The sphere keeps the pose it is built at.
+struct SettlingSphereSettings {
+  double box_side = 0.08;  // m.
+  double cell_width = 0.005;  // m.
+  double radius = 0.01;  // m.
+  double sphere_density = 1100;  // kg/m3.
+  double liquid_density = 1000;  // kg/m3.
+  double viscosity = 10;  // Pa s.
+  double gravity = 9.81;  // m/s2, along -z.
+  double dt = 0.004;  // s.
+};
+
 // The eight cells of the dense reference of the coupled terms (viscosity/testing/coupled_terms_reference.h), built as
 // the builders of the rebuild see them: a grid of 2 x 2 x 2 cells of 0.1 m, the cell at (x, y, z) numbered x + 2 y + 4
 // z.
@@ -566,6 +631,13 @@ struct FreeCubeShape {
   std::uint32_t free_solid_index = 0;  // Its entry in ViscousScene::free_solids and its six numbers of motion.
 };
 
+// The shape of a free sphere that closes face pieces of the liquid.
+struct FreeSphereShape {
+  Vec3 centre{};  // m, the sphere's centre and the origin of its motion.
+  double radius = 0;  // m.
+  std::uint32_t free_solid_index = 0;  // Its entry in ViscousScene::free_solids and its six numbers of motion.
+};
+
 // A built scene. Held by a unique_ptr: the equations and the geometry point into the members, so the object is not
 // moved or copied.
 struct ViscousScene {
@@ -598,6 +670,9 @@ struct ViscousScene {
   // the face pieces they close: the floating cube scene's cube and the springy layer's free box. The coupled terms
   // scene's plate holds none: its pieces take the flow of its motion from the plate's solid velocity in the geometry.
   std::vector<FreeCubeShape> free_cubes;
+  // The free spheres whose motion before pressure ApplyFreeSolidFlows gives to the geometry, as the flow through the
+  // closed part of each face piece they cover: the settling sphere scene's sphere.
+  std::vector<FreeSphereShape> free_spheres;
   std::vector<contact::Solid> solids;  // Ascending solid_id, from 1.
   std::vector<double> solid_slip_length;  // m, one for each entry of `solids`.
   // Pa s, by cell place: the liquid's in every cell with filled_volume > 0 (a kAir surface cell that holds liquid
@@ -661,6 +736,12 @@ std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildVis
 std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
     const InclinedShearSettings& settings
 );
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const RotatingCylinderSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const SettlingSphereSettings& settings
+);
 
 // Gives the X faces at both x ends of a scene built from DraggedLayerSettings the velocity `profile(height)` along +x,
 // `height` the z of the face's centre (m), in both arrays: the velocity before pressure and the geometry's solid volume
@@ -668,10 +749,12 @@ std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildVis
 // the equations of the step. Every other face is left as it is.
 void ApplyDraggedLayerEnds(ViscousScene& scene, const std::function<double(double height)>& profile);
 
-// Gives the geometry the solid flow of every free cube of `scene`: each face piece that is closed (open area 0) and
-// lies between a cell whose centre is inside the cube and a cell whose centre is outside gets `solid_volume_rate` =
-// area x (V + Omega x (r - centre)) . e_axis, with V and Omega the cube's motion before pressure
-// (`free_solid_motion_before_pressure`), r the piece's centre and e_axis the piece's axis (m3/s, toward +axis).
+// Gives the geometry the solid flow of every free cube and free sphere of `scene`: each face piece that is closed (open
+// area 0) and lies between a cell whose centre is inside the cube and a cell whose centre is outside gets
+// `solid_volume_rate` = area x (V + Omega x (r - centre)) . e_axis, with V and Omega the cube's motion before pressure
+// (`free_solid_motion_before_pressure`), r the piece's centre and e_axis the piece's axis (m3/s, toward +axis). A
+// sphere's flow is the same with the blocked area (area - open area) of each piece whose centre lies within the radius
+// plus a cell diagonal (the smallest cell width times the square root of 3) of the centre, closed or partly closed.
 //
 // Why: pressure's free solid term is the flow of the change of motion over the step, push . (xi - xi_before), so the
 //   geometry must carry the flow of xi_before for the cells beside the cube to see the cube's whole motion. With a flow
