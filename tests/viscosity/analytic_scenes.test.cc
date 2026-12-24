@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -32,6 +33,8 @@
 #include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/grid/cell_block_range.h"
+#include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
@@ -208,6 +211,7 @@ StepCounts ToStepCounts(std::span<const ViscosityResult> results) {
 struct StepsCost {
   StepCounts counts;
   double seconds = 0;
+  double last_power_lost = 0;  // W, the power lost to viscosity the last step reports.
 };
 
 // Runs `step_count` steps of the run's scene under `settings` and prints the counts under `name` (decision 36). A null
@@ -232,7 +236,11 @@ std::optional<StepsCost> SolveSteps(
   std::cout << name << ": " << step_count << " steps, " << counts.outer_iteration_count << " outer iterations, "
             << counts.velocity_solve_count << " inner solves, " << counts.velocity_iteration_count
             << " inner iterations, " << elapsed.count() << " s\n";
-  return StepsCost{.counts = counts, .seconds = elapsed.count()};
+  return StepsCost{
+      .counts = counts,
+      .seconds = elapsed.count(),
+      .last_power_lost = results->back().power_lost_to_viscosity,
+  };
 }
 
 // ---- The cases of two viscosities ----
@@ -514,6 +522,245 @@ TEST(AnalyticScenes, PlanarExtensionTwoViscosities_NormalStressIsContinuousAndNo
   }
   std::cout << "planar extension, two viscosities: " << total_seconds << " s of solves (limit 5)\n";
   EXPECT_LT(total_seconds, 5.0);
+}
+
+// ---- Energy balance ----
+
+// The kinetic energy of the faces: half the sum of inertia x velocity squared over the face places that hold inertia.
+double ComputeKineticEnergy(const RatePointFixture& fixture, std::span<const double> velocity) {
+  double energy = 0.0;
+  for (std::size_t place = 0; place < velocity.size(); ++place) {
+    const double inertia = fixture.face_inertia_data()[place];
+    if (inertia > 0.0) {
+      energy += 0.5 * inertia * velocity[place] * velocity[place];
+    }
+  }
+  return energy;
+}
+
+// The kinetic energy gained in one step equals the work of the solids minus the energy lost to viscosity minus the
+// energy of the change of velocity in the inertia norm:
+//   KE(u) - KE(u0) = dt W - dt P - 1/2 (u - u0)^T M (u - u0),
+// with M the face inertia (0 on a given face), rate = E u + g the rate of each rate point of the accepted velocity u
+// (g = rate_from_solids), W = sum of weight x g x rate and P = sum of weight x rate^2, the power lost to viscosity.
+//
+// Derivation, from rest (u0 = 0). The accepted velocity satisfies M u = -dt E^T W rate + G^T p, p the pressure and G
+// the flow of each cell. Multiplying by u^T gives u^T M u = -dt u^T E^T W rate + u^T G^T p, and u^T E^T W rate =
+// sum weight (rate - g) rate = P - W, while u^T G^T p is the pressure times the flow imbalance, 0 up to the pressure
+// acceptance. So 2 KE = dt (W - P), and KE(u) - KE(0) = KE = dt (W - P) - KE, which is the identity above with
+// 1/2 u^T M u = KE. The pressure work is the one term the acceptance leaves: the test asks the volume error rate
+// 1e-12 (the default 2e-5 leaves 5e-6 of the balance).
+//
+// Scene: the shear channel n 16, ratio 1, the plate at 1 m/s from rest, one step of 0.005 s. The sum of P is also
+// compared to the library's power lost.
+TEST(AnalyticScenes, EnergyBalance_KineticEnergyGainedIsSolidWorkMinusPowerLostMinusVelocityChange) {
+  const testing::ShearChannelSettings scene_settings = {
+      .layout = SceneLayout::kSameSize,
+      .n = 16,
+      .ratio = 1.0,
+      .top_speed = 1.0,
+      .dt = 0.005,
+  };
+  const std::unique_ptr<AnalyticRun> run = BuildRun(scene_settings);
+  ASSERT_NE(run, nullptr);
+  const std::size_t face_places = ComputeFacePlaceCount(*run->fixture);
+  const std::vector<double> velocity_before(
+      run->fixture->velocity_before_pressure().data(),
+      run->fixture->velocity_before_pressure().data() + face_places
+  );
+  ViscositySettings settings;
+  settings.pressure_acceptance.max_volume_error_rate = 1e-12;
+  const std::optional<StepsCost> cost = SolveSteps(*run, 1, settings, "energy balance");
+  ASSERT_TRUE(cost.has_value());
+  const grid::FaceValues<double>& velocity_values = *run->solved->arrays.velocity_after_pressure;
+  const std::span<const double> velocity(velocity_values.data(), face_places);
+  const RatePointsSnapshot snapshot = ReadRatePoints(run->fixture->buffers());
+  double solid_work = 0.0;
+  double power_lost = 0.0;
+  for (const DeformationRatePoint& point : snapshot.points) {
+    const double rate = ComputeRateOfPoint(snapshot, point, velocity_values);
+    solid_work += point.point_weight * point.rate_from_solids * rate;
+    power_lost += point.point_weight * rate * rate;
+  }
+  double velocity_change_energy = 0.0;
+  for (std::size_t place = 0; place < face_places; ++place) {
+    const double velocity_change = velocity[place] - velocity_before[place];
+    velocity_change_energy += 0.5 * run->fixture->face_inertia_data()[place] * velocity_change * velocity_change;
+  }
+  const double step_duration = scene_settings.dt;
+  const double energy_gained =
+      ComputeKineticEnergy(*run->fixture, velocity) - ComputeKineticEnergy(*run->fixture, velocity_before);
+  const double expected_energy_gained =
+      (step_duration * solid_work) - (step_duration * power_lost) - velocity_change_energy;
+  const double relative_error = std::abs(energy_gained - expected_energy_gained) / std::abs(energy_gained);
+  const double power_difference = std::abs(power_lost - cost->last_power_lost) / power_lost;
+  std::cout << "  kinetic energy gained " << energy_gained << " J, dt x solid work " << step_duration * solid_work
+            << " J, dt x power lost " << step_duration * power_lost << " J (library "
+            << step_duration * cost->last_power_lost << " J), velocity change " << velocity_change_energy
+            << " J, relative error " << relative_error << " (limit 1e-10)\n";
+  EXPECT_GT(energy_gained, 0.0);
+  EXPECT_LT(relative_error, 1e-10);
+  EXPECT_LT(power_difference, 1e-10);
+  EXPECT_LT(cost->seconds, 5.0);
+}
+
+// ---- Syrup at rest ----
+
+// A column of syrup at rest under gravity stays at rest: the pressure is hydrostatic and the velocity after pressure
+// is 0 in 20 steps of 0.005 s (every step adds g dt to the velocity and the solve takes it out). The expected speed is
+// 0; the bound is 1e-9 m/s absolute, a speed of 1e-9 m/s moves a cell of 0.0125 m in 12 s.
+//
+// The residual speed is the pressure acceptance times the cell width (the volume error rate 1e-8 leaves 3e-11 m/s;
+// the default 2e-5 leaves 4e-8), so the test asks 1e-8.
+TEST(AnalyticScenes, SyrupAtRest_StaysAtRestIn20Steps) {
+  const testing::SyrupColumnSettings scene_settings = {.dt = 0.005};
+  const std::unique_ptr<AnalyticRun> run = BuildRun(scene_settings);
+  ASSERT_NE(run, nullptr);
+  testing::ApplyLiquidViscosity(*run->fixture, 10.0);
+  ViscositySettings settings;
+  settings.pressure_acceptance.max_volume_error_rate = 1e-8;
+  const grid::GridTables tables = run->fixture->staggered_grid().tables(RunOn::kCpu);
+  const std::size_t face_places = ComputeFacePlaceCount(*run->fixture);
+  double largest_speed = 0.0;
+  const std::optional<StepsCost> cost = SolveSteps(*run, 20, settings, "syrup at rest", [&](int /*step_index*/) {
+    for (std::size_t place = 0; place < face_places; ++place) {
+      if (tables.face_piece_kinds[place] != grid::FacePieceKind::kNotAPiece) {
+        largest_speed = std::max(largest_speed, std::abs(run->solved->arrays.velocity_after_pressure->data()[place]));
+      }
+    }
+  });
+  ASSERT_TRUE(cost.has_value());
+  std::cout << "  largest speed over 20 steps " << largest_speed << " m/s (limit 1e-9)\n";
+  EXPECT_LT(largest_speed, 1e-9);
+  EXPECT_LT(cost->seconds, 5.0);
+}
+
+// ---- Sticks to solids ----
+
+// Runs 10 steps of 0.005 s of the shear channel n 16 of `layout`, the plate at 1 m/s, from the steady profile u = z,
+// the liquid sticking at the x ends, and gives the largest |u - z| over the X faces the solve finds (the plate speed 1
+// m/s is the scale). A null optional, with a test failure, when a piece fails.
+std::optional<double> ComputeStickingError(SceneLayout layout, const ViscositySettings& settings, StepsCost& cost_out) {
+  const testing::ShearChannelSettings scene_settings = {
+      .layout = layout,
+      .n = 16,
+      .ratio = 1.0,
+      .top_speed = 1.0,
+      .dt = 0.005,
+      .profile =
+          [](double height) {
+            return height;
+          },
+      .ends_stick = true,
+  };
+  const std::unique_ptr<AnalyticRun> run = BuildRun(scene_settings);
+  if (run == nullptr) {
+    return std::nullopt;
+  }
+  ApplyVelocityBeforePressure(*run, [](Vec3 position, Axis axis) {
+    return axis == Axis::kX ? position.z : 0.0;
+  });
+  const std::optional<StepsCost> cost = SolveSteps(*run, 10, settings, "sticks to solids");
+  if (!cost.has_value()) {
+    return std::nullopt;
+  }
+  cost_out = *cost;
+  const grid::GridTables tables = run->fixture->staggered_grid().tables(RunOn::kCpu);
+  double largest_error = 0.0;
+  for (std::size_t place = 0; place < ComputeFacePlaceCount(*run->fixture); ++place) {
+    if (tables.face_piece_kinds[place] == grid::FacePieceKind::kNotAPiece
+        || run->fixture->face_inertia_data()[place] <= 0.0) {
+      continue;
+    }
+    const grid::FacePlaceIndex face{.value = static_cast<std::uint32_t>(place)};
+    if (grid::ToAxis(face) != Axis::kX) {
+      continue;
+    }
+    const double height = grid::ComputeFacePosition(tables, face).z;
+    largest_error =
+        std::max(largest_error, std::abs(run->solved->arrays.velocity_after_pressure->data()[place] - height));
+  }
+  return largest_error;
+}
+
+// A liquid between the base at rest and a plate at 1 m/s, sticking at both, holds the linear profile u = z of the
+// steady Couette flow in 10 steps: the shear is already steady, the viscous force on every face is 0 and
+// nothing moves. The expected velocity of an X face at height z is z (m/s); the bound is 1e-10 m/s (relative to the
+// plate speed 1 m/s), with the inner stop rule 1e-12 (the default 1e-10 leaves 6e-10).
+TEST(AnalyticScenes, SticksToSolids_SameSizeChannelKeepsTheLinearProfile) {
+  ViscositySettings settings;
+  settings.velocity_solve.tolerance = 1e-12;
+  StepsCost cost;
+  const std::optional<double> error = ComputeStickingError(SceneLayout::kSameSize, settings, cost);
+  ASSERT_TRUE(error.has_value());
+  std::cout << "  largest |u - z| " << *error << " m/s (limit 1e-10)\n";
+  EXPECT_LT(*error, 1e-10);
+  EXPECT_LT(cost.seconds, 5.0);
+}
+
+// ---- Rate points by range ----
+
+// The rate points built range by range, each range of 4 blocks into its own buffers, are those of the whole grid in
+// bytes, concatenated in order: the weight and the rate from solids bit for bit, and for each coefficient its face
+// place and its value bit for bit (the index of the first coefficient is an index into the buffer of its range, so it
+// is not compared). Scene: the shear channel n 32, ratio 10, two liquids.
+TEST(AnalyticScenes, RatePointsPerRange_SameBytesAsWholeGrid) {
+  const double ratio = 10.0;
+  const testing::ShearChannelSettings scene_settings = {
+      .layout = SceneLayout::kSameSize,
+      .n = 32,
+      .ratio = ratio,
+      .top_speed = 1.0,
+      .dt = 0.005,
+  };
+  const std::unique_ptr<AnalyticRun> run = BuildRunWithTwoLiquids(scene_settings, ratio);
+  ASSERT_NE(run, nullptr);
+  ApplyVelocityBeforePressure(*run, [ratio](Vec3 position, Axis axis) {
+    return axis == Axis::kX ? ComputeCouetteVelocity(position.z, ratio) : 0.0;
+  });
+  const std::expected<void, ViscosityFailure> whole_built =
+      BuildRatePoints(run->fixture->inputs(), run->fixture->buffers());
+  ASSERT_TRUE(whole_built.has_value());
+  const RatePointsSnapshot whole = ReadRatePoints(run->fixture->buffers());
+  const std::expected<std::vector<grid::CellBlockRange>, grid::GridFailure> ranges =
+      grid::BuildRanges(run->fixture->staggered_grid(), 4);
+  ASSERT_TRUE(ranges.has_value());
+  ASSERT_GT(ranges->size(), 1U);
+  testing::HeldBufferLimits limits;
+  limits.max_solids = static_cast<std::uint32_t>(run->fixture->scene->solids.size());
+  limits.max_ingredients = 2;
+  std::size_t joined_count = 0;
+  for (const grid::CellBlockRange& range : *ranges) {
+    std::optional<testing::HeldBuffers> buffers = testing::BuildHeldBuffers(run->fixture->staggered_grid(), limits);
+    ASSERT_TRUE(buffers.has_value());
+    const std::expected<void, ViscosityFailure> built = BuildRatePoints(run->fixture->inputs(range), *buffers->buffers);
+    ASSERT_TRUE(built.has_value()) << "range at block " << range.first_block;
+    const RatePointsSnapshot part = ReadRatePoints(*buffers->buffers);
+    for (const DeformationRatePoint& point : part.points) {
+      ASSERT_LT(joined_count, whole.points.size());
+      const DeformationRatePoint& expected = whole.points[joined_count];
+      EXPECT_EQ(point.cell.value, expected.cell.value);
+      EXPECT_EQ(point.kind, expected.kind);
+      EXPECT_EQ(point.first_axis, expected.first_axis);
+      EXPECT_EQ(point.second_axis, expected.second_axis);
+      EXPECT_EQ(std::bit_cast<std::uint64_t>(point.point_weight), std::bit_cast<std::uint64_t>(expected.point_weight));
+      EXPECT_EQ(
+          std::bit_cast<std::uint64_t>(point.rate_from_solids),
+          std::bit_cast<std::uint64_t>(expected.rate_from_solids)
+      );
+      ASSERT_EQ(point.coefficient_count, expected.coefficient_count);
+      for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
+        const FaceCoefficient& left = testing::FindCoefficientOfPoint(part.coefficients, point, entry);
+        const FaceCoefficient& right = testing::FindCoefficientOfPoint(whole.coefficients, expected, entry);
+        EXPECT_EQ(left.face_piece_index.value, right.face_piece_index.value);
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(left.coefficient), std::bit_cast<std::uint64_t>(right.coefficient));
+      }
+      ++joined_count;
+    }
+  }
+  std::cout << "  " << ranges->size() << " ranges of 4 blocks, " << joined_count << " rate points\n";
+  EXPECT_EQ(joined_count, whole.points.size());
+  EXPECT_GT(joined_count, 0U);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
