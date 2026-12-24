@@ -81,6 +81,18 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   43). Owner: accept it, or have pressure's forms take the held solve_launch_state.
 - Ruling 124: the commit message check misses "refusal" (04e814b8 subject, 8b895ed3 body). Reword both in one local
   rewrite before the push, copying the notes; widen the hook to catch "refus".
+- Ruling 127: the stretched layer's free surface is known open (stretch weights on cells without a pressure equation,
+  decision 35). Owner: stretch weights on equation cells only, or fill-weighted pressure (design 05).
+- Ruling 129 (A60 amendment): a stretch point whose piece is partly blocked by a fixed or driven solid stores that
+  solid's R (nearest finite-slip solid within 1.5 w, domain sides excluded, lower index on a tie; a point that
+  reads a free solid keeps it). Owner: accept the design change.
+- Ruling 131: the inclined push is still rising at 10 steps (1.94/2.156/2.253 Pa at 5/10/20: 20 steps would miss
+  10 %); at 15 degrees slivers break the joint loop (no minimum fill, no cell merge in the design).
+- Ruling 135: driven plate through cells: 0.53 passes, 0.51 (+46 %) and 0.515625 (-63 %) known open, so
+  kSolidThroughCellsNotSupported stays. Causes: pressure's clip halves crossed cells beside a closed side; the
+  fitted point's weight covers the whole liquid volume, its rate half the layer; not steady at 10 steps. Owner:
+  a scene away from the sides, a per-solid clip (design 05), another fitted weight, or a steady measurement.
+- Ruling 136: Ruling 79's pour/splash count is not measured (the layout was not built); carried to Task 40.
 - Host disk full (2026-12-24, 5.4 GiB free): colima's data disk journal aborted, so its store is read-only and the
   CUDA checks cannot run. Owner frees space and runs `colima restart` (fsck /dev/vdb1 if needed).
 
@@ -215,3 +227,11 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   27, compiled part 1 on three architectures (inner stack 800 B) and then hit the full disk. HEAD 3c7ed4f5, LOCAL,
   NOT PUSHED (origin/rebuild c4f976ff). Task 36 (analytic tests, CPU) implementer running from 3c7ed4f5 (Ruling
   125). Carry file: Task 38 (Ruling 79). Rulings to 125.
+- 2026-12-24 (session 3, handover 16): Tasks 0-38 reviewed. 36: 3c7ed4f5..46e23df0 (free surface known open,
+  Ruling 127); 37: 46e23df0..e53871d8 (inclined lifted: 2.156 Pa, +7.8 %; A60 amendment and joint-loop sealed
+  share, Rulings 129-133; 2 fix rounds); 38: e53871d8..69621952 (scene bug fixed; flag kept, Ruling 135; 3 fix
+  rounds). Task 35 still waits for a CUDA check (disk full); the next must be --speed full and cover 35-38 and
+  measure kRatePointStackBytes 7776 and kJointSolveStackBytes 512 (Ruling 133). HEAD 69621952, LOCAL, NOT PUSHED.
+  Task 39 (round solids, below the capability check, Ruling 138) implementer running from 69621952. Module-end
+  local rewrite (Ruling 124) also rewords c40ccfec's "Lift" subject and adds "GPU: compiled, not run" to 3b1b5a28.
+  Rulings to 138.
