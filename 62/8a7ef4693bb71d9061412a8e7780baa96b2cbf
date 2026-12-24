@@ -1,0 +1,23 @@
+docs/known-open-physics.md
+  s_3c9d154010e85d::t_92d962509f4852 24
+src/fluidity/viscosity/testing/viscosity_scenes.h
+  s_3c9d154010e85d::t_4760168f4bbe4f 191-193,195-196
+tests/viscosity/analytic_scenes.test.cc
+  s_3c9d154010e85d::t_b0b746d4696f2f 1405-1406
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "628a7ef4693bb71d9061412a8e7780baa96b2cbf",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "unknown"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
