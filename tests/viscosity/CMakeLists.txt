@@ -565,6 +565,18 @@ if(BUILD_TESTING)
 endif()
 
 fluidity_add_test(
+  viscosity_main_comparison_functional_test
+  SOURCES
+  viscosity_main_comparison.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
   joint_solve_coupled_functional_test
   SOURCES
   joint_solve_coupled.test.cc
