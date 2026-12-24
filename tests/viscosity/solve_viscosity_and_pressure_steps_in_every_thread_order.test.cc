@@ -44,6 +44,7 @@
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/velocity_solve_device_steps.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
@@ -459,6 +460,26 @@ TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, SpringyLayerWithFreeBox_M
       BuildCoupledRun(testing::SpringyLayerSettings{.cell_width = 0.025, .viscosity = 1.0, .has_free_box = true});
   ASSERT_NE(run, nullptr);
   CheckCoupledSceneMatchesTheCpu(*run, ViscositySettings{});
+}
+
+// Two free boxes in a closed box of liquid: two 6 x 6 blocks, two solids' partials in each cell block and the sums over
+// the blocks, in block order, and the solid point coefficients of both, each launch order against the CPU call.
+TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, TwoFreeBoxes_MatchTheCpuCall) {
+  const std::unique_ptr<JointRun> run = BuildCoupledRun(testing::BuildTwoFreeBoxesSettings());
+  ASSERT_NE(run, nullptr);
+  ASSERT_EQ(run->fixture->scene->free_solids.size(), 2U);
+  CheckCoupledSceneMatchesTheCpu(*run, ViscositySettings{});
+  // Both boxes are the stored solid of some rate points, so both sums of the push and of the base momentum are used.
+  const ViscosityArrays& arrays = run->fixture->buffers().arrays();
+  std::array<int, 2> points_of_box = {0, 0};
+  for (std::int32_t point = 0; point < run->fixture->buffers().rate_point_count(); ++point) {
+    const std::int32_t stored_solid = arrays.solid_index_of_point.data()[point];
+    if (stored_solid == 1 || stored_solid == 2) {
+      ++points_of_box[static_cast<std::size_t>(stored_solid - 1)];
+    }
+  }
+  EXPECT_GT(points_of_box[0], 0);
+  EXPECT_GT(points_of_box[1], 0);
 }
 
 // The production cadence: no callbacks, so the loop's own reads are the only ones. An accepted solve reads the control

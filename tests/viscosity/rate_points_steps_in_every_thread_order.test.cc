@@ -410,9 +410,15 @@ std::unique_ptr<RatePointFixture> BuildCoupledTerms() {
   return testing::BuildRatePointFixture(testing::CoupledTermsSceneSettings{});
 }
 
+// Two free boxes, which hold two solids' coefficients, blocks and records.
+std::unique_ptr<RatePointFixture> BuildTwoFreeBoxes() {
+  return testing::BuildRatePointFixture(testing::BuildTwoFreeBoxesSettings());
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(RatePointPassesInEveryThreadOrder, ChannelAndLiquidBlock_GiveTheCpuWords) {
-  for (const auto& build_fixture : {&BuildChannel, &BuildLiquidBlock, &BuildSpringyLayer, &BuildCoupledTerms}) {
+  for (const auto& build_fixture :
+       {&BuildChannel, &BuildLiquidBlock, &BuildSpringyLayer, &BuildCoupledTerms, &BuildTwoFreeBoxes}) {
     const std::unique_ptr<RatePointFixture> fixture = build_fixture();
     ASSERT_NE(fixture, nullptr);
     const BuildResult cpu = BuildOnCpu(*fixture);

@@ -173,9 +173,9 @@ std::unique_ptr<RatePointFixture> BuildCoupledTerms() {
   return testing::BuildRatePointFixture(testing::CoupledTermsSceneSettings{});
 }
 
+// The push of every solid on a ramp velocity, in every launch order, equals the CPU's words.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
-TEST(ViscousPushStepsInEveryThreadOrder, RampVelocity_GivesTheCpuWordsWhateverTheOrder) {
-  const std::unique_ptr<RatePointFixture> fixture = BuildCoupledTerms();
+void CheckRampVelocityGivesTheCpuWords(std::unique_ptr<RatePointFixture> fixture) {
   ASSERT_NE(fixture, nullptr);
   ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value());
   const SceneRecords records = FindRecordsOf(*fixture);
@@ -195,6 +195,15 @@ TEST(ViscousPushStepsInEveryThreadOrder, RampVelocity_GivesTheCpuWordsWhateverTh
       EXPECT_EQ(replayed.push_words, cpu.push_words);
     }
   }
+}
+
+TEST(ViscousPushStepsInEveryThreadOrder, RampVelocity_GivesTheCpuWordsWhateverTheOrder) {
+  CheckRampVelocityGivesTheCpuWords(BuildCoupledTerms());
+}
+
+// Two free boxes: the push on each, from partials of the same blocks, in block order.
+TEST(ViscousPushStepsInEveryThreadOrder, RampVelocityOnTwoFreeBoxes_GivesTheCpuWordsWhateverTheOrder) {
+  CheckRampVelocityGivesTheCpuWords(testing::BuildRatePointFixture(testing::BuildTwoFreeBoxesSettings()));
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.

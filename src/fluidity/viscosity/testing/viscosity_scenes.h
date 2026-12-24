@@ -210,7 +210,25 @@ struct FloatingCubeSettings {
   // the top and the liquid reaches this height, air above it, so a cube that crosses the height floats half out of the
   // liquid. The closed box only.
   double liquid_height = 0;
+  // A second free cube of the same density, the next solid after the first cube (a free solid 1 of the scene, with its
+  // own six numbers of motion, its pushes and its flow), on cell planes, at least two cells from every side of the
+  // box and from the first cube. Empty: one cube.
+  std::optional<CubePlacement> second_cube = std::nullopt;
 };
+
+// Two free cubes in a closed box of liquid, for the sums over two solids: a box of 0.10 x 0.08 x 0.08 m of cells of
+// 0.01 m (640 cells), cubes 0.02 m across centred at x 0.03 m and x 0.07 m (two cells between them and two cells from
+// each side), liquid 1400 kg/m3 and cubes 2800 kg/m3, viscosity 1 Pa s, under gravity.
+inline FloatingCubeSettings BuildTwoFreeBoxesSettings() {
+  return {
+      .domain = {.x = 0.10, .y = 0.08, .z = 0.08},
+      .w = 0.01,
+      .cube = {.centre = {.x = 0.03, .y = 0.04, .z = 0.04}, .side = 0.02},
+      .densities = {.liquid = 1400.0, .cube = 2800.0},
+      .viscosity = 1.0,
+      .second_cube = CubePlacement{.centre = {.x = 0.07, .y = 0.04, .z = 0.04}, .side = 0.02},
+  };
+}
 
 // A block of liquid in air with a body in its middle, for the momentum balance of rigid motion.
 //

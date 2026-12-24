@@ -111,6 +111,45 @@ FloatingCubeSettings BuildFloatingCubeSettings() {
   };
 }
 
+// The two free boxes scene: two free solids with their own records, motions and pushes, solids 1 and 2 after the
+// domain box, and the pushes by solid then by equation index.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(ViscousScenesFunctional, TwoFreeBoxes_HoldTwoFreeSolidsWithTheirPushes) {
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(BuildTwoFreeBoxesSettings());
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->free_solids.size(), 2U);
+  EXPECT_EQ(scene->free_solids[0].solid_entry, 1U);
+  EXPECT_EQ(scene->free_solids[1].solid_entry, 2U);
+  EXPECT_EQ(scene->solids.size(), 3U);
+  EXPECT_EQ(scene->free_solid_motion_before_pressure.size(), 12U);
+  EXPECT_EQ(scene->free_cubes.size(), 2U);
+  const std::vector<pressure::FreeSolidPush>& pushes = scene->pressure_scene->arrays.free_solid_pushes;
+  ASSERT_FALSE(pushes.empty());
+  bool is_second_solid_pushed = false;
+  for (std::size_t index = 1; index < pushes.size(); ++index) {
+    const bool is_in_order = pushes[index - 1].solid_index < pushes[index].solid_index
+        || (pushes[index - 1].solid_index == pushes[index].solid_index
+            && pushes[index - 1].equation_index <= pushes[index].equation_index);
+    EXPECT_TRUE(is_in_order) << "push " << index;
+    is_second_solid_pushed = is_second_solid_pushed || pushes[index].solid_index == 1;
+  }
+  EXPECT_TRUE(is_second_solid_pushed);
+}
+
+// A second cube that touches the first, or lies one cell from a side, is not a scene.
+TEST(ViscousScenesFunctional, SecondCubeTooCloseToTheFirstOrToASide_IsBadInput) {
+  FloatingCubeSettings touching = BuildTwoFreeBoxesSettings();
+  touching.second_cube = CubePlacement{.centre = {.x = 0.05, .y = 0.04, .z = 0.04}, .side = 0.02};
+  const auto touching_scene = BuildViscousScene(touching);
+  ASSERT_FALSE(touching_scene.has_value());
+  EXPECT_EQ(touching_scene.error().error, pressure::PressureError::kBadInput);
+  FloatingCubeSettings near_side = BuildTwoFreeBoxesSettings();
+  near_side.second_cube = CubePlacement{.centre = {.x = 0.09, .y = 0.04, .z = 0.04}, .side = 0.02};
+  const auto near_side_scene = BuildViscousScene(near_side);
+  ASSERT_FALSE(near_side_scene.has_value());
+  EXPECT_EQ(near_side_scene.error().error, pressure::PressureError::kBadInput);
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(ViscousScenesFunctional, FloatingCube_EighthsSumToFilledVolume) {
   const std::unique_ptr<ViscousScene> scene = BuildOrFail(BuildFloatingCubeSettings());

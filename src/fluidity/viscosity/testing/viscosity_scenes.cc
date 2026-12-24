@@ -789,44 +789,54 @@ struct FreeCubeProperties {
   bool has_solid_flow = false;
 };
 
-// The free cube of a scene: its mass and inertia, its rate point record, its motion before pressure (-g dt on Vz), the
-// push of every liquid cell beside it and, with has_solid_flow, the flow of that motion through the pieces it closes. A
-// liquid cell whose neighbour along a direction has its centre inside the cube pushes through the face between them
-// with force w^2 along the direction from the cell to the cube, at the face's centre. The pushes go in ascending
-// equation index, as pressure expects.
-std::expected<void, pressure::PressureFailure> ApplyFreeCube(ViscousScene& scene, const FreeCubeProperties& record) {
+// The free cubes of a scene, in the order of `records` (cube i is entry i of the equations' free solids, of the scene's
+// free_solids and of its motion before pressure): each cube's mass and inertia, its rate point record, its motion
+// before pressure (-g dt on Vz), the push of every liquid cell beside it and, with has_solid_flow, the flow of that
+// motion through the pieces it closes. A liquid cell whose neighbour along a direction has its centre inside a cube
+// pushes through the face between them with force w^2 along the direction from the cell to the cube, at the face's
+// centre. The pushes go by cube, then in ascending equation index, as pressure expects.
+std::expected<void, pressure::PressureFailure>
+ApplyFreeCubes(ViscousScene& scene, std::span<const FreeCubeProperties> records) {
   pressure::EquationScene& pressure_scene = *scene.pressure_scene;
   const grid::StaggeredGrid& staggered_grid = pressure_scene.test_grid.grid;
   const grid::GridTables tables = staggered_grid.tables(RunOn::kCpu);
-  const double side = record.cube.side;
-  const Vec3 origin = record.cube.centre;
-  const double cell_width = record.cell_width;
-  const double mass = record.density * side * side * side;
-  const double inertia = mass * side * side / 6.0;
-  const Mat3 inertia_at_start = {
-      .xx = inertia,
-      .xy = 0.0,
-      .xz = 0.0,
-      .yx = 0.0,
-      .yy = inertia,
-      .yz = 0.0,
-      .zx = 0.0,
-      .zy = 0.0,
-      .zz = inertia,
-  };
-  pressure_scene.arrays.free_solids = {{.mass = mass, .inertia_at_start = inertia_at_start}};
-  scene.free_solids = {
-      {
-          .mass = mass,
-          .inertia_at_start = inertia_at_start,
-          .origin_at_start = origin,
-          .solid_entry = record.solid_entry,
-      },
-  };
-  scene.free_solid_motion_before_pressure = {0.0, 0.0, -record.gravity * record.step_duration, 0.0, 0.0, 0.0};
+  pressure_scene.arrays.free_solids.clear();
+  scene.free_solids.clear();
+  scene.free_solid_motion_before_pressure.clear();
   scene.free_cubes.clear();
-  if (record.has_solid_flow) {
-    scene.free_cubes.push_back({.centre = origin, .half_side = 0.5 * side, .free_solid_index = 0});
+  for (std::size_t cube_index = 0; cube_index < records.size(); ++cube_index) {
+    const FreeCubeProperties& record = records[cube_index];
+    const double side = record.cube.side;
+    const Vec3 origin = record.cube.centre;
+    const double mass = record.density * side * side * side;
+    const double inertia = mass * side * side / 6.0;
+    const Mat3 inertia_at_start = {
+        .xx = inertia,
+        .xy = 0.0,
+        .xz = 0.0,
+        .yx = 0.0,
+        .yy = inertia,
+        .yz = 0.0,
+        .zx = 0.0,
+        .zy = 0.0,
+        .zz = inertia,
+    };
+    pressure_scene.arrays.free_solids.push_back({.mass = mass, .inertia_at_start = inertia_at_start});
+    scene.free_solids.push_back({
+        .mass = mass,
+        .inertia_at_start = inertia_at_start,
+        .origin_at_start = origin,
+        .solid_entry = record.solid_entry,
+    });
+    const std::array<double, 6> motion = {0.0, 0.0, -record.gravity * record.step_duration, 0.0, 0.0, 0.0};
+    for (const double value : motion) {
+      scene.free_solid_motion_before_pressure.push_back(value);
+    }
+    if (record.has_solid_flow) {
+      scene.free_cubes.push_back(
+          {.centre = origin, .half_side = 0.5 * side, .free_solid_index = static_cast<std::uint32_t>(cube_index)}
+      );
+    }
   }
   std::optional<pressure::HeldCellValues<std::uint32_t>> equation_of_cell =
       pressure::BuildHeldCellValues<std::uint32_t>(staggered_grid, 0);
@@ -838,11 +848,6 @@ std::expected<void, pressure::PressureFailure> ApplyFreeCube(ViscousScene& scene
   if (!equation_count.has_value()) {
     return std::unexpected(equation_count.error());
   }
-  const double half_side = 0.5 * side;
-  const auto is_inside_box = [&](Vec3 point) {
-    return std::abs(point.x - origin.x) < half_side && std::abs(point.y - origin.y) < half_side
-        && std::abs(point.z - origin.z) < half_side;
-  };
   const std::array<Vec3, 6> directions = {
       Vec3{.x = 1.0, .y = 0.0, .z = 0.0},
       Vec3{.x = -1.0, .y = 0.0, .z = 0.0},
@@ -853,33 +858,51 @@ std::expected<void, pressure::PressureFailure> ApplyFreeCube(ViscousScene& scene
   };
   std::vector<pressure::FreeSolidPush> pushes;
   const std::size_t cell_place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
-  for (std::size_t place = 0; place < cell_place_count; ++place) {
-    const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
-    if (!grid::ComputeIsActiveCellPlace(tables, cell)
-        || pressure_scene.geometry.cells->data()[place].content != pressure::CellContent::kLiquid) {
-      continue;
-    }
-    const Vec3 centre = grid::ComputeCellCenter(tables, cell);
-    for (const Vec3 direction : directions) {
-      if (!is_inside_box(centre + (cell_width * direction))) {
+  for (std::size_t cube_index = 0; cube_index < records.size(); ++cube_index) {
+    const FreeCubeProperties& record = records[cube_index];
+    const Vec3 origin = record.cube.centre;
+    const double cell_width = record.cell_width;
+    const double half_side = 0.5 * record.cube.side;
+    const auto is_inside_box = [&](Vec3 point) {
+      return std::abs(point.x - origin.x) < half_side && std::abs(point.y - origin.y) < half_side
+          && std::abs(point.z - origin.z) < half_side;
+    };
+    for (std::size_t place = 0; place < cell_place_count; ++place) {
+      const grid::CellPlaceIndex cell{static_cast<std::uint32_t>(place)};
+      if (!grid::ComputeIsActiveCellPlace(tables, cell)
+          || pressure_scene.geometry.cells->data()[place].content != pressure::CellContent::kLiquid) {
         continue;
       }
-      const Vec3 face_centre = centre + (0.5 * cell_width * direction);
-      const Vec3 force = (cell_width * cell_width) * direction;
-      pushes.push_back({
-          .solid_index = 0,
-          .equation_index = equation_of_cell->values.data()[place],
-          .force_per_pressure = force,
-          .torque_per_pressure = math::Cross(face_centre - origin, force),
-      });
+      const Vec3 centre = grid::ComputeCellCenter(tables, cell);
+      for (const Vec3 direction : directions) {
+        if (!is_inside_box(centre + (cell_width * direction))) {
+          continue;
+        }
+        const Vec3 face_centre = centre + (0.5 * cell_width * direction);
+        const Vec3 force = (cell_width * cell_width) * direction;
+        pushes.push_back({
+            .solid_index = static_cast<std::uint32_t>(cube_index),
+            .equation_index = equation_of_cell->values.data()[place],
+            .force_per_pressure = force,
+            .torque_per_pressure = math::Cross(face_centre - origin, force),
+        });
+      }
     }
   }
   std::ranges::stable_sort(pushes, [](const pressure::FreeSolidPush& left, const pressure::FreeSolidPush& right) {
+    if (left.solid_index != right.solid_index) {
+      return left.solid_index < right.solid_index;
+    }
     return left.equation_index < right.equation_index;
   });
   pressure_scene.arrays.free_solid_pushes = std::move(pushes);
   ApplyFreeSolidFlows(scene);
   return {};
+}
+
+// The one free cube of a scene: ApplyFreeCubes of one record.
+std::expected<void, pressure::PressureFailure> ApplyFreeCube(ViscousScene& scene, const FreeCubeProperties& record) {
+  return ApplyFreeCubes(scene, std::span<const FreeCubeProperties>(&record, 1));
 }
 
 // The free box of the springy layer scene, solid 1 of its list.
@@ -1544,6 +1567,99 @@ SceneResult BuildViscousScene(const ClosedBoxSettings& settings) {
   return BuildAssembledScene(std::move(parts));
 }
 
+// Whether the second cube of `settings` is allowed: inside the box and apart from every side and from the first cube by
+// at least two cells (so no channel between two closed faces is one cell across).
+bool ComputeIsSecondCubeAllowed(const FloatingCubeSettings& settings, Vec3 high_corner) {
+  if (!settings.second_cube.has_value()) {
+    return false;
+  }
+  const CubePlacement second = *settings.second_cube;
+  const double second_half_side = 0.5 * second.side;
+  const double first_half_side = 0.5 * settings.cube.side;
+  const double reach = 2.0 * settings.w;
+  const Vec3 second_centre = second.centre;
+  const bool is_inside = second.side > 0.0 && second_centre.x - second_half_side >= reach
+      && second_centre.x + second_half_side <= high_corner.x - reach && second_centre.y - second_half_side >= reach
+      && second_centre.y + second_half_side <= high_corner.y - reach && second_centre.z - second_half_side >= reach
+      && second_centre.z + second_half_side <= high_corner.z - reach;
+  const double apart = first_half_side + second_half_side + reach;
+  const Vec3 first_centre = settings.cube.centre;
+  const bool is_apart = std::abs(second_centre.x - first_centre.x) >= apart
+      || std::abs(second_centre.y - first_centre.y) >= apart || std::abs(second_centre.z - first_centre.z) >= apart;
+  return is_inside && is_apart;
+}
+
+// The free cubes of a floating cube scene as ApplyFreeCubes takes them: the first cube, then the second when there is
+// one; `first_entry` is the first cube's index in the scene's solids.
+std::vector<FreeCubeProperties> BuildFreeCubeList(const FloatingCubeSettings& settings, std::uint32_t first_entry) {
+  std::vector<FreeCubeProperties> cubes = {
+      {
+          .cube = settings.cube,
+          .density = settings.densities.cube,
+          .gravity = settings.gravity,
+          .step_duration = settings.dt,
+          .cell_width = settings.w,
+          .solid_entry = first_entry,
+          .has_solid_flow = true,
+      },
+  };
+  if (settings.second_cube.has_value()) {
+    cubes.push_back({
+        .cube = *settings.second_cube,
+        .density = settings.densities.cube,
+        .gravity = settings.gravity,
+        .step_duration = settings.dt,
+        .cell_width = settings.w,
+        .solid_entry = first_entry + 1,
+        .has_solid_flow = true,
+    });
+  }
+  return cubes;
+}
+
+// The mass and inertia of a uniform cube of side `side` (m) and `density` (kg/m3): the inertia m side^2 / 6 about every
+// axis.
+pressure::FreeSolidInertia BuildCubeInertia(double side, double density) {
+  const double mass = density * side * side * side;
+  const double inertia = mass * side * side / 6.0;
+  return {
+      .mass = mass,
+      .inertia_at_start = {
+          .xx = inertia,
+          .xy = 0.0,
+          .xz = 0.0,
+          .yx = 0.0,
+          .yy = inertia,
+          .yz = 0.0,
+          .zx = 0.0,
+          .zy = 0.0,
+          .zz = inertia,
+      },
+  };
+}
+
+// The solid of the second cube: a contact::Box at rest with id `solid_id`, which reports its reaction.
+contact::Solid BuildSecondCubeSolid(const CubePlacement& placement, std::uint32_t solid_id) {
+  const double half_side = 0.5 * placement.side;
+  const contact::Box box = {
+      .center = placement.centre,
+      .axes = kIdentity,
+      .half_size = {.x = half_side, .y = half_side, .z = half_side},
+  };
+  contact::Solid solid = contact::ToSolid(box, kNoMotion, solid_id);
+  solid.reports_reaction = true;
+  return solid;
+}
+
+// The mass and inertia of the free cubes of a floating cube scene, the first cube then the second when there is one.
+std::vector<pressure::FreeSolidInertia> BuildFreeCubeInertias(const FloatingCubeSettings& settings) {
+  std::vector<pressure::FreeSolidInertia> inertias = {BuildCubeInertia(settings.cube.side, settings.densities.cube)};
+  if (settings.second_cube.has_value()) {
+    inertias.push_back(BuildCubeInertia(settings.second_cube->side, settings.densities.cube));
+  }
+  return inertias;
+}
+
 SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
   const bool is_valid = settings.w > 0.0 && std::isfinite(settings.w) && settings.viscosity > 0.0
       && settings.densities.liquid > 0.0 && settings.densities.cube > 0.0 && settings.cube.side > 0.0
@@ -1588,23 +1704,11 @@ SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
   const std::uint32_t cube_id = settings.is_in_shear_channel ? 4 : 2;
   contact::Solid cube_solid = contact::ToSolid(cube, kNoMotion, cube_id);
   cube_solid.reports_reaction = true;
-  // A uniform cube: the mass is density x volume, and the inertia m side^2 / 6 is the same about every axis.
-  const double cube_mass = settings.densities.cube * settings.cube.side * settings.cube.side * settings.cube.side;
-  const double cube_inertia = cube_mass * settings.cube.side * settings.cube.side / 6.0;
-  const pressure::FreeSolidInertia cube_inertia_record = {
-      .mass = cube_mass,
-      .inertia_at_start = {
-          .xx = cube_inertia,
-          .xy = 0.0,
-          .xz = 0.0,
-          .yx = 0.0,
-          .yy = cube_inertia,
-          .yz = 0.0,
-          .zx = 0.0,
-          .zy = 0.0,
-          .zz = cube_inertia,
-      },
-  };
+  // The second cube, when there is one: the next solid after the first cube.
+  const bool has_second_cube = settings.second_cube.has_value();
+  if (has_second_cube && !ComputeIsSecondCubeAllowed(settings, high_corner)) {
+    return BuildBadInput();
+  }
   const double viscosity = settings.viscosity;
   const double liquid_height = settings.liquid_height;
   contact::ClosedSides box_sides_closed = kAllSidesClosed;
@@ -1637,6 +1741,10 @@ SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
         {BuildDomainSolid(high_corner, sides_closed), contact::ToSolid(base, kNoMotion, 2), plate_solid, cube_solid};
     solid_slip_length = {kInfinity, 0.0, 0.0, 0.0};
   }
+  if (has_second_cube) {
+    solids.push_back(BuildSecondCubeSolid(*settings.second_cube, cube_id + 1));
+    solid_slip_length.push_back(0.0);
+  }
   const ShearEnds ends = {
       .profile = &settings.profile,
       .low_end_x = 0.0,
@@ -1647,7 +1755,7 @@ SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
       .test_grid = std::move(*test_grid),
       .solids = std::move(solids),
       .solid_slip_length = std::move(solid_slip_length),
-      .free_solids = {cube_inertia_record},
+      .free_solids = BuildFreeCubeInertias(settings),
       .distance_to_surface = has_open_top ? ComputeDistanceBelowHeight : ComputeDistanceInsideLiquid,
       .surface_context = has_open_top ? &liquid_height : nullptr,
       .given_velocity = settings.is_in_shear_channel ? ComputeShearEndVelocity : nullptr,
@@ -1661,18 +1769,8 @@ SceneResult BuildViscousScene(const FloatingCubeSettings& settings) {
       .gravity = settings.gravity,
       .prepare_equation_inputs =
           [settings, cube_entry = settings.is_in_shear_channel ? 3U : 1U](ViscousScene& scene) {
-            return ApplyFreeCube(
-                scene,
-                {
-                    .cube = settings.cube,
-                    .density = settings.densities.cube,
-                    .gravity = settings.gravity,
-                    .step_duration = settings.dt,
-                    .cell_width = settings.w,
-                    .solid_entry = cube_entry,
-                    .has_solid_flow = true,
-                }
-            );
+            const std::vector<FreeCubeProperties> cubes = BuildFreeCubeList(settings, cube_entry);
+            return ApplyFreeCubes(scene, cubes);
           },
   };
   return BuildAssembledScene(std::move(parts));
