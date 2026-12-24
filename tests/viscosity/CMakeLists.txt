@@ -400,6 +400,21 @@ if(BUILD_TESTING)
   )
 
   add_test(
+    NAME AnalyticScenes.LinearShearSizeChange_LongChannelForceAtRatio1000N32_KnownOpen
+    COMMAND
+      analytic_scenes_functional_test
+      --gtest_filter=AnalyticScenes.DISABLED_LinearShearSizeChange_LongChannelForceAtRatio1000N32_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    AnalyticScenes.LinearShearSizeChange_LongChannelForceAtRatio1000N32_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;viscosity;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
+
+  add_test(
     NAME AnalyticScenes.StretchedLayerSizeChange_SurfaceInABigCell_PressureIsMinusTwoViscosityRate_KnownOpen
     COMMAND
       analytic_scenes_functional_test

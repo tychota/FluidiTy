@@ -629,8 +629,7 @@ TEST(AnalyticScenes, LinearShearSizeChange_EndWallsTakeNoPushAlongXAtRatio1) {
 }
 
 // The channel lengthened to 2 n small cells along x (2 m), so that the x ends reach a small part of it: the ratios 1
-// and 10 meet 10 % at the eight cases (the ratio 1000 at n 32 takes 6 to 9 s there, 223 to 241 of the 256 outer
-// iterations the solve may take, and is left out; the ratio 1000 at n 16 is the known open test below).
+// and 10 meet 10 % at the eight cases. The ratio 1000 misses 10 % there at both n: the two known open tests below.
 TEST(AnalyticScenes, LinearShearSizeChange_LongChannelForceIsTheCouetteStressAtRatios1And10) {
   double total_seconds = 0.0;
   int case_count = 0;
@@ -652,6 +651,18 @@ TEST(AnalyticScenes, LinearShearSizeChange_LongChannelForceIsTheCouetteStressAtR
 TEST(AnalyticScenes, DISABLED_LinearShearSizeChange_LongChannelForceAtRatio1000N16_KnownOpen) {
   for (const TwoViscosityCase& shear_case : BuildTwoViscosityCases(SceneLayout::kSizeChange)) {
     if (ComputeIsRatio1000AtN16(shear_case)) {
+      SCOPED_TRACE(ToCaseName("shear force, long size change", shear_case));
+      CheckShearForce(shear_case, 2 * shear_case.n, kSizeChangeForceLimit);
+    }
+  }
+}
+
+// The ratio 1000 at n 32 in the long channel, dt 0.005 and 0.0025 s. Known open (docs/known-open-physics.md): the
+// plate's force misses 10 %, though the channel of 4 small cells along x meets it at n 32. The ctest entry of this
+// disabled test expects it to fail.
+TEST(AnalyticScenes, DISABLED_LinearShearSizeChange_LongChannelForceAtRatio1000N32_KnownOpen) {
+  for (const TwoViscosityCase& shear_case : BuildTwoViscosityCases(SceneLayout::kSizeChange)) {
+    if (shear_case.n == 32 && shear_case.ratio == 1000.0) {
       SCOPED_TRACE(ToCaseName("shear force, long size change", shear_case));
       CheckShearForce(shear_case, 2 * shear_case.n, kSizeChangeForceLimit);
     }
