@@ -65,6 +65,9 @@ struct GpuRatePointMirror {
   // The spans of the inputs, CPU memory: copies of the fixture's.
   std::vector<contact::Solid> solids;
   std::vector<double> solid_slip_length;
+  std::vector<ViscousMaterialFace> material_faces;  // The near faces and free solids, left as CPU memory too.
+  std::vector<FreeSolidForViscousSolve> free_solids;
+  std::vector<double> free_solid_motion_before_pressure;
   std::vector<double> ingredient_viscosity;
   double step_duration = 0;  // s.
 

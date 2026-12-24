@@ -118,6 +118,22 @@ __global__ void WritePointUses(const RatePointBuildCall call, std::uint32_t poin
   }
 }
 
+// The record of each near face of the call: one thread for each.
+__global__ void WriteMaterialFaceRecords(const RatePointBuildCall call, std::uint32_t face_count) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < face_count; item += stride.item_step) {
+    ApplyMaterialFaceRecordAt(call, static_cast<std::uint32_t>(item));
+  }
+}
+
+// The record of each free solid of the call: one thread for each.
+__global__ void WriteFreeSolidRecords(const RatePointBuildCall call, std::uint32_t free_solid_count) {
+  const GridStride stride = ComputeGridStride();
+  for (std::size_t item = stride.first_item; item < free_solid_count; item += stride.item_step) {
+    ApplyFreeSolidRecordAt(call, static_cast<std::uint32_t>(item));
+  }
+}
+
 // The failure of the item whose key is `failure_key`: one thread finds it again and writes it to the record.
 __global__ void WriteFailureOfKey(
     const RatePointBuildCall call,
@@ -218,8 +234,27 @@ RunOnCallStatus WriteRatePointFailureOnGpu(
   return ApplyGpuFunctionAndWaitOnFailure(WriteFailureOfKey, kOneThread, call, point_count, failure_key, record);
 }
 
+RunOnCallStatus WriteMaterialFaceRecordsOnGpu(const RatePointBuildCall& call, std::uint32_t face_count) {
+  if (face_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(WriteMaterialFaceRecords, ComputeLaunchSize(face_count), call, face_count);
+}
+
+RunOnCallStatus WriteFreeSolidRecordsOnGpu(const RatePointBuildCall& call, std::uint32_t free_solid_count) {
+  if (free_solid_count == 0) {
+    return RunOnCallStatus::kDone;
+  }
+  return ApplyGpuFunctionAndWaitOnFailure(
+      WriteFreeSolidRecords,
+      ComputeLaunchSize(free_solid_count),
+      call,
+      free_solid_count
+  );
+}
+
 RunOnCallStatus ReadRatePointStackOnGpu(std::uint64_t* largest_bytes) {
-  const std::array<cudaError_t, 9> errors = {
+  const std::array<cudaError_t, 11> errors = {
       ApplyLargerStack(ResetStatus, largest_bytes),
       ApplyLargerStack(ApplyCellViscosityOfRange, largest_bytes),
       ApplyLargerStack(CountPointsOfRange, largest_bytes),
@@ -229,6 +264,8 @@ RunOnCallStatus ReadRatePointStackOnGpu(std::uint64_t* largest_bytes) {
       ApplyLargerStack(WriteGroupingDestinations, largest_bytes),
       ApplyLargerStack(WritePointUses, largest_bytes),
       ApplyLargerStack(WriteFailureOfKey, largest_bytes),
+      ApplyLargerStack(WriteMaterialFaceRecords, largest_bytes),
+      ApplyLargerStack(WriteFreeSolidRecords, largest_bytes),
   };
   for (const cudaError_t error : errors) {
     if (error != cudaSuccess) {

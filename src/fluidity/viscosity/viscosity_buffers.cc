@@ -21,6 +21,7 @@
 #include "fluidity/grid/grid_error.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/failure_mapping.h"
 #include "fluidity/viscosity/velocity_solve_device_steps.h"
@@ -313,6 +314,10 @@ std::expected<ViscosityBuffers, ViscosityFailure> BuildViscosityBuffersFromEstim
     arrays.input_solids = taker.TakeBuffer<contact::Solid>(settings.max_solids);
     arrays.input_solid_slip_length = taker.TakeBuffer<double>(settings.max_solids);
     arrays.input_ingredient_viscosity = taker.TakeBuffer<double>(settings.max_ingredients);
+    arrays.input_material_faces = taker.TakeBuffer<ViscousMaterialFace>(settings.max_material_faces);
+    arrays.input_free_solids = taker.TakeBuffer<FreeSolidForViscousSolve>(settings.max_free_solids);
+    arrays.failure_scratch =
+        taker.TakeBuffer<FaceCoefficient>(std::uint64_t{grid::kMaxCellFacePieces} + settings.max_material_faces);
     arrays.status_record = taker.TakeBuffer<ViscosityStatusRecord>(1);
     arrays.solve_control = taker.TakeBuffer<InnerSolveControl>(1);
   }

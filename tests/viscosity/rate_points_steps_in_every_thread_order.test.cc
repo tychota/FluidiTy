@@ -37,14 +37,17 @@
 
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/testing/thread_replay.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/rate_point_build_steps.h"
+#include "fluidity/viscosity/rate_point_steps.h"
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -64,6 +67,8 @@ struct BuildResult {
   std::vector<std::uint32_t> first_use_of_face;
   std::vector<std::uint32_t> first_point_of_block;
   std::vector<double> cell_viscosity;
+  std::vector<std::uint64_t> solid_words;  // The solid index and R of every point, then the records, as words.
+  std::vector<std::uint64_t> grouping_words;  // The destination of every coefficient.
 };
 
 ViscosityError ToErrorOf(const BuildResult& result) {
@@ -114,7 +119,8 @@ BuildResult BuildOnCpu(const RatePointFixture& fixture) {
     ApplyUseWords(arrays.point_uses.data()[coefficient], result.use_words);
   }
   const std::size_t face_places =
-      std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
+      (std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock)
+      + fixture.scene->material_faces.size();
   result.first_use_of_face.assign(arrays.first_use_of_face.data(), arrays.first_use_of_face.data() + face_places + 1);
   const std::size_t block_count = fixture.staggered_grid().counts().cell_blocks;
   result.first_point_of_block.assign(
@@ -123,6 +129,32 @@ BuildResult BuildOnCpu(const RatePointFixture& fixture) {
   );
   const std::size_t cell_places = block_count * grid::kCellPlacesPerBlock;
   result.cell_viscosity.assign(arrays.cell_viscosity.data(), arrays.cell_viscosity.data() + cell_places);
+  for (std::size_t point = 0; point < point_count; ++point) {
+    result.solid_words.push_back(static_cast<std::uint64_t>(arrays.solid_index_of_point.data()[point]));
+    for (int value = 0; value < kSolidCoefficientCount; ++value) {
+      result.solid_words.push_back(
+          ToWord(arrays.solid_point_coefficients.data()[(point * kSolidCoefficientCount) + value])
+      );
+    }
+  }
+  const auto face_count = fixture.scene->material_faces.size();
+  for (std::size_t face = 0; face < face_count; ++face) {
+    result.solid_words.push_back(arrays.material_face_words.data()[face].first_word);
+    result.solid_words.push_back(arrays.material_face_words.data()[face].second_word);
+    result.solid_words.push_back(ToWord(arrays.material_face_velocity_before_pressure.data()[face]));
+    result.solid_words.push_back(arrays.material_face_blocking_index.data()[face]);
+  }
+  const auto solid_count = fixture.scene->free_solids.size();
+  for (std::size_t solid = 0; solid < solid_count; ++solid) {
+    for (int value = 0; value < kFreeSolidBlockLength; ++value) {
+      result.solid_words.push_back(ToWord(arrays.free_solid_blocks.data()[(solid * kFreeSolidBlockLength) + value]));
+    }
+    result.solid_words.push_back(static_cast<std::uint64_t>(arrays.free_solid_entries.data()[solid]));
+  }
+  result.grouping_words.assign(
+      arrays.grouping_destination.data(),
+      arrays.grouping_destination.data() + coefficient_count
+  );
   return result;
 }
 
@@ -151,6 +183,25 @@ BuildResult BuildReplayResult(
   std::vector<std::uint32_t> first_point_of_cell(range_cell_count + 1);
   std::vector<std::uint32_t> first_coefficient_of_cell(range_cell_count + 1);
   std::vector<std::uint32_t> first_point_of_block(block_count + 1);
+  std::vector<std::int32_t> solid_index_of_point(std::max(max_point_count, 1U));
+  std::vector<double> solid_point_coefficients(std::size_t{std::max(max_point_count, 1U)} * kSolidCoefficientCount);
+  const std::size_t material_face_count = fixture.scene->material_faces.size();
+  const std::size_t free_solid_count = fixture.scene->free_solids.size();
+  std::vector<MaterialFaceWords> material_face_words(material_face_count + 1);
+  std::vector<double> material_face_velocity(material_face_count + 1);
+  std::vector<std::uint32_t> material_face_blocking_index(material_face_count + 1);
+  std::vector<double> free_solid_blocks((free_solid_count + 1) * kFreeSolidBlockLength);
+  std::vector<std::int32_t> free_solid_entries(free_solid_count + 1);
+  std::vector<FaceCoefficient> failure_scratch(grid::kMaxCellFacePieces + material_face_count);
+  call.solid_index_of_point = solid_index_of_point.data();
+  call.solid_point_coefficients = solid_point_coefficients.data();
+  call.material_face_words = material_face_words.data();
+  call.material_face_velocity_before_pressure = material_face_velocity.data();
+  call.material_face_blocking_index = material_face_blocking_index.data();
+  call.free_solid_blocks = free_solid_blocks.data();
+  call.free_solid_entries = free_solid_entries.data();
+  call.failure_scratch = failure_scratch.data();
+  call.failure_scratch_count = static_cast<std::uint32_t>(failure_scratch.size());
   call.cell_viscosity = cell_viscosity.data();
   call.step_duration = fixture.scene->step_duration;
   call.points = points.data();
@@ -177,6 +228,14 @@ BuildResult BuildReplayResult(
     return true;
   };
 
+  grid::ApplyEveryThreadOfLaunch(material_face_count, launch, [&](std::size_t index) {
+    ApplyMaterialFaceRecordAt(call, static_cast<std::uint32_t>(index));
+    return true;
+  });
+  grid::ApplyEveryThreadOfLaunch(free_solid_count, launch, [&](std::size_t index) {
+    ApplyFreeSolidRecordAt(call, static_cast<std::uint32_t>(index));
+    return true;
+  });
   grid::ApplyEveryThreadOfLaunch(range_cell_count, launch, [&](std::size_t index) {
     const auto item = static_cast<std::uint32_t>(index);
     if (ApplyCellViscosityAt(call, item).error != ViscosityError::kNone) {
@@ -238,7 +297,7 @@ BuildResult BuildReplayResult(
     return true;
   });
   // The grouping: stable by face place, in the plainest form.
-  const std::size_t face_places = std::size_t{block_count} * grid::kFacePlacesPerBlock;
+  const std::size_t face_places = (std::size_t{block_count} * grid::kFacePlacesPerBlock) + material_face_count;
   result.first_use_of_face.assign(face_places + 1, 0);
   for (std::uint32_t item = 0; item < coefficient_total; ++item) {
     ++result.first_use_of_face[grouping_destination[item] + 1];
@@ -259,6 +318,25 @@ BuildResult BuildReplayResult(
     ApplyCoefficientWords(coefficients[coefficient], result.coefficient_words);
     ApplyUseWords(point_uses[coefficient], result.use_words);
   }
+  for (std::uint32_t point = 0; point < point_total; ++point) {
+    result.solid_words.push_back(static_cast<std::uint64_t>(solid_index_of_point[point]));
+    for (int value = 0; value < kSolidCoefficientCount; ++value) {
+      result.solid_words.push_back(ToWord(solid_point_coefficients[(point * kSolidCoefficientCount) + value]));
+    }
+  }
+  for (std::size_t face = 0; face < material_face_count; ++face) {
+    result.solid_words.push_back(material_face_words[face].first_word);
+    result.solid_words.push_back(material_face_words[face].second_word);
+    result.solid_words.push_back(ToWord(material_face_velocity[face]));
+    result.solid_words.push_back(material_face_blocking_index[face]);
+  }
+  for (std::size_t solid = 0; solid < free_solid_count; ++solid) {
+    for (int value = 0; value < kFreeSolidBlockLength; ++value) {
+      result.solid_words.push_back(ToWord(free_solid_blocks[(solid * kFreeSolidBlockLength) + value]));
+    }
+    result.solid_words.push_back(static_cast<std::uint64_t>(free_solid_entries[solid]));
+  }
+  result.grouping_words.assign(grouping_destination.begin(), grouping_destination.begin() + coefficient_total);
   result.first_point_of_block = std::move(first_point_of_block);
   result.cell_viscosity = std::move(cell_viscosity);
   return result;
@@ -283,6 +361,11 @@ void CheckSameFailure(const std::optional<ViscosityFailure>& replayed, const std
   EXPECT_EQ(ToFailureWords(*replayed), ToFailureWords(*cpu));
 }
 
+void CheckSameSolidWords(const BuildResult& replayed, const BuildResult& cpu) {
+  EXPECT_EQ(replayed.solid_words, cpu.solid_words);
+  EXPECT_EQ(replayed.grouping_words, cpu.grouping_words);
+}
+
 void CheckSameBuild(const BuildResult& replayed, const BuildResult& cpu) {
   CheckSameFailure(replayed.failure, cpu.failure);
   if (cpu.failure.has_value()) {
@@ -291,6 +374,7 @@ void CheckSameBuild(const BuildResult& replayed, const BuildResult& cpu) {
   EXPECT_EQ(replayed.point_words, cpu.point_words);
   EXPECT_EQ(replayed.coefficient_words, cpu.coefficient_words);
   EXPECT_EQ(replayed.use_words, cpu.use_words);
+  CheckSameSolidWords(replayed, cpu);
   EXPECT_EQ(replayed.first_use_of_face, cpu.first_use_of_face);
   EXPECT_EQ(replayed.first_point_of_block, cpu.first_point_of_block);
   EXPECT_EQ(replayed.cell_viscosity, cpu.cell_viscosity);
@@ -316,9 +400,19 @@ std::unique_ptr<RatePointFixture> BuildLiquidBlock() {
   return testing::BuildRatePointFixture(settings);
 }
 
+// A layer with near material faces (blocking sets and their unknowns) over a free box.
+std::unique_ptr<RatePointFixture> BuildSpringyLayer() {
+  return testing::BuildRatePointFixture(testing::SpringyLayerSettings{});
+}
+
+// Eight cells with a sealed blob, a near face and a free plate, which hold both kinds of record.
+std::unique_ptr<RatePointFixture> BuildCoupledTerms() {
+  return testing::BuildRatePointFixture(testing::CoupledTermsSceneSettings{});
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(RatePointPassesInEveryThreadOrder, ChannelAndLiquidBlock_GiveTheCpuWords) {
-  for (const auto& build_fixture : {&BuildChannel, &BuildLiquidBlock}) {
+  for (const auto& build_fixture : {&BuildChannel, &BuildLiquidBlock, &BuildSpringyLayer, &BuildCoupledTerms}) {
     const std::unique_ptr<RatePointFixture> fixture = build_fixture();
     ASSERT_NE(fixture, nullptr);
     const BuildResult cpu = BuildOnCpu(*fixture);

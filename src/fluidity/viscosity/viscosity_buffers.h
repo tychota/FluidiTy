@@ -248,6 +248,12 @@ struct ViscosityArrays {
   Buffer<contact::Solid> input_solids;
   Buffer<double> input_solid_slip_length;
   Buffer<double> input_ingredient_viscosity;
+  // The GPU copies of the near faces (max_material_faces entries) and of the free solids (max_free_solids entries) of
+  // RatePointInputs, which the build's launches read; and the room for one cell's stretch coefficients when a failure
+  // is found again (kMaxCellFacePieces + max_material_faces entries).
+  Buffer<ViscousMaterialFace> input_material_faces;
+  Buffer<FreeSolidForViscousSolve> input_free_solids;
+  Buffer<FaceCoefficient> failure_scratch;
   Buffer<ViscosityStatusRecord> status_record;  // One record on the GPU; empty on the CPU.
   // The control record of the GPU solves (velocity_solve_device_steps.h): one on the GPU, written by the GPU's
   // one-thread steps and read by viscosity once for each outer iteration (nothing inside an inner solve; pressure's

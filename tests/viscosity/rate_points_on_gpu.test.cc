@@ -51,6 +51,13 @@ struct Written {
   std::vector<std::uint32_t> first_use_of_face;
   std::vector<std::uint32_t> first_point_of_block;
   std::vector<double> cell_viscosity;
+  std::vector<std::int32_t> solid_index_of_point;
+  std::vector<double> solid_point_coefficients;  // R, kSolidCoefficientCount for each point.
+  std::vector<MaterialFaceWords> material_face_words;
+  std::vector<double> material_face_velocity_before_pressure;
+  std::vector<std::uint32_t> material_face_blocking_index;
+  std::vector<double> free_solid_blocks;
+  std::vector<std::int32_t> free_solid_entries;
 };
 
 template <typename Value>
@@ -75,6 +82,15 @@ Written ReadWritten(const ViscosityBuffers& buffers, const grid::StaggeredGrid& 
   written.first_use_of_face = ReadValues(arrays.first_use_of_face, (block_count * grid::kFacePlacesPerBlock) + 1);
   written.first_point_of_block = ReadValues(arrays.first_point_of_block, block_count + 1);
   written.cell_viscosity = ReadValues(arrays.cell_viscosity.buffer(), block_count * grid::kCellPlacesPerBlock);
+  written.solid_index_of_point = ReadValues(arrays.solid_index_of_point, point_count);
+  written.solid_point_coefficients = ReadValues(arrays.solid_point_coefficients, point_count * kSolidCoefficientCount);
+  written.material_face_words = ReadValues(arrays.material_face_words, arrays.material_face_words.size());
+  written.material_face_velocity_before_pressure =
+      ReadValues(arrays.material_face_velocity_before_pressure, arrays.material_face_velocity_before_pressure.size());
+  written.material_face_blocking_index =
+      ReadValues(arrays.material_face_blocking_index, arrays.material_face_blocking_index.size());
+  written.free_solid_blocks = ReadValues(arrays.free_solid_blocks, arrays.free_solid_blocks.size());
+  written.free_solid_entries = ReadValues(arrays.free_solid_entries, arrays.free_solid_entries.size());
   return written;
 }
 
@@ -106,7 +122,31 @@ void CheckWrittenWithinBound(const Written& cpu, const Written& gpu, const char*
   ASSERT_EQ(cpu.cell_viscosity.size(), gpu.cell_viscosity.size()) << name;
   EXPECT_EQ(cpu.first_use_of_face, gpu.first_use_of_face) << name;
   EXPECT_EQ(cpu.first_point_of_block, gpu.first_point_of_block) << name;
+  EXPECT_EQ(cpu.solid_index_of_point, gpu.solid_index_of_point) << name;
+  EXPECT_EQ(cpu.material_face_blocking_index, gpu.material_face_blocking_index) << name;
+  EXPECT_EQ(cpu.free_solid_entries, gpu.free_solid_entries) << name;
+  ASSERT_EQ(cpu.material_face_words.size(), gpu.material_face_words.size()) << name;
+  for (std::size_t face = 0; face < cpu.material_face_words.size(); ++face) {
+    EXPECT_EQ(cpu.material_face_words[face].first_word, gpu.material_face_words[face].first_word) << name;
+    EXPECT_EQ(cpu.material_face_words[face].second_word, gpu.material_face_words[face].second_word) << name;
+  }
   double largest_difference = 0;
+  for (std::size_t index = 0; index < cpu.solid_point_coefficients.size(); ++index) {
+    CheckValueWithinBound(
+        cpu.solid_point_coefficients[index],
+        gpu.solid_point_coefficients[index],
+        name,
+        "R",
+        index,
+        largest_difference
+    );
+  }
+  for (std::size_t index = 0; index < cpu.free_solid_blocks.size(); ++index) {
+    EXPECT_EQ(cpu.free_solid_blocks[index], gpu.free_solid_blocks[index]) << name << " block " << index;
+  }
+  for (std::size_t index = 0; index < cpu.material_face_velocity_before_pressure.size(); ++index) {
+    EXPECT_EQ(cpu.material_face_velocity_before_pressure[index], gpu.material_face_velocity_before_pressure[index]);
+  }
   for (std::size_t index = 0; index < cpu.points.size(); ++index) {
     const DeformationRatePoint& cpu_point = cpu.points[index];
     const DeformationRatePoint& gpu_point = gpu.points[index];
@@ -188,11 +228,21 @@ std::unique_ptr<RatePointFixture> BuildLiquidBlock() {
   return testing::BuildRatePointFixture(settings);
 }
 
+std::unique_ptr<RatePointFixture> BuildSpringyLayer() {
+  return testing::BuildRatePointFixture(testing::SpringyLayerSettings{});
+}
+
+std::unique_ptr<RatePointFixture> BuildCoupledTerms() {
+  return testing::BuildRatePointFixture(testing::CoupledTermsSceneSettings{});
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(BuildRatePoints, OnGpu_MatchesCpu) {
-  const char* const names[] = {"channel", "liquid block"};  // NOLINT(modernize-avoid-c-arrays)
+  // The last two hold near faces and a free solid: the GPU build takes them with R and the records.
+  const char* const names[] =
+      {"channel", "liquid block", "springy layer", "coupled terms"};  // NOLINT(modernize-avoid-c-arrays)
   int name_index = 0;
-  for (const auto& build_fixture : {&BuildChannel, &BuildLiquidBlock}) {
+  for (const auto& build_fixture : {&BuildChannel, &BuildLiquidBlock, &BuildSpringyLayer, &BuildCoupledTerms}) {
     const char* const name = names[name_index++];
     const std::unique_ptr<RatePointFixture> fixture = build_fixture();
     ASSERT_NE(fixture, nullptr) << name;

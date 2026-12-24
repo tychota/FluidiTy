@@ -36,6 +36,8 @@ __global__ void ApplyEveryRatePointBuildStep(
   error_codes[4] = static_cast<std::uint32_t>(ApplyCoefficientScaleAt(*call, item).error);
   ApplyGroupingDestinationAt(*call, item);
   ApplyPointUseAt(*call, point_count, item);
+  ApplyMaterialFaceRecordAt(*call, item);
+  ApplyFreeSolidRecordAt(*call, item);
   failure_keys[0] = ComputeCellViscosityFailureKey(*call, item);
   failure_keys[1] = ComputeEdgeShearFailureKey(*call, item);
   failure_keys[2] = ComputeFittedShearFailureKey(*call, item);

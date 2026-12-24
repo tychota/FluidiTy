@@ -27,7 +27,7 @@
 //   near material face   a face piece of a blocking material set near liquid; its velocity is an unknown of the solve
 //   free solid           a solid whose motion the liquid's pressure and drag decide, as pressure's FreeSolidPush says
 // Owns:    kNoBlockingFace, ViscousMaterialFace, FreeSolidForViscousSolve, ViscousPushOnSolid, MaterialFaceWords,
-//          FindFacePlaceOfMaterialFace, FindMassOfMaterialFace
+//          FindFacePlaceOfMaterialFace, FindMassOfMaterialFace, ComputeWordOfMass
 // Uses:    Vec3 (base/vec3.h), Mat3 (base/mat3.h), FacePlaceIndex, kNoIndex (grid/grid_ids.h)
 // Used by: BuildRatePoints (viscosity/rate_points.h), the joint solve of velocity and pressure, and the tests of the
 //          viscosity module
@@ -109,6 +109,15 @@ static_assert(sizeof(MaterialFaceWords) == 16, "the estimate counts 16 bytes for
 // The face place of the material face whose words are `first_word`: its low 32 bits.
 FLUIDITY_CPU_AND_GPU inline std::uint32_t FindFacePlaceOfMaterialFace(std::uint64_t first_word) {
   return static_cast<std::uint32_t>(first_word & 0xFFFFFFFFU);
+}
+
+// The second word of a material face whose mass is `face_mass`: its 64 bits. The inverse of FindMassOfMaterialFace.
+FLUIDITY_CPU_AND_GPU inline std::uint64_t ComputeWordOfMass(double face_mass) {
+#if defined(__CUDA_ARCH__)
+  return static_cast<std::uint64_t>(__double_as_longlong(face_mass));
+#else
+  return std::bit_cast<std::uint64_t>(face_mass);
+#endif
 }
 
 // The face mass (kg) of the material face whose second word is `second_word`: the same 64 bits read as a double. The

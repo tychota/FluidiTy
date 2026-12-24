@@ -57,6 +57,8 @@
 #include <cstdint>
 
 #include "fluidity/base/cpu_and_gpu.h"
+#include "fluidity/base/mat3.h"
+#include "fluidity/base/scalar_math.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/touching_cells.h"
@@ -64,6 +66,7 @@
 #include "fluidity/viscosity/rate_point_steps.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 
@@ -101,10 +104,26 @@ struct RatePointBuildCall {
   std::uint32_t* first_coefficient_of_cell = nullptr;
   std::uint32_t* first_point_of_block = nullptr;  // Cell blocks of the grid + 1 entries.
   // The solid stored beside each rate point (A60): max_point_count entries of the solid index (-1: none) and
-  // kSolidCoefficientCount coefficients R each, plain. Null: not written (the GPU build, which holds no solid records).
+  // kSolidCoefficientCount coefficients R each, plain. Null: not written.
   std::int32_t* solid_index_of_point = nullptr;
   double* solid_point_coefficients = nullptr;
+  // The records the later stages read, written by ApplyMaterialFaceRecordAt and ApplyFreeSolidRecordAt from
+  // inputs.records: one entry for each near face and a block of kFreeSolidBlockEntryCount numbers and one entry for
+  // each free solid. Null: not written.
+  MaterialFaceWords* material_face_words = nullptr;
+  double* material_face_velocity_before_pressure = nullptr;
+  std::uint32_t* material_face_blocking_index = nullptr;
+  double* free_solid_blocks = nullptr;
+  std::int32_t* free_solid_entries = nullptr;
+  // Room for the coefficients of one cell's stretch points, for the step that finds a stretch failure again: at least
+  // kMaxCellFacePieces plus the number of near faces (a piece holds one entry for each blocking set that holds it).
+  // Null: the step uses a local array of kMaxCellFacePieces entries, enough for a call without near faces.
+  FaceCoefficient* failure_scratch = nullptr;
+  std::uint32_t failure_scratch_count = 0;
 };
+
+// A launch passes its call by value: the arguments of a __global__ function stay under 4 KB.
+static_assert(sizeof(RatePointBuildCall) < 4096, "a rate point launch passes its call by value");
 
 // The number of cell places of the call's range.
 FLUIDITY_CPU_AND_GPU inline std::uint32_t ComputeRangeCellCount(const RatePointBuildCall& call) {
@@ -389,9 +408,22 @@ FLUIDITY_CPU_AND_GPU inline void ApplyFirstPointOfBlockAt(const RatePointBuildCa
 
 // Scales the stored coefficients of rate point `point_index` by sqrt(step duration x weight) (ApplyCoefficientScale).
 // Returns the failure of the point, or an empty result; on a failure none of its coefficients is written.
+//
+// When call.solid_point_coefficients is set, the point's six stored coefficients R carry the same scale, written after
+// the check passed, as the CPU build scales them.
 FLUIDITY_CPU_AND_GPU inline RatePointItemResult
 ApplyCoefficientScaleAt(const RatePointBuildCall& call, std::uint32_t point_index) {
-  return ApplyCoefficientScale(call.points[point_index], call.coefficients, call.step_duration);
+  const DeformationRatePoint& point = call.points[point_index];
+  const RatePointItemResult scaled = ApplyCoefficientScale(point, call.coefficients, call.step_duration);
+  if (scaled.error != ViscosityError::kNone || call.solid_point_coefficients == nullptr) {
+    return scaled;
+  }
+  const double scale = math::Sqrt(call.step_duration * point.point_weight);
+  double* solid_coefficients = call.solid_point_coefficients + (std::uint64_t{point_index} * kSolidCoefficientCount);
+  for (int value = 0; value < kSolidCoefficientCount; ++value) {
+    solid_coefficients[value] *= scale;
+  }
+  return scaled;
 }
 
 // The failure key of the scale of rate point `point_index`: the pass kPassCoefficientScale and the point's index.
@@ -399,9 +431,55 @@ FLUIDITY_CPU_AND_GPU inline std::uint64_t ComputeCoefficientScaleFailureKey(std:
   return ToViscosityFailureKey(kPassCoefficientScale, point_index, 0, 1);
 }
 
-// Gives the grouping the face place that coefficient `coefficient` names.
+// Gives the grouping the destination of coefficient `coefficient`: the face place it names, or, for a material unknown
+// (kFirstMaterialUnknown + m), the destination face_place_count + m, after the face places.
 FLUIDITY_CPU_AND_GPU inline void ApplyGroupingDestinationAt(const RatePointBuildCall& call, std::uint32_t coefficient) {
-  call.grouping_destination[coefficient] = call.coefficients[coefficient].face_piece_index.value;
+  const std::uint32_t named = call.coefficients[coefficient].face_piece_index.value;
+  const std::uint32_t face_place_count =
+      call.inputs.tables.block_count * static_cast<std::uint32_t>(grid::kFacePlacesPerBlock);
+  call.grouping_destination[coefficient] =
+      named >= kFirstMaterialUnknown ? face_place_count + (named - kFirstMaterialUnknown) : named;
+}
+
+// The numbers of the 6 x 6 mass block of one free solid.
+inline constexpr int kFreeSolidBlockEntryCount = 36;
+
+// Writes the record of near face `face` of call.inputs.records: its words (the face place and the material set, then
+// the bits of the face mass), its velocity before pressure and its blocking face.
+FLUIDITY_CPU_AND_GPU inline void ApplyMaterialFaceRecordAt(const RatePointBuildCall& call, std::uint32_t face) {
+  const ViscousMaterialFace& near_face = call.inputs.records.material_faces[face];
+  call.material_face_words[face] = {
+      .first_word = std::uint64_t{near_face.face_piece_index.value} | (std::uint64_t{near_face.material_set} << 32U),
+      .second_word = ComputeWordOfMass(near_face.face_mass),
+  };
+  call.material_face_velocity_before_pressure[face] = near_face.velocity_before_pressure;
+  call.material_face_blocking_index[face] = near_face.blocking_face_index;
+}
+
+// Writes the record of free solid `free_solid` of call.inputs.records: its 6 x 6 mass block, [m I3, 0; 0, I] by
+// matrix row, and its solid_entry.
+FLUIDITY_CPU_AND_GPU inline void ApplyFreeSolidRecordAt(const RatePointBuildCall& call, std::uint32_t free_solid) {
+  const FreeSolidForViscousSolve& solid = call.inputs.records.free_solids[free_solid];
+  double* block = call.free_solid_blocks + (std::uint64_t{free_solid} * kFreeSolidBlockEntryCount);
+  for (int entry = 0; entry < kFreeSolidBlockEntryCount; ++entry) {
+    block[entry] = 0.0;
+  }
+  const Mat3 inertia = solid.inertia_at_start;
+  // The inertia fills the lower right 3 x 3 block, which starts at entry 21 of the 36.
+  double* const turning = block + 21;
+  turning[0] = inertia.xx;
+  turning[1] = inertia.xy;
+  turning[2] = inertia.xz;
+  turning[6] = inertia.yx;
+  turning[7] = inertia.yy;
+  turning[8] = inertia.yz;
+  turning[12] = inertia.zx;
+  turning[13] = inertia.zy;
+  turning[14] = inertia.zz;
+  block[0] = solid.mass;
+  block[7] = solid.mass;
+  block[14] = solid.mass;
+  call.free_solid_entries[free_solid] = static_cast<std::int32_t>(solid.solid_entry);
 }
 
 // The index of the rate point that holds coefficient `coefficient_index`: the last point whose first coefficient is at
@@ -509,8 +587,17 @@ FindRatePointFailureOfKey(const RatePointBuildCall& call, std::uint32_t point_co
       return fault;
     }
     DeformationRatePoint scratch_points[3] = {};  // NOLINT(modernize-avoid-c-arrays)
-    FaceCoefficient scratch_coefficients[grid::kMaxCellFacePieces] = {};  // NOLINT(modernize-avoid-c-arrays)
+    FaceCoefficient local_coefficients[grid::kMaxCellFacePieces] = {};  // NOLINT(modernize-avoid-c-arrays)
     PointSolid scratch_solids[3] = {};  // NOLINT(modernize-avoid-c-arrays)
+    // The coefficients go to the call's scratch, which holds a cell's stretch coefficients with near faces; without
+    // one the local array holds a cell's face pieces.
+    FaceCoefficient* scratch_coefficients = call.failure_scratch != nullptr ? call.failure_scratch : local_coefficients;
+    const auto scratch_count = static_cast<std::int32_t>(
+        call.failure_scratch != nullptr ? call.failure_scratch_count : std::uint32_t{grid::kMaxCellFacePieces}
+    );
+    if (ComputeStretchCoefficientCount(call.inputs, cell) > scratch_count) {
+      return fault;
+    }
     StretchPointOutputs outputs{};
     outputs.points = scratch_points;
     outputs.coefficients = scratch_coefficients;

@@ -147,7 +147,7 @@ TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheGpu) {
   // The GPU adds the two scan arrays of the rate point build (one entry more than the cells each), the GPU copies of
   // the solids, their slip lengths and the ingredient viscosities, the status record, the solve control record, the
   // sum buffers and the order buffers.
-  ASSERT_EQ(estimate.size(), expected.size() + 9);
+  ASSERT_EQ(estimate.size(), expected.size() + 12);
   for (std::size_t index = 0; index < expected.size(); ++index) {
     CheckEntryIs(estimate[index], expected[index]);
   }
@@ -168,15 +168,27 @@ TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheGpu) {
       estimate[expected.size() + 4],
       BuildExpectedEntry("viscosity: input ingredient viscosities", 2, 8, 1, kInRunMemory)
   );
-  CheckEntryIs(estimate[expected.size() + 5], BuildExpectedEntry("viscosity: status record", 1, 40, 1, kInRunMemory));
+  CheckEntryIs(
+      estimate[expected.size() + 5],
+      BuildExpectedEntry("viscosity: input material faces", 3, 48, 1, kInRunMemory)
+  );
   CheckEntryIs(
       estimate[expected.size() + 6],
+      BuildExpectedEntry("viscosity: input free solids", 2, 112, 1, kInRunMemory)
+  );
+  CheckEntryIs(
+      estimate[expected.size() + 7],
+      BuildExpectedEntry("viscosity: failure scratch coefficients", 27, 16, 1, kInRunMemory)
+  );
+  CheckEntryIs(estimate[expected.size() + 8], BuildExpectedEntry("viscosity: status record", 1, 40, 1, kInRunMemory));
+  CheckEntryIs(
+      estimate[expected.size() + 9],
       BuildExpectedEntry("viscosity: solve control record", 1, 160, 1, kInRunMemory)
   );
   const SumBuffersSize sum_size = ComputeSumBuffersSize(RunOn::kGpu);
   const OrderBuffersSize order_size = ComputeOrderBuffersSize(RunOn::kGpu);
   CheckEntryIs(
-      estimate[expected.size() + 7],
+      estimate[expected.size() + 10],
       BuildExpectedEntry(
           "viscosity: sum buffers",
           sum_size.bytes_per_item * 10ULL + sum_size.fixed_bytes,
@@ -186,7 +198,7 @@ TEST(BuildViscosityMemoryEstimate, OneEntryPerArray_OnTheGpu) {
       )
   );
   CheckEntryIs(
-      estimate[expected.size() + 8],
+      estimate[expected.size() + 11],
       BuildExpectedEntry(
           "viscosity: order buffers",
           order_size.bytes_per_item * 2400ULL + order_size.fixed_bytes,
@@ -273,12 +285,13 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
   // On the GPU the table has two more arrays, the first point and the first coefficient of each cell (cells + 1 =
   // 500,033 entries of 4 bytes each, the scan of the rate point build): 4,000,264 bytes, and the GPU copies of the
   // caller's spans: one solid (200 bytes), its slip length (8) and one ingredient viscosity (8): 216 bytes.
-  // 1,238,995,892 in all.
+  // and the failure scratch of 24 coefficients (384 bytes; the near face and free solid copies have no entry here, as
+  // the scene has none): 1,238,996,276 in all.
   // Beyond the table: the status record (40), the solve control record (160), the sum buffers (14 x 7,813 + 128 =
   // 109,510) and the order buffers (6 x 13,000,000 + 4,096 = 78,004,096) are 78,113,806 bytes, 1,317,109,698
   // unrounded. Each piece rounds up to 256 bytes (the first point of block rounds 31,256 up to 31,488, the power lost
   // partials 62,504 up to 62,720, each scan array 2,000,132 up to 2,000,384, each of the three copies of spans up to
-  // 256, the control record up to 256), which gives 1,317,113,344. On the
+  // 256, the control record up to 256, the failure scratch up to 512), which gives 1,317,113,856. On the
   // CPU, which has no scan array, the order buffers take 4 bytes an item: 1,287,005,696.
   constexpr std::int64_t kBlockCount = 7813;
   ViscosityBufferSettings settings = {
@@ -295,8 +308,8 @@ TEST(ComputeViscosityBufferBytes, HalfAMillionCells_IsTheSyrupSceneFigure) {
       .max_ingredients = 1,
   };
   const std::vector<MemoryEstimateEntry> estimate = BuildViscosityMemoryEstimate(settings);
-  EXPECT_EQ(ComputeTableBytes(estimate), 1238995892U);
-  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1317113344U);
+  EXPECT_EQ(ComputeTableBytes(estimate), 1238996276U);
+  EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1317113856U);
   settings.run_on = RunOn::kCpu;
   EXPECT_EQ(ComputeViscosityBufferBytes(settings), 1287005696U);
 

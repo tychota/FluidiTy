@@ -71,6 +71,9 @@ RatePointInputs GpuRatePointMirror::inputs() const {
       .ingredient_viscosity = ingredient_viscosity,
       .solids = solids,
       .solid_slip_length = solid_slip_length,
+      .material_faces = material_faces,
+      .free_solids = free_solids,
+      .free_solid_motion_before_pressure = free_solid_motion_before_pressure,
       .face_inertia = &face_inertia,
       .velocity_before_pressure = &velocity_before_pressure,
       .step_duration = step_duration,
@@ -202,12 +205,21 @@ std::unique_ptr<GpuRatePointMirror> BuildGpuRatePointMirror(const RatePointFixtu
       limits.max_rate_point_count > 0 ? limits.max_rate_point_count : kMaxRatePointsPerCell * cell_count;
   const std::int64_t coefficient_count =
       limits.max_coefficient_count > 0 ? limits.max_coefficient_count : point_count * kMaxFacesPerRatePoint;
+  // A limit left at 0 takes the fixture's own count of near faces or free solids.
+  if (limits.max_material_faces == 0) {
+    limits.max_material_faces = static_cast<std::uint32_t>(fixture.scene->material_faces.size());
+  }
+  if (limits.max_free_solids == 0) {
+    limits.max_free_solids = static_cast<std::uint32_t>(fixture.scene->free_solids.size());
+  }
   const ViscosityBufferSettings buffer_settings = {
       .run_on = RunOn::kGpu,
       .max_face_count = room_blocks * grid::kFacePlacesPerBlock,
       .max_cell_count = cell_count,
       .max_rate_point_count = point_count,
       .max_coefficient_count = coefficient_count,
+      .max_material_faces = limits.max_material_faces,
+      .max_free_solids = limits.max_free_solids,
       .max_solids = limits.max_solids,
       .max_ingredients = limits.max_ingredients,
   };
@@ -231,6 +243,9 @@ std::unique_ptr<GpuRatePointMirror> BuildGpuRatePointMirror(const RatePointFixtu
 
   mirror->solids = fixture.scene->solids;
   mirror->solid_slip_length = fixture.scene->solid_slip_length;
+  mirror->material_faces = fixture.scene->material_faces;
+  mirror->free_solids = fixture.scene->free_solids;
+  mirror->free_solid_motion_before_pressure = fixture.scene->free_solid_motion_before_pressure;
   mirror->ingredient_viscosity = fixture.ingredient_viscosity;
   mirror->step_duration = fixture.scene->step_duration;
   return mirror;

@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -217,52 +216,37 @@ ViscosityFailure CheckFreeSolids(const RatePointInputs& inputs) {
 }
 
 // Writes the near faces and the free solids of `inputs` into the buffers' arrays, which the passes read (CPU buffers):
-// for each material face its words (MaterialFaceWords) and its velocity before pressure; for each free solid its mass
-// block, [m I3, 0; 0, I] by matrix row (kFreeSolidBlockLength numbers), its motion before pressure and its solid_entry.
+// for each material face its words (MaterialFaceWords), its velocity before pressure and its blocking face; for each
+// free solid its mass block, [m I3, 0; 0, I] by matrix row (kFreeSolidBlockLength numbers), its motion before pressure
+// and its solid_entry. The records are the steps the GPU build runs, ApplyMaterialFaceRecordAt and
+// ApplyFreeSolidRecordAt.
 void ApplyRecordsToBuffers(const RatePointInputs& inputs, ViscosityArrays& arrays) {
+  static_assert(kFreeSolidBlockLength == kFreeSolidBlockEntryCount, "the steps write the buffers' block length");
+  RatePointBuildCall call;
+  call.inputs.records = {
+      .material_faces = inputs.material_faces.data(),
+      .material_face_count = static_cast<int>(inputs.material_faces.size()),
+      .free_solids = inputs.free_solids.data(),
+      .free_solid_count = static_cast<int>(inputs.free_solids.size()),
+      .free_solid_motion_before_pressure = inputs.free_solid_motion_before_pressure.data(),
+  };
+  call.material_face_words = arrays.material_face_words.data();
+  call.material_face_velocity_before_pressure = arrays.material_face_velocity_before_pressure.data();
+  call.material_face_blocking_index = arrays.material_face_blocking_index.data();
+  call.free_solid_blocks = arrays.free_solid_blocks.data();
+  call.free_solid_entries = arrays.free_solid_entries.data();
   for (std::size_t index = 0; index < inputs.material_faces.size(); ++index) {
-    const ViscousMaterialFace& face = inputs.material_faces[index];
-    arrays.material_face_words.data()[index] = {
-        .first_word = std::uint64_t{face.face_piece_index.value} | (std::uint64_t{face.material_set} << 32U),
-        .second_word = std::bit_cast<std::uint64_t>(face.face_mass),
-    };
-    arrays.material_face_velocity_before_pressure.data()[index] = face.velocity_before_pressure;
-    arrays.material_face_blocking_index.data()[index] = face.blocking_face_index;
+    ApplyMaterialFaceRecordAt(call, static_cast<std::uint32_t>(index));
   }
   for (std::size_t index = 0; index < inputs.free_solids.size(); ++index) {
-    const FreeSolidForViscousSolve& solid = inputs.free_solids[index];
-    double* block = arrays.free_solid_blocks.data() + (index * kFreeSolidBlockLength);
-    for (int entry = 0; entry < kFreeSolidBlockLength; ++entry) {
-      block[entry] = 0.0;
-    }
-    const Mat3& inertia = solid.inertia_at_start;
-    const std::array<double, 9> inertia_entries = {
-        inertia.xx,
-        inertia.xy,
-        inertia.xz,
-        inertia.yx,
-        inertia.yy,
-        inertia.yz,
-        inertia.zx,
-        inertia.zy,
-        inertia.zz,
-    };
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-      block[(6 * axis) + axis] = solid.mass;
-      for (std::size_t other = 0; other < 3; ++other) {
-        block[(6 * (3 + axis)) + 3 + other] = inertia_entries[(3 * axis) + other];
-      }
-    }
-    constexpr auto kMotionValues = static_cast<std::size_t>(kFreeSolidMotionValues);
-    for (std::size_t value = 0; value < kMotionValues; ++value) {
-      arrays.free_solid_motion_before_pressure.data()[(index * kMotionValues) + value] =
-          inputs.free_solid_motion_before_pressure[(index * kMotionValues) + value];
-    }
-    arrays.free_solid_entries.data()[index] = static_cast<std::int32_t>(solid.solid_entry);
+    ApplyFreeSolidRecordAt(call, static_cast<std::uint32_t>(index));
+  }
+  constexpr auto kMotionValues = static_cast<std::size_t>(kFreeSolidMotionValues);
+  for (std::size_t value = 0; value < inputs.free_solids.size() * kMotionValues; ++value) {
+    arrays.free_solid_motion_before_pressure.data()[value] = inputs.free_solid_motion_before_pressure[value];
   }
 }
 
-// Whether the range lies inside the grid's blocks.
 bool IsRangeInsideGrid(const RatePointInputs& inputs) {
   const std::uint64_t end_block =
       std::uint64_t{inputs.block_range.first_block} + std::uint64_t{inputs.block_range.block_count};
@@ -797,14 +781,26 @@ ViscosityFailure WriteInputToGpu(std::span<const Value> values, Buffer<Value>& a
   return {};
 }
 
-// For this file only: writes the solids, their slip lengths and the ingredient viscosities of `inputs` to the buffers'
-// GPU arrays, which the steps read.
+// For this file only: writes the solids, their slip lengths, the ingredient viscosities, the near faces, the free
+// solids and their motion before pressure of `inputs` to the buffers' GPU arrays, which the steps read.
 ViscosityFailure WriteInputsToGpu(const RatePointInputs& inputs, ViscosityArrays& arrays) {
   ViscosityFailure problem = WriteInputToGpu<contact::Solid>(inputs.solids, arrays.input_solids);
   if (problem.error != ViscosityError::kNone) {
     return problem;
   }
   problem = WriteInputToGpu<double>(inputs.solid_slip_length, arrays.input_solid_slip_length);
+  if (problem.error != ViscosityError::kNone) {
+    return problem;
+  }
+  problem = WriteInputToGpu<ViscousMaterialFace>(inputs.material_faces, arrays.input_material_faces);
+  if (problem.error != ViscosityError::kNone) {
+    return problem;
+  }
+  problem = WriteInputToGpu<FreeSolidForViscousSolve>(inputs.free_solids, arrays.input_free_solids);
+  if (problem.error != ViscosityError::kNone) {
+    return problem;
+  }
+  problem = WriteInputToGpu<double>(inputs.free_solid_motion_before_pressure, arrays.free_solid_motion_before_pressure);
   if (problem.error != ViscosityError::kNone) {
     return problem;
   }
@@ -901,7 +897,15 @@ ToGpuCall(const RatePointInputs& inputs, const transfer::CellsFromParticles& amo
       .ingredient_viscosity = arrays.input_ingredient_viscosity.data(),
   };
   RatePointBuildCall call;
-  call.inputs = ToEdgeShearInputs(RunOn::kGpu, inputs, amounts, buffers, span_arrays, {});
+  const SolidRecordInputs records = {
+      .material_faces = inputs.material_faces.empty() ? nullptr : arrays.input_material_faces.data(),
+      .material_face_count = static_cast<int>(inputs.material_faces.size()),
+      .free_solids = inputs.free_solids.empty() ? nullptr : arrays.input_free_solids.data(),
+      .free_solid_count = static_cast<int>(inputs.free_solids.size()),
+      .free_solid_motion_before_pressure =
+          inputs.free_solids.empty() ? nullptr : arrays.free_solid_motion_before_pressure.data(),
+  };
+  call.inputs = ToEdgeShearInputs(RunOn::kGpu, inputs, amounts, buffers, span_arrays, records);
   call.cell_viscosity = arrays.cell_viscosity.data();
   call.step_duration = inputs.step_duration;
   call.points = arrays.points.data();
@@ -914,6 +918,15 @@ ToGpuCall(const RatePointInputs& inputs, const transfer::CellsFromParticles& amo
   call.first_point_of_cell = arrays.first_point_of_cell.data();
   call.first_coefficient_of_cell = arrays.first_coefficient_of_cell.data();
   call.first_point_of_block = arrays.first_point_of_block.data();
+  call.solid_index_of_point = arrays.solid_index_of_point.data();
+  call.solid_point_coefficients = arrays.solid_point_coefficients.data();
+  call.material_face_words = arrays.material_face_words.data();
+  call.material_face_velocity_before_pressure = arrays.material_face_velocity_before_pressure.data();
+  call.material_face_blocking_index = arrays.material_face_blocking_index.data();
+  call.free_solid_blocks = arrays.free_solid_blocks.data();
+  call.free_solid_entries = arrays.free_solid_entries.data();
+  call.failure_scratch = arrays.failure_scratch.data();
+  call.failure_scratch_count = static_cast<std::uint32_t>(arrays.failure_scratch.size());
   return call;
 }
 
@@ -941,6 +954,18 @@ std::expected<WrittenCounts, ViscosityFailure> BuildPointsOnGpu(
   ViscosityStatusRecord* record = arrays.status_record.data();
   if (const RunOnCallStatus reset = ResetRatePointStatusOnGpu(record); reset != RunOnCallStatus::kDone) {
     return std::unexpected(ToGpuFailure(reset));
+  }
+
+  // The records of the near faces and the free solids, which the points and the later stages read.
+  if (const RunOnCallStatus launched =
+          WriteMaterialFaceRecordsOnGpu(call, static_cast<std::uint32_t>(inputs.material_faces.size()));
+      launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(launched));
+  }
+  if (const RunOnCallStatus launched =
+          WriteFreeSolidRecordsOnGpu(call, static_cast<std::uint32_t>(inputs.free_solids.size()));
+      launched != RunOnCallStatus::kDone) {
+    return std::unexpected(ToGpuFailure(launched));
   }
 
   // Step 2: the viscosity of every cell of the range (step 3 of BuildRatePoints), then the count pass.
@@ -1010,8 +1035,10 @@ std::expected<WrittenCounts, ViscosityFailure> BuildPointsOnGpu(
       launched != RunOnCallStatus::kDone) {
     return std::unexpected(ToGpuFailure(launched));
   }
+  // A material unknown is destination face_place_count + m, after the face places (ApplyGroupingDestinationAt).
   const auto destination_count = static_cast<std::uint32_t>(
-      std::uint64_t{grid_block_count} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock)
+      (std::uint64_t{grid_block_count} * static_cast<std::uint64_t>(grid::kFacePlacesPerBlock))
+      + inputs.material_faces.size()
   );
   const std::expected<void, BufferError> grouped = BuildGroupsByDestination(
       arrays.grouping_destination,
@@ -1097,10 +1124,6 @@ std::expected<void, ViscosityFailure> BuildRatePoints(const RatePointInputs& inp
   problem = CheckRoom(inputs, buffers);
   if (problem.error != ViscosityError::kNone) {
     return std::unexpected(problem);
-  }
-  // The GPU build does not read the near faces or the free solids yet: it takes none.
-  if (buffers.run_on() == RunOn::kGpu && (!inputs.material_faces.empty() || !inputs.free_solids.empty())) {
-    return std::unexpected(BuildFailure(ViscosityError::kBadInput));
   }
 
   // Step 3: from here the arrays change; the mark stays 0 until the last step.

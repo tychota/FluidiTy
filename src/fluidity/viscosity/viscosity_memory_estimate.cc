@@ -14,6 +14,7 @@
 #include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/velocity_solve_device_steps.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
@@ -195,6 +196,13 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
         BuildEntry("viscosity: input solids", settings.max_solids, kElementBytes<contact::Solid>),
         BuildEntry("viscosity: input solid slip lengths", settings.max_solids, kDoubleBytes),
         BuildEntry("viscosity: input ingredient viscosities", settings.max_ingredients, kDoubleBytes),
+        BuildEntry("viscosity: input material faces", settings.max_material_faces, kElementBytes<ViscousMaterialFace>),
+        BuildEntry("viscosity: input free solids", settings.max_free_solids, kElementBytes<FreeSolidForViscousSolve>),
+        BuildEntry(
+            "viscosity: failure scratch coefficients",
+            std::uint64_t{grid::kMaxCellFacePieces} + settings.max_material_faces,
+            kElementBytes<FaceCoefficient>
+        ),
         BuildEntry("viscosity: status record", 1, kElementBytes<ViscosityStatusRecord>),
         BuildEntry("viscosity: solve control record", 1, kElementBytes<InnerSolveControl>),
     };

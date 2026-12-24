@@ -190,8 +190,10 @@ struct RatePointInputs {
 //   |value| of the CPU's and every integer and order the same: one thread for each cell builds its viscosity and counts
 //   its points, a prefix sum gives each cell its first point and first coefficient, a second launch writes them, one
 //   thread for each rate point scales its coefficients, and the list by face is grouped as on the CPU. The call writes
-//   the solids, their slip lengths and the ingredient viscosities to the buffers' GPU arrays first, so it asks for no
-//   memory.
+//   the solids, their slip lengths, the ingredient viscosities, the near faces, the free solids and their motion before
+//   pressure to the buffers' GPU arrays first, and one thread for each near face and for each free solid writes its
+//   record, so it asks for no memory. The GPU build takes near faces and free solids as the CPU does: the same R, the
+//   same records and the same unknowns after the face places.
 // Units: coefficients in 1/m, rate_from_solids in 1/s, weights in kg m2/s, viscosity in Pa s.
 // Order: points by block of the range, then ascending cell place (the order of CellId inside a block), then kind
 //   (the three stretch points, then the edge shear points, then the fitted shear points), then axis pair, then corner
@@ -245,8 +247,6 @@ struct RatePointInputs {
 //                            viscosities are checked against settings.max_solids and max_ingredients on the CPU too; on
 //                            the GPU a total of points or of coefficients above 2^32 - 1 is this error as well
 //                            (magnitude 2^32, limit the entries of the points or of the coefficients)
-//        kBadInput           the buffers are on the GPU and material_faces or free_solids is not empty (the GPU build
-//                            takes none until the device reads the solids); after the room checks above
 //        Steps 3 and 4 report the first item in this order: the viscosity of all cells before the stretch points.
 //        kBadInput           an ingredient volume is negative or not finite (cell_index the cell that read it, a
 //                            border cell included when an edge point read its viscosity); an open volume is not

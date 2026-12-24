@@ -30,7 +30,8 @@
 //
 // Owns:    kRatePointStackBytes, ReadRatePointStackOnGpu, ResetRatePointStatusOnGpu, ApplyCellViscosityOnGpu,
 //          CountPointsOnGpu, WritePointsOnGpu, WriteFirstPointOfBlockOnGpu, ScaleCoefficientsOnGpu,
-//          WriteGroupingDestinationOnGpu, WritePointUsesOnGpu, WriteRatePointFailureOnGpu
+//          WriteGroupingDestinationOnGpu, WritePointUsesOnGpu, WriteRatePointFailureOnGpu,
+//          WriteMaterialFaceRecordsOnGpu, WriteFreeSolidRecordsOnGpu
 // Uses:    RunOnCallStatus (base/run_on_call.h), RatePointBuildCall (viscosity/rate_point_build_steps.h),
 //          ViscosityStatusRecord (viscosity/viscosity_status_record.h)
 // Used by: viscosity/rate_points_cpu.cc, the GPU test of the rate points, and viscosity/rate_points_gpu.cu, which
@@ -96,6 +97,12 @@ RunOnCallStatus WriteGroupingDestinationOnGpu(const RatePointBuildCall& call, st
 // grouping and the scale; point_count is the number of rate points the scan counted.
 RunOnCallStatus
 WritePointUsesOnGpu(const RatePointBuildCall& call, std::uint32_t point_count, std::uint32_t coefficient_count);
+
+// Writes the records of the near faces 0 to face_count - 1 and of the free solids 0 to free_solid_count - 1 of
+// call.inputs.records into the call's record arrays (the words, the velocity before pressure and the blocking face of
+// each near face; the mass block and the solid entry of each free solid). Each launches nothing for a count of 0.
+RunOnCallStatus WriteMaterialFaceRecordsOnGpu(const RatePointBuildCall& call, std::uint32_t face_count);
+RunOnCallStatus WriteFreeSolidRecordsOnGpu(const RatePointBuildCall& call, std::uint32_t free_solid_count);
 
 // Lets one thread find again the failure of the item whose key is `failure_key` and write it to record->failure.
 // `point_count` is the number of rate points the scan counted. The failure is kInternalFault when no item holds the
