@@ -235,3 +235,15 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   Task 39 (round solids, below the capability check, Ruling 138) implementer running from 69621952. Module-end
   local rewrite (Ruling 124) also rewords c40ccfec's "Lift" subject and adds "GPU: compiled, not run" to 3b1b5a28.
   Rulings to 138.
+- 2026-12-24 (session 3, handover 17): Tasks 0-42 reviewed, Task 43 part A committed. 39: 69621952..18122cd4
+  (round solids, both force tests known open, Rulings 139-142); 40: 18122cd4..e57e37a0 (size change: fix B in
+  FindFittedSolidPoint, flag kept for cause A, long channel n 32 known open; 2 fix rounds, Rulings 143-147); 41:
+  2dfaaffb (11 GPU tests, NOT compiled; its Opus review waits for the CUDA check, Ruling 148); 42:
+  2dfaaffb..77b115cf (comparison with main agrees, 1 fix round); 43 part A: 77b115cf..9682be66 (comments,
+  known-open, no decision numbers left in code; Ruling 149 splits Task 43). HEAD 9682be66, LOCAL, NOT PUSHED.
+  Final review running as 4 Opus reviewers -> $W/final-review-{operator,joint,tests-unit,tests-functional}.md.
+  NEXT: one fix agent for all their findings, one scoped re-review; then design 06 section 12 (planning
+  checkout); then, once the disk is freed and colima restarted, a --speed full CUDA check covering Tasks 35-43
+  (fixes by agents, Task 41's Opus review, stacks repinned), the Ruling 124 local reword (also 17bf6eb2 "Lift"
+  and 96c96aab "The other eleven"), the full gate and push, CI read once, owner items (add 144, 145, 147's
+  length dependence). Rulings to 149.
