@@ -1,0 +1,35 @@
+src/fluidity/viscosity/rate_points_cpu.cc
+  s_3c9d154010e85d::t_d712613822d8ff 526,676
+src/fluidity/viscosity/solve_viscosity_and_pressure.h
+  s_3c9d154010e85d::t_d1ebd152931ef8 37
+src/fluidity/viscosity/solve_viscosity_and_pressure_cpu.cc
+  s_3c9d154010e85d::t_886b537975cbac 458,864-868,1354
+src/fluidity/viscosity/solve_viscosity_and_pressure_loop.h
+  s_3c9d154010e85d::t_ed37f327e2c1e2 20
+src/fluidity/viscosity/testing/edge_rules_reference.cc
+  s_3c9d154010e85d::t_9e4d0d496bee1c 422
+src/fluidity/viscosity/testing/edge_rules_reference.h
+  s_3c9d154010e85d::t_25ea9f665ff7fc 213
+src/fluidity/viscosity/testing/viscosity_scenes.h
+  s_3c9d154010e85d::t_07fe2ba55796cb 407
+src/fluidity/viscosity/velocity_solve_cpu.cc
+  s_3c9d154010e85d::t_21c921b3fdaa78 288-289,616-621,687-688
+src/fluidity/viscosity/viscosity_buffers.h
+  s_3c9d154010e85d::t_0033e9ccdf20e3 129
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "de6faf4314dcca4c9066f429b664aded7dec9597",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
