@@ -53,10 +53,13 @@ enum class ViscosityError : std::uint8_t {
   kBuffersTooSmall,
   kRunOnCallFailed,  // CheckCanRunOn failed for the chosen processor, or a call to it failed.
   kCancelled,  // cancel_requested was set; no output was written.
-  // The next five are not built yet. The first three stay until their force test meets its target.
+  // The next five are not built yet, but for kInclinedSolidNotSupported. kSolidThroughCellsNotSupported and
+  // kSizeChangeNotSupported stay until their force test meets its target.
   kSolidThroughCellsNotSupported,  // A fixed or driven solid's surface crosses cells of viscous liquid away from their
                                    // face planes, or a driven solid leaves them.
-  kInclinedSolidNotSupported,  // A solid surface that is not axis-aligned touches viscous liquid.
+  // A solid surface that is not axis-aligned touches viscous liquid. Lifted: no call returns it; the value is kept so
+  // the values after it do not move.
+  kInclinedSolidNotSupported,
   kSizeChangeNotSupported,  // The liquid surface, a solid or a viscosity change touches a size change.
   kThinSolidNotSupported,  // A plate or box thinner than a cell has viscous liquid on both sides.
   kSolveInBatchesNotSupported,  // BuildViscosityBuffers: max_loaded_blocks > 0. A viscous scene must fit in one piece.

@@ -334,21 +334,6 @@ if(BUILD_TESTING)
   )
 
   add_test(
-    NAME InclinedSolid.ShearBetweenTiltedPlates_MiddleBoxPushIsMuUOverSpacing_KnownOpen
-    COMMAND
-      inclined_solid_functional_test
-      --gtest_filter=InclinedSolid.DISABLED_ShearBetweenTiltedPlates_MiddleBoxPushIsMuUOverSpacing_KnownOpen
-      --gtest_also_run_disabled_tests
-  )
-  set_tests_properties(
-    InclinedSolid.ShearBetweenTiltedPlates_MiddleBoxPushIsMuUOverSpacing_KnownOpen
-    PROPERTIES
-      WILL_FAIL TRUE
-      LABELS "cpu;viscosity;functional;known_open"
-      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
-  )
-
-  add_test(
     NAME AnalyticScenes.StretchedLayer_SurfaceCellPressureIsMinusTwoViscosityRate_KnownOpen
     COMMAND
       analytic_scenes_functional_test

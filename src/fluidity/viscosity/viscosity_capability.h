@@ -36,7 +36,8 @@ struct ViscositySceneSummary {
   // step; a round driven solid that touches viscous liquid.
   bool has_solid_through_cells = false;
   // A solid that touches viscous liquid and has a surface not aligned with the world axes: a box or a plane turned
-  // off the axes, every round solid, every free solid.
+  // off the axes, every round solid, every free solid. No check reads it: the inclined solid is lifted, and a scene
+  // with one runs.
   bool has_inclined_solid = false;
   // A size change that the liquid surface, a solid or a change of cell viscosity touches.
   bool has_size_change_at_surface_solid_or_viscosity_change = false;
@@ -46,8 +47,9 @@ struct ViscositySceneSummary {
 };
 
 // Returns the first exclusion that the scene meets, in the order of ViscosityError: kSolidThroughCellsNotSupported,
-// kInclinedSolidNotSupported, kSizeChangeNotSupported, kThinSolidNotSupported. A scene with no viscous ingredient
-// meets none. The failure holds the error and no index or number. Reads only the summary; allocates nothing.
+// kSizeChangeNotSupported, kThinSolidNotSupported. A scene with no viscous ingredient meets none, and
+// has_inclined_solid is none. The failure holds the error and no index or number. Reads only the summary; allocates
+// nothing.
 std::expected<void, ViscosityFailure> CheckViscosityCanRun(const ViscositySceneSummary& scene);
 
 }  // namespace fluidity::viscosity

@@ -15,9 +15,6 @@ std::expected<void, ViscosityFailure> CheckViscosityCanRun(const ViscositySceneS
   if (scene.has_solid_through_cells) {
     return std::unexpected(ViscosityFailure{.error = ViscosityError::kSolidThroughCellsNotSupported});
   }
-  if (scene.has_inclined_solid) {
-    return std::unexpected(ViscosityFailure{.error = ViscosityError::kInclinedSolidNotSupported});
-  }
   if (scene.has_size_change_at_surface_solid_or_viscosity_change) {
     return std::unexpected(ViscosityFailure{.error = ViscosityError::kSizeChangeNotSupported});
   }

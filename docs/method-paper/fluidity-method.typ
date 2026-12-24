@@ -6006,10 +6006,10 @@ end, as in @sec-coupled-solve.
 
 == What viscosity does not do yet <sec-viscosity-exclusions>
 
-Four geometric cases are rejected before the solve starts, each with its own error, so that a scene never gets an
-answer the method cannot give. The step makes one flag for each from the scene, and the check `CheckViscosityCanRun`
-returns the error of the first flag that is set, in the order below. The rate points for all four cases are built by
-the rules above; only the check keeps them out of a run.
+Four geometric cases were rejected before the solve starts, each with its own error, so that a scene never gets an
+answer the method cannot give; the inclined solid is now lifted, and three remain. The step makes one flag for each
+from the scene, and the check `CheckViscosityCanRun` returns the error of the first flag that is set, in the order
+below. The rate points for all four cases are built by the rules above; only the check keeps them out of a run.
 
 *A solid through cells.* `kSolidThroughCellsNotSupported`, flag `has_solid_through_cells`: a fixed or driven solid
 whose own axes are the world axes up to quarter turns (a box, a flat solid, a plate or a closed side of the domain
@@ -6023,13 +6023,17 @@ The error is lifted when a shear channel of 32 cells across, with a driven plate
 gives through fitted points the force per area $mu U \/ z_w$ of the straight profile within 5 % in each of the three
 runs.
 
-*An inclined solid.* `kInclinedSolidNotSupported`, flag `has_inclined_solid`: a solid that touches viscous liquid and
-whose surface is not aligned with the world axes. That is a box or a plane whose axes are not the world axes, every
-round solid (a sphere or a cylinder is inclined almost everywhere on its surface), and every free solid, because it may
-turn. So, until the error is lifted, a scene with a free solid or a round solid in viscous liquid is rejected by the
-step, while the tests of those solids, which call the solve directly, pass. The error is lifted when linear shear
-between two plates 0.25 m apart, tilted 30 degrees about the Y axis, with the upper plate moving at 0.5 m/s along its
-plane, gives the force per area $mu U \/ "spacing" = 2$ Pa on the middle third of the plate within 10 %.
+*An inclined solid, lifted.* `kInclinedSolidNotSupported`, flag `has_inclined_solid`: a solid that touches viscous
+liquid and whose surface is not aligned with the world axes. That is a box or a plane whose axes are not the world axes,
+every round solid (a sphere or a cylinder is inclined almost everywhere on its surface), and every free solid, because
+it may turn. The error is lifted, so the check no longer returns it: a scene with a free solid or a fixed round solid in
+viscous liquid runs, and a driven round solid is still a solid through cells. Linear shear between two plates 0.25 m
+apart, tilted 30 degrees about the Y axis, with the upper plate moving at 0.5 m/s along its plane, gives the force per
+area $mu U \/ "spacing" = 2$ Pa on the middle third of the plate within 10 % after 10 steps (2.156 Pa). The force on a
+tilted plate needs the stretch points as well as the shear points: a stretch point whose face piece a fixed or driven
+solid blocks reads that solid's flow, and stores its coefficients for the force on it. The steps start at the straight
+profile, which is not the steady state of the discrete scheme at 30 degrees, so the force still grows over the steps:
+1.94, 2.156 and 2.253 Pa after 5, 10 and 20 steps, the last outside 10 %.
 
 *A size change.* `kSizeChangeNotSupported`, flag `has_size_change_at_surface_solid_or_viscosity_change`: a change of
 cell size that the liquid surface, a solid or a change of cell viscosity touches. Bulk viscous liquid across a size
@@ -6042,7 +6046,8 @@ cell of viscous liquid that it touches along one of its own axes, with cells of 
 that axis, whether it is fixed, driven or free. On the cell planes such a solid splits the edges beside it, and off
 them a rate point would read a shear across it. This error is not lifted in this module.
 
-The first three errors are lifted one at a time, and each only when its test meets its target; a test that misses leaves
+The first three errors are lifted one at a time, and each only when its test meets its target (the inclined solid
+first); a test that misses leaves
 the error in place and is recorded as open, with its measured numbers, and the work goes on. An error that stays means
 that the solid is built and tested but closed to scenes. One more error is not geometric: `kSolveInBatchesNotSupported`,
 returned by `BuildViscosityBuffers` for `max_loaded_blocks` above 0, stays until the batched solve is built (end of

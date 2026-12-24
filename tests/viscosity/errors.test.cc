@@ -1263,7 +1263,7 @@ TEST(ViscosityErrors, CancelWithCoupling_BetweenInnerSolves_AllOutputsUntouched)
   }
 }
 
-// ---- The four exclusions ----
+// ---- The three exclusions, and the lifted inclined solid ----
 
 // The step's capability check reads a summary, not a solve: nothing is written, so there is nothing to keep.
 TEST(ViscosityErrors, EachExclusion_IsItsOwnError) {
@@ -1271,14 +1271,10 @@ TEST(ViscosityErrors, EachExclusion_IsItsOwnError) {
     ViscositySceneSummary summary{};
     ViscosityError expected = ViscosityError::kNone;
   };
-  const std::array<ExclusionCase, 4> cases = {
+  const std::array<ExclusionCase, 3> cases = {
       ExclusionCase{
           .summary = {.has_viscous_ingredient = true, .has_solid_through_cells = true},
           .expected = ViscosityError::kSolidThroughCellsNotSupported,
-      },
-      ExclusionCase{
-          .summary = {.has_viscous_ingredient = true, .has_inclined_solid = true},
-          .expected = ViscosityError::kInclinedSolidNotSupported,
       },
       ExclusionCase{
           .summary = {.has_viscous_ingredient = true, .has_size_change_at_surface_solid_or_viscosity_change = true},
@@ -1296,6 +1292,8 @@ TEST(ViscosityErrors, EachExclusion_IsItsOwnError) {
     EXPECT_EQ(checked.error().cell_index.value, grid::kNoIndex);
     EXPECT_EQ(checked.error().face_piece_index.value, grid::kNoIndex);
   }
+  // The inclined solid is lifted: its flag alone runs.
+  EXPECT_TRUE(CheckViscosityCanRun({.has_viscous_ingredient = true, .has_inclined_solid = true}).has_value());
 }
 
 // ---- Buffers: kSolveInBatchesNotSupported and kOutOfMemory ----

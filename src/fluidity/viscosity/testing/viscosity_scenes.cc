@@ -2158,7 +2158,6 @@ constexpr double kInclinedPlateThickness = 0.25;  // m, of every box.
 // m, how far inside each plate the surface of the liquid lies: past the cells that a plate cuts, so no cell with liquid
 // has its surface in it.
 constexpr double kInclinedLiquidDepth = 0.125;
-constexpr double kInclinedDomainWidthY = 0.125;  // m, the domain's extent in y.
 constexpr double kInclinedBoxRun = 2.0;  // m, the length along t of each end box: past the domain.
 constexpr double kInclinedHalfBoxWidth = 0.25;  // m, half the extent of a box in y: past the domain.
 // A point of the lower plate's liquid side, m, world: the origin of the plates' frame (a along t, height along n).

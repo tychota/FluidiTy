@@ -31,9 +31,9 @@
 //          FloatingCubeSettings, CoupledTermsSceneSettings, SpringyLayerSettings, BathLayerSettings, GasColumnSettings,
 //          HeatedPocketSettings, DraggedLayerSettings, BoxInLiquidBlockSettings, ShearedPlateSettings,
 //          InclinedShearSettings, kInclinedTiltSine, kInclinedTiltCosine, kInclinedPlateSpacing,
-//          kInclinedMiddleBoxLength, kInclinedMiddleBoxEntry, ComputeInclinedShearVelocity, FreeCubeShape,
-//          ViscousScene, BuildViscousScene (sixteen overloads), ApplyDraggedLayerEnds, ApplyFreeSolidFlows,
-//          SnapSolidDistance, SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
+//          kInclinedMiddleBoxLength, kInclinedDomainWidthY, kInclinedMiddleBoxEntry, ComputeInclinedShearVelocity,
+//          FreeCubeShape, ViscousScene, BuildViscousScene (sixteen overloads), ApplyDraggedLayerEnds,
+//          ApplyFreeSolidFlows, SnapSolidDistance, SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, Solid, Box, ClosedSides (contact/solid_shapes.h),
 //          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
 //          PressureEquations, PressureFailure (pressure/testing/pressure_scenes.h and the pressure headers it
@@ -308,6 +308,8 @@ inline constexpr double kInclinedTiltCosine = 0.86602540378443864676;
 inline constexpr double kInclinedPlateSpacing = 0.25;
 // m, the length along `t` of the middle box of the upper plate.
 inline constexpr double kInclinedMiddleBoxLength = 1.0 / 3.0;
+// m, the extent in y of the inclined shear scene's domain.
+inline constexpr double kInclinedDomainWidthY = 0.125;
 // The middle box's entry in ViscousScene::solids of the inclined shear scene (the domain box, the lower plate, the
 // lower end box, then the middle box).
 inline constexpr std::size_t kInclinedMiddleBoxEntry = 3;

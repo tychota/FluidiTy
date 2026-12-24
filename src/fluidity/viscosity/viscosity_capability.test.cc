@@ -41,13 +41,12 @@ void CheckRejectedWithOnly(bool ViscositySceneSummary::* flag, ViscosityError ex
   EXPECT_EQ(result.error().limit, 0.0);
 }
 
-// One line per exclusion of 5.7, in the order of ViscosityError.
+// One line per exclusion of 5.7 still in place, in the order of ViscosityError.
 TEST(ViscosityCapability, EachExclusion_IsRejectedWithItsOwnError) {
   CheckRejectedWithOnly(
       &ViscositySceneSummary::has_solid_through_cells,
       ViscosityError::kSolidThroughCellsNotSupported
   );
-  CheckRejectedWithOnly(&ViscositySceneSummary::has_inclined_solid, ViscosityError::kInclinedSolidNotSupported);
   CheckRejectedWithOnly(
       &ViscositySceneSummary::has_size_change_at_surface_solid_or_viscosity_change,
       ViscosityError::kSizeChangeNotSupported
@@ -56,6 +55,11 @@ TEST(ViscosityCapability, EachExclusion_IsRejectedWithItsOwnError) {
       &ViscositySceneSummary::has_thin_solid_in_viscous_liquid,
       ViscosityError::kThinSolidNotSupported
   );
+}
+
+// The inclined solid is lifted: its flag alone runs.
+TEST(ViscosityCapability, InclinedSolid_Runs) {
+  EXPECT_TRUE(CheckViscosityCanRun(BuildSummaryWithOnly(&ViscositySceneSummary::has_inclined_solid)).has_value());
 }
 
 TEST(ViscosityCapability, ExclusionErrors_AreInEnumOrder) {
@@ -68,8 +72,9 @@ TEST(ViscosityCapability, SeveralExclusions_ReportsTheFirstInEnumOrder) {
   ViscositySceneSummary scene = BuildSummaryWithOnly(&ViscositySceneSummary::has_thin_solid_in_viscous_liquid);
   scene.has_size_change_at_surface_solid_or_viscosity_change = true;
   EXPECT_EQ(CheckViscosityCanRun(scene).error().error, ViscosityError::kSizeChangeNotSupported);
+  // The lifted inclined solid changes nothing.
   scene.has_inclined_solid = true;
-  EXPECT_EQ(CheckViscosityCanRun(scene).error().error, ViscosityError::kInclinedSolidNotSupported);
+  EXPECT_EQ(CheckViscosityCanRun(scene).error().error, ViscosityError::kSizeChangeNotSupported);
   scene.has_solid_through_cells = true;
   EXPECT_EQ(CheckViscosityCanRun(scene).error().error, ViscosityError::kSolidThroughCellsNotSupported);
 }
