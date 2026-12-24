@@ -29,8 +29,10 @@
 // Owns:    SceneLayout, ShearChannelSettings, PlanarExtensionSettings, LiquidBlockInAirSettings,
 //          SyrupColumnSettings, StretchedLayerSettings, ClosedBoxSettings, CubePlacement, CubeDensities,
 //          FloatingCubeSettings, CoupledTermsSceneSettings, SpringyLayerSettings, BathLayerSettings, GasColumnSettings,
-//          HeatedPocketSettings, DraggedLayerSettings, BoxInLiquidBlockSettings, ShearedPlateSettings, FreeCubeShape,
-//          ViscousScene, BuildViscousScene (fifteen overloads), ApplyDraggedLayerEnds, ApplyFreeSolidFlows,
+//          HeatedPocketSettings, DraggedLayerSettings, BoxInLiquidBlockSettings, ShearedPlateSettings,
+//          InclinedShearSettings, kInclinedTiltSine, kInclinedTiltCosine, kInclinedPlateSpacing,
+//          kInclinedMiddleBoxLength, kInclinedMiddleBoxEntry, ComputeInclinedShearVelocity, FreeCubeShape,
+//          ViscousScene, BuildViscousScene (sixteen overloads), ApplyDraggedLayerEnds, ApplyFreeSolidFlows,
 //          SnapSolidDistance, SolidFacesProblem, SolidFacesFailure, CheckSolidFacesClosed
 // Uses:    CPU-only guard (base/cpu_only.h), Vec3, Solid, Box, ClosedSides (contact/solid_shapes.h),
 //          kSolidPlaneTolerance (viscosity/deformation_rate.h), EquationScene, BlockingMaterialFace,
@@ -51,6 +53,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -296,6 +299,48 @@ struct ShearedPlateSettings {
   // m/s along +x as a function of the height z (m) of the face's centre. Empty gives 0.
   std::function<double(double height)> profile = nullptr;
 };
+
+// The tilt of the inclined shear scene: sin and cos of 30 degrees, written out so that `n` and `t` are exact to the
+// last bit of the two constants.
+inline constexpr double kInclinedTiltSine = 0.5;
+inline constexpr double kInclinedTiltCosine = 0.86602540378443864676;
+// m, the distance between the two plates of the inclined shear scene, along the plates' normal.
+inline constexpr double kInclinedPlateSpacing = 0.25;
+// m, the length along `t` of the middle box of the upper plate.
+inline constexpr double kInclinedMiddleBoxLength = 1.0 / 3.0;
+// The middle box's entry in ViscousScene::solids of the inclined shear scene (the domain box, the lower plate, the
+// lower end box, then the middle box).
+inline constexpr std::size_t kInclinedMiddleBoxEntry = 3;
+
+// A linear shear between two plates tilted by 30 degrees about Y, the upper one driven along its plane.
+//
+// Grid: 32 x 4 x 32 cells of 1/32 m over [0, 1] x [0, 1/8] x [0, 1]. Liquid: 1000 kg/m3, 1 Pa s, no gravity, in the
+//   strip between the two plates only (the planes of the plates' liquid sides bound it), so the liquid has no part
+//   behind a plate: the two corners of the domain beyond the plates hold no liquid, as the surface of the liquid lies
+//   0.125 m inside each plate.
+// Axes: n = (-sin 30, 0, cos 30) points from the lower plate to the upper one, t = (cos 30, 0, sin 30) runs along both.
+// Solids, in this order, every slip length 0 but the first:
+//   1 the domain box, its x and y sides closed, bottom and top open, slip length +infinity;
+//   2 the lower plate, a fixed contact::Box 0.25 m thick whose liquid side is the plane through (0.5, 0, 0.375) with
+//     normal n, past the domain along t and in y;
+//   3 4 5 the upper plate: three driven contact::Box, each 0.25 m thick, moving at `plate_speed` t, their liquid side
+//     the plane `kInclinedPlateSpacing` farther along n. The middle one (4) is `kInclinedMiddleBoxLength` long along t
+//     and centred on x 0.5 on that plane; the lower end (3) and the upper end (5) run past the domain along t. Both end
+//     boxes meet the middle box on the planes across t, so the solid indexes ascend along t and a seam moves the middle
+//     strip rather than shortening it. Every plate runs past the domain in y.
+// The X faces of the x sides, which the domain box closes, are given at the linear profile in both arrays (the velocity
+//   before pressure and the geometry's solid normal velocity, so each piece's solid volume rate is A x profile), where
+//   their centre lies between the plates; the other faces of a plate's surface take the plate's velocity component
+//   along their axis, 0 for the lower plate.
+struct InclinedShearSettings {
+  double dt = 0.005;  // s.
+  double plate_speed = 0.5;  // m/s along t, of the upper plate.
+};
+
+// The linear profile of the inclined shear at `position` (m, world): plate_speed x t times the distance of the point
+// from the lower plate along n over `kInclinedPlateSpacing`, held at 0 below the lower plate and at plate_speed above
+// the upper one. m/s, world. Its flow imbalance is 0 where it is not held.
+Vec3 ComputeInclinedShearVelocity(const InclinedShearSettings& settings, Vec3 position);
 
 // The eight cells of the dense reference of the coupled terms (viscosity/testing/coupled_terms_reference.h), built as
 // the builders of the rebuild see them: a grid of 2 x 2 x 2 cells of 0.1 m, the cell at (x, y, z) numbered x + 2 y + 4
@@ -588,6 +633,9 @@ std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildVis
 );
 std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
     const ShearedPlateSettings& settings
+);
+std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure> BuildViscousScene(
+    const InclinedShearSettings& settings
 );
 
 // Gives the X faces at both x ends of a scene built from DraggedLayerSettings the velocity `profile(height)` along +x,

@@ -2151,7 +2151,243 @@ SceneResult BuildShearedPlateScene(const ShearedPlateSettings& settings) {
   return BuildAssembledScene(std::move(parts));
 }
 
+// ---- The scene of the inclined shear ----
+
+constexpr double kInclinedCellWidth = 1.0 / 32.0;  // m.
+constexpr double kInclinedPlateThickness = 0.25;  // m, of every box.
+// m, how far inside each plate the surface of the liquid lies: past the cells that a plate cuts, so no cell with liquid
+// has its surface in it.
+constexpr double kInclinedLiquidDepth = 0.125;
+constexpr double kInclinedDomainWidthY = 0.125;  // m, the domain's extent in y.
+constexpr double kInclinedBoxRun = 2.0;  // m, the length along t of each end box: past the domain.
+constexpr double kInclinedHalfBoxWidth = 0.25;  // m, half the extent of a box in y: past the domain.
+// A point of the lower plate's liquid side, m, world: the origin of the plates' frame (a along t, height along n).
+constexpr Vec3 kInclinedLowerPoint = {.x = 0.5, .y = 0.0625, .z = 0.375};
+constexpr Vec3 kInclinedNormal = {.x = -kInclinedTiltSine, .y = 0.0, .z = kInclinedTiltCosine};
+constexpr Vec3 kInclinedTangent = {.x = kInclinedTiltCosine, .y = 0.0, .z = kInclinedTiltSine};
+
+// The distance of `position` from the plane of the lower plate's liquid side, along n (m): 0 on that plane,
+// `kInclinedPlateSpacing` on the upper plate's.
+double ComputeInclinedHeight(Vec3 position) {
+  return math::Dot(position - kInclinedLowerPoint, kInclinedNormal);
+}
+
+// The distance to the surface of the liquid of the inclined shear: negative in the strip between the plates and
+// `kInclinedLiquidDepth` into each plate.
+double ComputeDistanceInInclinedStrip(Vec3 position, const void* /*context*/) {
+  const double height = ComputeInclinedHeight(position);
+  return std::max(-(height + kInclinedLiquidDepth), height - kInclinedPlateSpacing - kInclinedLiquidDepth);
+}
+
+// What the given velocity of the inclined shear reads.
+struct InclinedGivenVelocity {
+  InclinedShearSettings settings;
+  double high_end_x = 0;  // m.
+  double tolerance = 0;  // m.
+  // No unit: the factor on the velocity given at the high x end, found by BuildInclinedShearScene.
+  double high_end_scale = 1;
+};
+
+// The integral of min(max(height / kInclinedPlateSpacing, 0), 1) over heights from 0 to `height` (m): the share of the
+// plate speed that the profile reaches, summed along n.
+double ComputeProfileIntegral(double height) {
+  if (height <= 0.0) {
+    return 0.0;
+  }
+  if (height <= kInclinedPlateSpacing) {
+    return 0.5 * height * height / kInclinedPlateSpacing;
+  }
+  return (0.5 * kInclinedPlateSpacing) + (height - kInclinedPlateSpacing);
+}
+
+// The solid normal velocity at a face, along the face's axis. At an X face of an x end, which the domain box closes
+// whole: the mean over the face of the profile held at 0 below the lower plate and at the plate's speed above the upper
+// one, so the plate's part of the face carries the plate's velocity and the liquid's part the linear profile (the mean
+// over the blocked part, as pressure's geometry reads it). At any other face: the velocity of the plate that the
+// face's centre is nearer to along n, 0 for the lower plate, which is the velocity of the part of the face that a plate
+// covers.
+double ComputeInclinedGivenVelocity(Vec3 face_position, Axis axis, const void* context) {
+  const InclinedGivenVelocity& given = *static_cast<const InclinedGivenVelocity*>(context);
+  const double height = ComputeInclinedHeight(face_position);
+  const bool is_at_end =
+      std::abs(face_position.x) <= given.tolerance || std::abs(face_position.x - given.high_end_x) <= given.tolerance;
+  if (axis == Axis::kX && is_at_end) {
+    // The face spans a cell width along z at fixed x and y: its heights along n run over cos 30 cell widths.
+    const double half_span = 0.5 * kInclinedTiltCosine * kInclinedCellWidth;
+    const double low_integral = ComputeProfileIntegral(height - half_span);
+    const double high_integral = ComputeProfileIntegral(height + half_span);
+    const double mean_share = (high_integral - low_integral) / (2.0 * half_span);
+    const bool is_high_end = std::abs(face_position.x - given.high_end_x) <= given.tolerance;
+    const double end_scale = is_high_end ? given.high_end_scale : 1.0;
+    return end_scale * mean_share * given.settings.plate_speed * kInclinedTangent.x;
+  }
+  const bool is_nearer_upper_plate = height > 0.5 * kInclinedPlateSpacing;
+  return is_nearer_upper_plate ? given.settings.plate_speed * math::ComputeAlongAxis(kInclinedTangent, axis) : 0.0;
+}
+
+// Where an inclined box lies: its liquid side is the plane at `liquid_height` along n (m), it is thick
+// `kInclinedPlateThickness` away from the liquid on the side `outward` (+1 or -1) along n, and it runs along t from
+// `low_along` to `high_along` (m, from the frame's origin).
+struct InclinedBoxPlacement {
+  double low_along = 0;
+  double high_along = 0;
+  double liquid_height = 0;
+  double outward = 0;
+};
+
+contact::Box BuildInclinedBox(const InclinedBoxPlacement& placement) {
+  const double low_along = placement.low_along;
+  const double high_along = placement.high_along;
+  const double liquid_height = placement.liquid_height;
+  const double outward = placement.outward;
+  const double along_centre = 0.5 * (low_along + high_along);
+  const double height_centre = liquid_height + (outward * 0.5 * kInclinedPlateThickness);
+  return {
+      .center = kInclinedLowerPoint + (along_centre * kInclinedTangent) + (height_centre * kInclinedNormal),
+      .axes =
+          {
+              .xx = kInclinedTangent.x,
+              .xy = 0.0,
+              .xz = kInclinedNormal.x,
+              .yx = 0.0,
+              .yy = 1.0,
+              .yz = 0.0,
+              .zx = kInclinedTangent.z,
+              .zy = 0.0,
+              .zz = kInclinedNormal.z,
+          },
+      .half_size =
+          {.x = 0.5 * (high_along - low_along), .y = kInclinedHalfBoxWidth, .z = 0.5 * kInclinedPlateThickness},
+  };
+}
+
+// Builds the scene once with the velocity given at the high x end scaled by `high_end_scale`.
+SceneResult BuildInclinedShearWithEndScale(const InclinedShearSettings& settings, double high_end_scale) {
+  const bool is_valid = settings.dt > 0.0 && std::isfinite(settings.plate_speed);
+  if (!is_valid) {
+    return BuildBadInput();
+  }
+  const GridCells cells = {.x = 32, .y = 4, .z = 32};
+  const Vec3 high_corner = ToBoxCorner(cells, kInclinedCellWidth);
+  std::expected<grid::TestGrid, pressure::PressureFailure> test_grid =
+      BuildLayoutGrid(SceneLayout::kSameSize, kInclinedCellWidth, cells, {});
+  if (!test_grid.has_value()) {
+    return std::unexpected(test_grid.error());
+  }
+  const contact::ClosedSides sides_closed = {
+      .left = true,
+      .right = true,
+      .front = true,
+      .back = true,
+      .bottom = false,
+      .top = false,
+  };
+  // The middle box is centred, along t, where the upper liquid plane crosses x 0.5.
+  const double middle_centre = kInclinedPlateSpacing * kInclinedTiltSine / kInclinedTiltCosine;
+  const double middle_low = middle_centre - (0.5 * kInclinedMiddleBoxLength);
+  const double middle_high = middle_centre + (0.5 * kInclinedMiddleBoxLength);
+  const contact::SolidMotion plate_motion = {
+      .linear_velocity = settings.plate_speed * kInclinedTangent,
+  };
+  std::vector<contact::Solid> solids = {
+      BuildDomainSolid(high_corner, sides_closed),
+      contact::ToSolid(
+          BuildInclinedBox({
+              .low_along = -kInclinedBoxRun,
+              .high_along = kInclinedBoxRun,
+              .liquid_height = 0.0,
+              .outward = -1.0,
+          }),
+          kNoMotion,
+          2
+      ),
+  };
+  const std::array<contact::Box, 3> upper_boxes = {
+      BuildInclinedBox({
+          .low_along = middle_low - kInclinedBoxRun,
+          .high_along = middle_low,
+          .liquid_height = kInclinedPlateSpacing,
+          .outward = 1.0,
+      }),
+      BuildInclinedBox({
+          .low_along = middle_low,
+          .high_along = middle_high,
+          .liquid_height = kInclinedPlateSpacing,
+          .outward = 1.0,
+      }),
+      BuildInclinedBox({
+          .low_along = middle_high,
+          .high_along = middle_high + kInclinedBoxRun,
+          .liquid_height = kInclinedPlateSpacing,
+          .outward = 1.0,
+      }),
+  };
+  std::uint32_t solid_id = 3;
+  for (const contact::Box& upper_box : upper_boxes) {
+    contact::Solid driven = contact::ToSolid(upper_box, plate_motion, solid_id);
+    driven.reports_reaction = true;
+    solids.push_back(driven);
+    ++solid_id;
+  }
+  const InclinedGivenVelocity given = {
+      .settings = settings,
+      .high_end_x = high_corner.x,
+      .tolerance = 0.5 * kInclinedCellWidth,
+      .high_end_scale = high_end_scale,
+  };
+  SceneParts parts = {
+      .test_grid = std::move(*test_grid),
+      .solids = std::move(solids),
+      .solid_slip_length = {kInfinity, 0.0, 0.0, 0.0, 0.0},
+      .free_solids = {},
+      .distance_to_surface = ComputeDistanceInInclinedStrip,
+      .surface_context = nullptr,
+      .given_velocity = ComputeInclinedGivenVelocity,
+      .given_velocity_context = &given,
+      .density = 1000.0,
+      .viscosity_at =
+          [](Vec3 /*cell_centre*/) {
+            return 1.0;
+          },
+      .step_duration = settings.dt,
+      .gravity = 0.0,
+  };
+  return BuildAssembledScene(std::move(parts));
+}
+
+// Builds the inclined shear scene. The plane of a plate cuts the cells in steps, and the plate's crossed cells and the
+// two x ends do not balance exactly: the liquid between the plates is one sealed body (the plates and the closed x and
+// y sides bound it), and its net inflow, the sum of what the given faces and the plates' blocked parts push in, must be
+// 0 within pressure's volume error limit. At 30 degrees the plates rise 0.577 m = 18.475 cells between the x ends, not
+// a whole number of cells, and the net inflow is -2.6e-5 m3/s against the 7.8e-3 m3/s through an end and a limit of
+// 7e-7 m3/s. So the velocity given at the high x end is scaled by 1 + the net inflow over the flow through that end,
+// found by repeated builds (each failure of pressure's sealed volume check reports the net inflow), until the build
+// passes.
+SceneResult BuildInclinedShearScene(const InclinedShearSettings& settings) {
+  constexpr int kMaxScaleRounds = 6;
+  // m3/s, the flow of the linear profile through one x end: the mean of the speed along x over the height between the
+  // plates, cos 30 x plate_speed / 2, times the end's area, `kInclinedPlateSpacing` / cos 30 x the domain's width in y.
+  const double end_flow = 0.5 * settings.plate_speed * kInclinedPlateSpacing * kInclinedDomainWidthY;
+  double high_end_scale = 1.0;
+  SceneResult scene = BuildInclinedShearWithEndScale(settings, high_end_scale);
+  for (int scale_round = 1; scale_round < kMaxScaleRounds; ++scale_round) {
+    const bool is_volume_mismatch =
+        !scene.has_value() && scene.error().error == pressure::PressureError::kSealedBlobVolumeMismatch;
+    if (!is_volume_mismatch || !(end_flow > 0.0)) {
+      break;
+    }
+    high_end_scale += scene.error().magnitude / end_flow;
+    scene = BuildInclinedShearWithEndScale(settings, high_end_scale);
+  }
+  return scene;
+}
+
 }  // namespace
+
+Vec3 ComputeInclinedShearVelocity(const InclinedShearSettings& settings, Vec3 position) {
+  const double along_normal = std::clamp(ComputeInclinedHeight(position) / kInclinedPlateSpacing, 0.0, 1.0);
+  return (along_normal * settings.plate_speed) * kInclinedTangent;
+}
 
 SceneResult BuildViscousScene(const BoxInLiquidBlockSettings& settings) {
   return BuildBoxInLiquidBlockScene(settings);
@@ -2159,6 +2395,10 @@ SceneResult BuildViscousScene(const BoxInLiquidBlockSettings& settings) {
 
 SceneResult BuildViscousScene(const ShearedPlateSettings& settings) {
   return BuildShearedPlateScene(settings);
+}
+
+SceneResult BuildViscousScene(const InclinedShearSettings& settings) {
+  return BuildInclinedShearScene(settings);
 }
 
 void ApplyDraggedLayerEnds(ViscousScene& scene, const std::function<double(double height)>& profile) {

@@ -291,6 +291,18 @@ target_compile_definitions(
 )
 
 fluidity_add_test(
+  inclined_solid_functional_test
+  SOURCES
+  inclined_solid.test.cc
+  LABEL
+  cpu
+  TIER
+  functional
+  LINKS
+  fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
   analytic_scenes_functional_test
   SOURCES
   analytic_scenes.test.cc
@@ -315,6 +327,21 @@ if(BUILD_TESTING)
   )
   set_tests_properties(
     AnalyticScenes.SticksToSolids_SizeChangeChannelKeepsTheLinearProfile_KnownOpen
+    PROPERTIES
+      WILL_FAIL TRUE
+      LABELS "cpu;viscosity;functional;known_open"
+      TIMEOUT ${FLUIDITY_FUNCTIONAL_TEST_TIMEOUT_SECONDS}
+  )
+
+  add_test(
+    NAME InclinedSolid.ShearBetweenTiltedPlates_MiddleBoxPushIsMuUOverSpacing_KnownOpen
+    COMMAND
+      inclined_solid_functional_test
+      --gtest_filter=InclinedSolid.DISABLED_ShearBetweenTiltedPlates_MiddleBoxPushIsMuUOverSpacing_KnownOpen
+      --gtest_also_run_disabled_tests
+  )
+  set_tests_properties(
+    InclinedSolid.ShearBetweenTiltedPlates_MiddleBoxPushIsMuUOverSpacing_KnownOpen
     PROPERTIES
       WILL_FAIL TRUE
       LABELS "cpu;viscosity;functional;known_open"
