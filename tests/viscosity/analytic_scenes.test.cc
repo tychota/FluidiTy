@@ -804,8 +804,10 @@ void CheckExtensionCases(SceneLayout layout) {
     EXPECT_LT(measurement->largest_sideways_error, 0.01);
     total_seconds += measurement->cost.seconds;
   }
-  std::cout << "planar extension, two viscosities: " << total_seconds << " s of solves (limit 5)\n";
-  EXPECT_LT(total_seconds, 5.0);
+  std::cout << "planar extension, two viscosities: " << total_seconds << " s of solves (limit 5 in release)\n";
+  if constexpr (kIsReleaseBuild) {
+    EXPECT_LT(total_seconds, 5.0);
+  }
 }
 
 // The normal stress across the interface of the extension is continuous (the pressure jumps by 2 (ratio - 1)), and no
@@ -1308,7 +1310,9 @@ TEST(AnalyticScenes, SyrupAtRest_StaysAtRestIn20Steps) {
   std::cout << "  largest speed over 20 steps " << measurement->largest_speed << " m/s (limit 1e-9)\n";
   EXPECT_TRUE(measurement->is_finite);
   EXPECT_LT(measurement->largest_speed, 1e-9);
-  EXPECT_LT(measurement->cost.seconds, 5.0);
+  if constexpr (kIsReleaseBuild) {
+    EXPECT_LT(measurement->cost.seconds, 5.0);
+  }
 }
 
 // The same column on the grid with a size change at z 0.1 m (SceneLayout::kSizeChange: cells of 0.0125 m below, 0.025 m
