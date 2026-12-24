@@ -401,7 +401,7 @@ inline constexpr std::size_t kSettlingSphereEntry = 1;
 // The mixed cells (decision 46): the cylinder's cells in the bottom and top layers also touch the domain box's closed
 //   end, and their fitted solid point is the cylinder's (the domain box has slip length +infinity); cells at the
 //   square's corners hold only the two fixed boxes, on the cell planes (0.1 m with w 0.005 m lies on them within
-//   kSolidPlaneTolerance, Task 14a's case).
+//   kSolidPlaneTolerance, the plane-rule case).
 struct RotatingCylinderSettings {
   double cell_width = 0.005;  // m.
   double inner_radius = 0.05;  // m, R1: the cylinder's radius.
