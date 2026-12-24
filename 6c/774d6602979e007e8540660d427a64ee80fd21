@@ -1,0 +1,19 @@
+tests/viscosity/driven_solid.test.cc
+  s_3c9d154010e85d::t_66ab085b533785 27,29,261-286,446-454,469-474
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6c774d6602979e007e8540660d427a64ee80fd21",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
