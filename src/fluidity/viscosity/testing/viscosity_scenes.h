@@ -84,6 +84,12 @@ enum class SceneLayout : std::uint8_t {
   kSizeChange,
 };
 
+// What closes the top of a shear channel.
+enum class ShearPlateKind : std::uint8_t {
+  kFlatSolid,  // A contact::FlatSolid at the domain top, z 1 m.
+  kDrivenBox,  // A contact::Box from `ShearChannelSettings::plate_bottom_height` up past the domain top.
+};
+
 // A channel of liquid between a fixed base and a driven plate, sheared along X.
 //
 // Grid: kSameSize 2 x 2 x n cells of 1/n m over [0, 2/n]^2 x [0, 1]; kSizeChange the cells of SceneLayout over
@@ -95,6 +101,11 @@ enum class SceneLayout : std::uint8_t {
 //   `top_speed`, slip length `plate_slip_length`. With `ends_stick` true the numbering is that of the member comment:
 //   the domain box closes only its x sides at slip length 0, solids 3 and 4 close the y sides, and the plate is
 //   solid 5.
+// With `plate` kDrivenBox the plate is a contact::Box in place of the FlatSolid: it fills z from
+//   `plate_bottom_height` to 0.25 m above the domain top and runs past the domain in x and y, so its bottom lies
+//   off the cell planes when `plate_bottom_height` is not a multiple of the cell width. The liquid then ends 0.125 m
+//   inside the plate, so no cell that holds liquid has its surface in it, and the cells above are air.
+// Each of `*fixed_boxes` is one more fixed solid after the plate, slip length 0.
 // The X faces at both x ends, which the domain box closes, are given at `profile` evaluated at the face's centre height
 //   (the velocity before pressure and the geometry's solid normal velocity). Every other velocity is 0.
 struct ShearChannelSettings {
@@ -114,6 +125,12 @@ struct ShearChannelSettings {
   // Cells of 1/n m along x; 0 keeps the default across count (2, or 4 for kSizeChange). Even for kSizeChange. A longer
   // channel has cells far from both x ends.
   int x_cell_count = 0;
+  ShearPlateKind plate = ShearPlateKind::kFlatSolid;
+  double plate_bottom_height = 1.0;  // m, the bottom of the plate when `plate` is kDrivenBox; below the domain top.
+  // Null, or the fixed boxes of slip length 0 in the liquid, read at the build only. They follow the plate in the
+  // solids (solid ids follow the plate's), for a scene that needs a solid off the cell planes. The liquid fills the
+  // grid, so a box must leave no pocket that is closed on every side and has a given face (none is given here).
+  const std::vector<contact::Box>* fixed_boxes = nullptr;
 };
 
 // A box of liquid stretched in X and Z.

@@ -49,6 +49,8 @@ constexpr contact::SolidMotion kNoMotion = {};
 
 constexpr double kInfinity = std::numeric_limits<double>::infinity();
 constexpr double kBaseThickness = 0.25;  // m, the shear channel's base box.
+// m, how far inside a driven plate box the shear channel's liquid ends: past the cells that the plate crosses.
+constexpr double kDrivenPlateLiquidDepth = 0.125;
 constexpr double kWholeCellTolerance = 1e-9;  // Cell widths: how far a length may be from a whole number of cells.
 
 using SceneResult = std::expected<std::unique_ptr<ViscousScene>, pressure::PressureFailure>;
@@ -1316,7 +1318,9 @@ SceneResult BuildDraggedLayerScene(const DraggedLayerSettings& settings) {
 SceneResult BuildViscousScene(const ShearChannelSettings& settings) {
   const bool is_valid =
       settings.n >= 2 && IsSizeChangeAllowed(settings.layout, settings.n) && settings.ratio > 0.0 && settings.dt > 0.0;
-  if (!is_valid || settings.x_cell_count < 0) {
+  const bool is_plate_valid = settings.plate == ShearPlateKind::kFlatSolid
+      || (settings.plate_bottom_height > 0.0 && settings.plate_bottom_height < 1.0);
+  if (!is_valid || !is_plate_valid || settings.x_cell_count < 0) {
     return BuildBadInput();
   }
   const double small_width = 1.0 / settings.n;
@@ -1369,7 +1373,18 @@ SceneResult BuildViscousScene(const ShearChannelSettings& settings) {
       .normal_out_of_solid = {.x = 0.0, .y = 0.0, .z = -1.0},
   };
   const contact::SolidMotion plate_motion = {.linear_velocity = {.x = settings.top_speed, .y = 0.0, .z = 0.0}};
-  contact::Solid plate_solid = contact::ToSolid(plate, plate_motion, plate_id);
+  // The driven box's top is `kBaseThickness` above the domain top; it runs past the domain in x and y.
+  const double plate_box_top = high_corner.z + kBaseThickness;
+  const double plate_box_centre_z = 0.5 * (settings.plate_bottom_height + plate_box_top);
+  const double plate_box_half_height = 0.5 * (plate_box_top - settings.plate_bottom_height);
+  const contact::Box plate_box = {
+      .center = {.x = 0.5 * high_corner.x, .y = 0.5 * high_corner.y, .z = plate_box_centre_z},
+      .axes = kIdentity,
+      .half_size = {.x = high_corner.x, .y = high_corner.y, .z = plate_box_half_height},
+  };
+  contact::Solid plate_solid = settings.plate == ShearPlateKind::kDrivenBox
+      ? contact::ToSolid(plate_box, plate_motion, plate_id)
+      : contact::ToSolid(plate, plate_motion, plate_id);
   plate_solid.reports_reaction = true;
   std::vector<contact::Solid> solids = {
       BuildDomainSolid(high_corner, sides_closed),
@@ -1384,6 +1399,12 @@ SceneResult BuildViscousScene(const ShearChannelSettings& settings) {
   }
   solids.push_back(plate_solid);
   solid_slip_length.push_back(settings.plate_slip_length);
+  if (settings.fixed_boxes != nullptr) {
+    for (const contact::Box& fixed_box : *settings.fixed_boxes) {
+      solids.push_back(contact::ToSolid(fixed_box, kNoMotion, static_cast<std::uint32_t>(solids.size() + 1)));
+      solid_slip_length.push_back(0.0);
+    }
+  }
 
   const ShearEnds ends = {
       .profile = &settings.profile,
@@ -1391,14 +1412,18 @@ SceneResult BuildViscousScene(const ShearChannelSettings& settings) {
       .high_end_x = high_corner.x,
       .tolerance = 0.5 * small_width,
   };
+  // Under a driven box the liquid ends `kDrivenPlateLiquidDepth` inside the plate, so no cell that holds liquid has
+  // its surface in it, and the cells above are air. Under a flat solid the liquid fills the grid.
+  const bool has_plate_box = settings.plate == ShearPlateKind::kDrivenBox;
+  const double liquid_top_height = settings.plate_bottom_height + kDrivenPlateLiquidDepth;
   const double viscosity_above = settings.ratio;
   SceneParts parts = {
       .test_grid = std::move(*test_grid),
       .solids = std::move(solids),
       .solid_slip_length = std::move(solid_slip_length),
       .free_solids = {},
-      .distance_to_surface = ComputeDistanceInsideLiquid,
-      .surface_context = nullptr,
+      .distance_to_surface = has_plate_box ? ComputeDistanceBelowHeight : ComputeDistanceInsideLiquid,
+      .surface_context = has_plate_box ? &liquid_top_height : nullptr,
       .given_velocity = ComputeShearEndVelocity,
       .given_velocity_context = &ends,
       .density = 1000.0,

@@ -225,6 +225,59 @@ TEST(BuildViscousScene, ShearChannel_SolidsAndSlipLengthsInOrder) {
   }
 }
 
+// The driven plate box and the fixed boxes of the shear channel: the plate is a box that moves +x from its bottom
+// plane, which is off the cell planes (0.53 m with cells of 0.125 m), past the domain top; each fixed box follows it in
+// the solids with slip length 0; a bottom that is not below the domain top does not build.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+TEST(BuildViscousScene, ShearChannelWithDrivenBox_PlateIsABoxFromItsBottom) {
+  const contact::Box fixed_box = {
+      .center = {.x = 0.125, .y = 0.125, .z = 0.25},
+      .axes = {.xx = 1.0, .xy = 0.0, .xz = 0.0, .yx = 0.0, .yy = 1.0, .yz = 0.0, .zx = 0.0, .zy = 0.0, .zz = 1.0},
+      .half_size = {.x = 0.0625, .y = 0.0625, .z = 0.0625},
+  };
+  const std::vector<contact::Box> fixed_boxes = {fixed_box};
+  const ShearChannelSettings settings = {
+      .n = 8,
+      .top_speed = 0.3,
+      .plate = ShearPlateKind::kDrivenBox,
+      .plate_bottom_height = 0.53,
+      .fixed_boxes = &fixed_boxes,
+  };
+  const std::unique_ptr<ViscousScene> scene = BuildOrFail(settings);
+  ASSERT_NE(scene, nullptr);
+  ASSERT_EQ(scene->solids.size(), 4U);
+  ASSERT_EQ(scene->solid_slip_length.size(), 4U);
+  EXPECT_EQ(scene->solids[2].shape, contact::SolidShape::kBox);
+  EXPECT_EQ(scene->solids[2].solid_id, 3U);
+  EXPECT_EQ(scene->solids[2].motion.linear_velocity.x, 0.3);
+  EXPECT_EQ(scene->solids[3].shape, contact::SolidShape::kBox);
+  EXPECT_EQ(scene->solids[3].solid_id, 4U);
+  EXPECT_EQ(scene->solids[3].motion.linear_velocity.x, 0.0);
+  EXPECT_EQ(scene->solid_slip_length[3], 0.0);
+  // The plate's bottom lies at z 0.53 over the whole channel and past its x ends, y sides and top.
+  const auto compute_plate_distance = [&scene](Vec3 position) {
+    return contact::ComputeDistanceToSolid(scene->solids[2], scene->solids[2].pose_at_step_start, position).distance;
+  };
+  EXPECT_NEAR(compute_plate_distance({.x = 0.125, .y = 0.125, .z = 0.5}), 0.03, 1e-12);
+  EXPECT_NEAR(compute_plate_distance({.x = -0.1, .y = 0.3, .z = 0.5}), 0.03, 1e-12);
+  EXPECT_NEAR(compute_plate_distance({.x = 0.125, .y = 0.125, .z = 0.6}), -0.07, 1e-12);
+  EXPECT_LT(compute_plate_distance({.x = 0.125, .y = 0.125, .z = 1.2}), 0.0);
+  // A bottom that is not below the domain top, or not above the base, has no scene.
+  for (const double plate_bottom_height : {1.0, 1.5, 0.0, -0.5}) {
+    EXPECT_FALSE(
+        BuildViscousScene(
+            ShearChannelSettings{
+                .n = 8,
+                .plate = ShearPlateKind::kDrivenBox,
+                .plate_bottom_height = plate_bottom_height,
+            }
+        )
+            .has_value()
+    ) << "plate_bottom_height "
+      << plate_bottom_height;
+  }
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 void CheckNoSolidTouchesLiquid(SceneLayout layout) {
   const std::unique_ptr<ViscousScene> scene =
