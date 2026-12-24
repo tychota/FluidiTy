@@ -106,6 +106,7 @@ std::vector<std::uint64_t> BuildArrayBytes(const ViscosityArrays& arrays) {
       ComputeBufferByteCount(arrays.material_face_vectors),
       ComputeBufferByteCount(arrays.material_face_words),
       ComputeBufferByteCount(arrays.material_face_velocity_before_pressure),
+      ComputeBufferByteCount(arrays.material_face_blocking_index),
       ComputeBufferByteCount(arrays.free_solid_vectors),
       free_solid_block_bytes,
       ComputeBufferByteCount(arrays.free_solid_motion_before_pressure),

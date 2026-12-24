@@ -227,6 +227,7 @@ void ApplyRecordsToBuffers(const RatePointInputs& inputs, ViscosityArrays& array
         .second_word = std::bit_cast<std::uint64_t>(face.face_mass),
     };
     arrays.material_face_velocity_before_pressure.data()[index] = face.velocity_before_pressure;
+    arrays.material_face_blocking_index.data()[index] = face.blocking_face_index;
   }
   for (std::size_t index = 0; index < inputs.free_solids.size(); ++index) {
     const FreeSolidForViscousSolve& solid = inputs.free_solids[index];

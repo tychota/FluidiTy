@@ -79,18 +79,17 @@ inline constexpr int kFirstBlobKeptDirectionVector = 6;
 inline constexpr int kFirstBlobKeptResponseVector = kFirstBlobKeptDirectionVector + kKeptDirectionCount;
 static_assert(kFirstBlobKeptResponseVector + kKeptDirectionCount == kSealedGasBlobVectors);
 
-// Doubles of one material face: 12 vectors (A26).
-inline constexpr int kMaterialFaceVectors = 12;
+// Doubles of one material face: 6 vectors (A26).
+inline constexpr int kMaterialFaceVectors = 6;
 
-// Doubles of one free solid's vectors: 12 vectors of 6 (A27).
-inline constexpr int kFreeSolidVectors = 12 * 6;
+// Doubles of one free solid's vectors: 5 vectors of 6 (A27).
+inline constexpr int kFreeSolidVectors = 5 * 6;
 
 // Where the inner velocity solve keeps its vectors among the kMaterialFaceVectors of ViscosityArrays::
-// material_face_vectors, one value for each material face, and among the 12 of free_solid_vectors, six for each free
-// solid. The others are for the joint solve. A free solid's diagonal is its 6 x 6 factor, in free_solid_factors. The
-// vectors that no CPU code names (material face vectors 6 to 11 and free solid vectors 5 to 11) are kept as room for
-// the GPU form of the joint solve, so that it needs no second layout, and the estimate counts them. The CPU form pays
-// 6 doubles for each possible near face and 42 for each possible free solid for them.
+// material_face_vectors, one value for each material face, and among the 5 of free_solid_vectors, six for each free
+// solid; the last of each is the joint solve's base momentum, which the CPU and the GPU forms share. A free solid's
+// diagonal is its 6 x 6 factor, in free_solid_factors. The GPU form of the joint solve needs no vector beyond these
+// (the vectors it left unused were dropped).
 inline constexpr int kMaterialDiagonalVector = 0;  // Face mass plus the squared stored coefficients, kg.
 inline constexpr int kMaterialErrorVector = 1;
 inline constexpr int kMaterialScaledErrorVector = 2;
@@ -198,9 +197,12 @@ struct ViscosityArrays {
   // m/s along +axis, one per material face: face f at f. The velocity before pressure BuildRatePoints was given, which
   // ComputePowerLostToViscosity reads for an empty span.
   Buffer<double> material_face_velocity_before_pressure;
-  // 12 vectors, one after the other, of six values for each free solid (free_solid_count(), not the limit): value k
-  // (below 6) of vector v (below 12) of free solid s is at ((v x free_solid_count() + s) x 6) + k. So a vector is one
-  // run of the size that ComputeMomentumFromVelocityOnValues takes.
+  // One per material face: the index of the blocking face it points at (ViscousMaterialFace::blocking_face_index), or
+  // kNoBlockingFace. Written by BuildRatePoints with the words, on either processor.
+  Buffer<std::uint32_t> material_face_blocking_index;
+  // kFreeSolidVectors / 6 vectors, one after the other, of six values for each free solid (free_solid_count(), not the
+  // limit): value k (below 6) of vector v (below 5) of free solid s is at ((v x free_solid_count() + s) x 6) + k. So a
+  // vector is one run of the size that ComputeMomentumFromVelocityOnValues takes.
   Buffer<double> free_solid_vectors;
   // The arrays that the inner solve and pressure's pieces take as whole Buffers, one value for each material face (the
   // first material_face_count() values; the rest is room for the limit) or six for each free solid (the first 6 x

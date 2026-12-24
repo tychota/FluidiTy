@@ -294,7 +294,7 @@ TEST(SolveVelocity, OnGpuWithMomentumOfNaN_IsTheCpuFailureAtTheSmallestFace) {
   EXPECT_EQ(gpu.report.error().face_piece_index.value, cpu.report.error().face_piece_index.value);
 }
 
-// kVelocitySolveStackBytes is 512, measured with ptxas for sm_86, sm_89 and sm_120; this compares the constant with
+// kVelocitySolveStackBytes is 800, measured with ptxas for sm_86, sm_89 and sm_120; this compares the constant with
 // the compiler's own figure: the function keeps at most the constant.
 TEST(ReadVelocitySolveStackOnGpu, StackOfTheSolve_IsWithinTheConstant) {
   std::uint64_t largest_bytes = 0;

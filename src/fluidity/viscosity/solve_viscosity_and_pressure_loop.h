@@ -75,8 +75,9 @@ concept JointLaunches = InnerSolveLaunches<Launches>
          { launches.ReadControl(control) } -> std::same_as<std::expected<void, ViscosityFailure>>;
        };
 
-// The sealed gas blob buffers the pieces of pressure take. The GPU solve has no blob (the call that has one gets
-// kRunOnCallFailed), so each holds no value that a step reads; the pieces take them as the CPU solve gives them.
+// The sealed gas blob buffers the pieces of pressure take, one entry for each blob (none for a call without a blob):
+// the pieces take them as the CPU solve gives them, and the joint steps read and write the same arrays through
+// JointState.
 struct JointBlobBuffers {
   Buffer<double>& zero_pressure;
   Buffer<double>& pressure;
@@ -195,11 +196,22 @@ class Runner {
         !scaled.has_value()) {
       return scaled;
     }
+    // The scale of blocking face k is its face mass over the diagonal of the near face that points at it, kept in the
+    // buffers' blocking_material_push, which the first momentum overwrites. A call with no blocking face gives no
+    // scale.
+    const bool has_blocking_faces = run_.equations.blocking_material_face_count > 0;
+    if (has_blocking_faces) {
+      if (const std::expected<void, ViscosityFailure> blocking_scaled =
+              Launch(JointStage::kBlockingScale, no_args, run_.state.inner.material_face_count);
+          !blocking_scaled.has_value()) {
+        return blocking_scaled;
+      }
+    }
     return Check(
         pressure::ComputeOwnWeight(
             run_.equations,
             &arrays.scaled_error,
-            nullptr,
+            has_blocking_faces ? &arrays.blocking_material_push : nullptr,
             arrays.pressure_diagonal,
             run_.blobs.diagonal
         )
@@ -229,11 +241,27 @@ class Runner {
       return pushed;
     }
     const JointStageArgs no_args;
-    return Launch(JointStage::kBaseMomentum, no_args, counts_.face_places);
+    if (const std::expected<void, ViscosityFailure> faces_based =
+            Launch(JointStage::kBaseMomentum, no_args, counts_.face_places);
+        !faces_based.has_value()) {
+      return faces_based;
+    }
+    if (const std::expected<void, ViscosityFailure> materials_based =
+            Launch(JointStage::kMaterialBase, no_args, run_.state.inner.material_face_count);
+        !materials_based.has_value()) {
+      return materials_based;
+    }
+    const std::uint32_t solid_count = run_.state.inner.free_solid_count;
+    if (const std::expected<void, ViscosityFailure> partials_found =
+            Launch(JointStage::kSolidBasePartials, no_args, counts_.blocks * solid_count);
+        !partials_found.has_value()) {
+      return partials_found;
+    }
+    return Launch(JointStage::kSolidBase, no_args, 6U * solid_count);
   }
 
-  // The velocities that pressure's pieces take as given: the buffers' arrays of the blocking faces and the free solids,
-  // which hold no value the call reads (it has none of either).
+  // The velocities that pressure's pieces take as given: the blocking faces' (the solved w of the near face that points
+  // at each) and the free solids' motion, both from the last inner solve.
   pressure::CoupledVelocities FindCoupledVelocities() {
     const ViscosityArrays& arrays = run_.buffers.arrays();
     return {
@@ -270,6 +298,18 @@ class Runner {
         !coupled.has_value()) {
       return coupled;
     }
+    JointStageArgs record_args;
+    record_args.is_base_included = momentum_of == MomentumOf::kCandidate ? 1U : 0U;
+    if (const std::expected<void, ViscosityFailure> materials_found =
+            Launch(JointStage::kMaterialMomentum, record_args, run_.state.inner.material_face_count);
+        !materials_found.has_value()) {
+      return materials_found;
+    }
+    if (const std::expected<void, ViscosityFailure> solids_found =
+            Launch(JointStage::kSolidMomentum, record_args, 6U * run_.state.inner.free_solid_count);
+        !solids_found.has_value()) {
+      return solids_found;
+    }
     if (momentum_of == MomentumOf::kDirection) {
       return {};
     }
@@ -292,6 +332,13 @@ class Runner {
         !enqueued.has_value()) {
       return enqueued;
     }
+    // The solved w of each near face that points at a blocking face is that face's velocity for pressure's pieces.
+    const JointStageArgs no_args;
+    if (const std::expected<void, ViscosityFailure> copied =
+            Launch(JointStage::kCopyBlockingVelocity, no_args, run_.state.inner.material_face_count);
+        !copied.has_value()) {
+      return copied;
+    }
     ++started_solve_count_;
     if (run_.on_inner_solve_finished != nullptr && *run_.on_inner_solve_finished) {
       InnerSolveControl control;
@@ -313,11 +360,20 @@ class Runner {
     ViscosityArrays& arrays = run_.buffers.arrays();
     grid::CellValues<double>& direction = arrays.kept_directions[kept_index];
     grid::CellValues<double>& response = arrays.kept_responses[kept_index];
-    const JointStageArgs no_args;
+    double* blob_direction = FindKeptBlobDirection(kept_index);
+    double* blob_response = FindKeptBlobResponse(kept_index);
     for (std::size_t previous = 0; previous < kept_index; ++previous) {
       JointStageArgs overlap_args;
       overlap_args.first = response.data();
       overlap_args.second = arrays.kept_responses[previous].data();
+      JointStageArgs overlap_blob_args;
+      overlap_blob_args.first_blob = blob_response;
+      overlap_blob_args.second_blob = FindKeptBlobResponse(previous);
+      JointStageArgs remove_blob_args;
+      remove_blob_args.first = FindKeptBlobResponse(previous);
+      remove_blob_args.second = FindKeptBlobDirection(previous);
+      remove_blob_args.output = blob_response;
+      remove_blob_args.output_second = blob_direction;
       JointStageArgs remove_args;
       remove_args.first = arrays.kept_responses[previous].data();
       remove_args.second = arrays.kept_directions[previous].data();
@@ -328,7 +384,7 @@ class Runner {
           !dotted.has_value()) {
         return dotted;
       }
-      if (const std::expected<void, ViscosityFailure> overlapped = Launch(JointStage::kOverlap, no_args, 1);
+      if (const std::expected<void, ViscosityFailure> overlapped = Launch(JointStage::kOverlap, overlap_blob_args, 1);
           !overlapped.has_value()) {
         return overlapped;
       }
@@ -337,7 +393,18 @@ class Runner {
           !removed.has_value()) {
         return removed;
       }
+      if (const std::expected<void, ViscosityFailure> blobs_removed =
+              Launch(JointStage::kRemoveBlobOverlap, remove_blob_args, run_.state.blob_count);
+          !blobs_removed.has_value()) {
+        return blobs_removed;
+      }
     }
+    JointStageArgs norm_blob_args;
+    norm_blob_args.first_blob = blob_response;
+    norm_blob_args.second_blob = blob_response;
+    JointStageArgs divide_blob_args;
+    divide_blob_args.output = blob_response;
+    divide_blob_args.output_second = blob_direction;
     JointStageArgs norm_args;
     norm_args.first = response.data();
     norm_args.second = response.data();
@@ -349,11 +416,16 @@ class Runner {
         !dotted.has_value()) {
       return dotted;
     }
-    if (const std::expected<void, ViscosityFailure> normed = Launch(JointStage::kNormOfResponse, no_args, 1);
+    if (const std::expected<void, ViscosityFailure> normed = Launch(JointStage::kNormOfResponse, norm_blob_args, 1);
         !normed.has_value()) {
       return normed;
     }
-    return Launch(JointStage::kDivideByNorm, divide_args, counts_.cell_places);
+    if (const std::expected<void, ViscosityFailure> divided =
+            Launch(JointStage::kDivideByNorm, divide_args, counts_.cell_places);
+        !divided.has_value()) {
+      return divided;
+    }
+    return Launch(JointStage::kDivideBlobsByNorm, divide_blob_args, run_.state.blob_count);
   }
 
   // Steps 6 and 7 of one outer iteration that was not accepted: the direction, its inner solve, its response, the
@@ -366,12 +438,22 @@ class Runner {
     const auto kept_index = static_cast<std::size_t>(kept_count);
     grid::CellValues<double>& direction = arrays.kept_directions[kept_index];
     grid::CellValues<double>& response = arrays.kept_responses[kept_index];
+    double* blob_direction = FindKeptBlobDirection(kept_index);
+    double* blob_response = FindKeptBlobResponse(kept_index);
     JointStageArgs direction_args;
     direction_args.output = direction.data();
+    direction_args.output_second = blob_direction;
+    JointStageArgs blob_direction_args;
+    blob_direction_args.output = blob_direction;
     if (const std::expected<void, ViscosityFailure> found =
             Launch(JointStage::kDirection, direction_args, counts_.cell_places);
         !found.has_value()) {
       return found;
+    }
+    if (const std::expected<void, ViscosityFailure> blobs_found =
+            Launch(JointStage::kBlobDirection, blob_direction_args, run_.state.blob_count);
+        !blobs_found.has_value()) {
+      return blobs_found;
     }
     if (const std::expected<void, ViscosityFailure> settled = Launch(JointStage::kSettle, direction_args, 1);
         !settled.has_value()) {
@@ -405,6 +487,13 @@ class Runner {
         !response_found.has_value()) {
       return response_found;
     }
+    JointStageArgs copy_response_args;
+    copy_response_args.output = blob_response;
+    if (const std::expected<void, ViscosityFailure> copied =
+            Launch(JointStage::kCopyBlobResponse, copy_response_args, run_.state.blob_count);
+        !copied.has_value()) {
+      return copied;
+    }
     if (const std::expected<void, ViscosityFailure> pair_made = ApplyOrthonormalPair(kept_index);
         !pair_made.has_value()) {
       return pair_made;
@@ -412,13 +501,15 @@ class Runner {
     JointStageArgs step_args;
     step_args.first = arrays.imbalance.data();
     step_args.second = response.data();
-    const JointStageArgs no_args;
+    JointStageArgs step_blob_args;
+    step_blob_args.first_blob = run_.state.blob_volume_error;
+    step_blob_args.second_blob = blob_response;
     if (const std::expected<void, ViscosityFailure> dotted =
             Launch(JointStage::kCellDotBlocks, step_args, counts_.blocks);
         !dotted.has_value()) {
       return dotted;
     }
-    if (const std::expected<void, ViscosityFailure> stepped = Launch(JointStage::kPressureStep, no_args, 1);
+    if (const std::expected<void, ViscosityFailure> stepped = Launch(JointStage::kPressureStep, step_blob_args, 1);
         !stepped.has_value()) {
       return stepped;
     }
@@ -426,6 +517,11 @@ class Runner {
             Launch(JointStage::kMovePressure, direction_args, counts_.cell_places);
         !moved.has_value()) {
       return moved;
+    }
+    if (const std::expected<void, ViscosityFailure> blobs_moved =
+            Launch(JointStage::kMoveBlobPressure, blob_direction_args, run_.state.blob_count);
+        !blobs_moved.has_value()) {
+      return blobs_moved;
     }
     if (const std::expected<void, ViscosityFailure> settled = Launch(JointStage::kSettle, direction_args, 1);
         !settled.has_value()) {
@@ -521,6 +617,18 @@ class Runner {
   }
 
  private:
+  // The blob entries of kept direction `kept_index` and of kept response `kept_index`.
+  double* FindKeptBlobDirection(std::size_t kept_index) {
+    return run_.buffers.arrays()
+        .sealed_gas_blob_vectors[static_cast<std::size_t>(kFirstBlobKeptDirectionVector) + kept_index]
+        .data();
+  }
+  double* FindKeptBlobResponse(std::size_t kept_index) {
+    return run_.buffers.arrays()
+        .sealed_gas_blob_vectors[static_cast<std::size_t>(kFirstBlobKeptResponseVector) + kept_index]
+        .data();
+  }
+
   // The failure of a launch that did not start (the status), with the record's preferred; none for kDone.
   std::expected<void, ViscosityFailure> CheckStatus(RunOnCallStatus status) {
     if (status == RunOnCallStatus::kDone) {
@@ -542,8 +650,7 @@ class Runner {
 // check with the solve counts of the record, or the failure.
 //
 // Requires: BuildRatePoints succeeded for the call's inputs and the checks of the joint solve passed (the arrays are
-//   bound to one grid and all on the processor the launcher runs on); the call has no sealed gas blob, no blocking
-//   material face, no free solid push, no near material face and no free solid.
+//   bound to one grid and all on the processor the launcher runs on) and the one-source checks of the near faces.
 // Fails: the failure of the first launch that did not start, of a piece of pressure, of the inner solve (as
 //   SolveVelocity), kCancelled when the flag is set before an inner solve, kPressureSolveDidNotConverge, and the
 //   failures of the check of the flow imbalance; a failure the processor found before the caller's wins. Every array

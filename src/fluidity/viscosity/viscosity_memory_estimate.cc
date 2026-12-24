@@ -144,6 +144,11 @@ std::vector<MemoryEstimateEntry> BuildViscosityMemoryEstimate(const ViscosityBuf
       BuildEntry("viscosity: material face words", settings.max_material_faces, kElementBytes<MaterialFaceWords>),
       BuildEntry("viscosity: material face velocities before pressure", settings.max_material_faces, kDoubleBytes),
       BuildEntry(
+          "viscosity: material face blocking indices",
+          settings.max_material_faces,
+          kElementBytes<std::uint32_t>
+      ),
+      BuildEntry(
           "viscosity: free solid vectors",
           std::uint64_t{settings.max_free_solids} * kFreeSolidVectors,
           kDoubleBytes

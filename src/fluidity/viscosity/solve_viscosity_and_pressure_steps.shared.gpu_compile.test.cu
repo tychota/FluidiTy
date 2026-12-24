@@ -24,7 +24,7 @@ __global__ void ComputeWithEverySharedJointStep(const JointState state, const Jo
       FindJointFailureOfKey(state, args.output, ToViscosityFailureKey(kPassJointDirection, 0, 0, 2));
   output[1] = static_cast<double>(failure.error) + failure.magnitude + static_cast<double>(failure.cell_index.value);
   std::uint64_t key_sum = 0;
-  for (std::uint32_t stage = 0; stage <= static_cast<std::uint32_t>(JointStage::kMovePressure); ++stage) {
+  for (std::uint32_t stage = 0; stage <= static_cast<std::uint32_t>(JointStage::kMoveBlobPressure); ++stage) {
     key_sum += ApplyJointStageAt(state, static_cast<JointStage>(stage), args, 0);
   }
   output[2] = static_cast<double>(key_sum);

@@ -16,7 +16,8 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container) gives the GPU function of
 //   viscosity/velocity_solve_gpu.cu a stack frame for each thread. kVelocitySolveStackBytes is its size. The value
-//   below, 512, is measured with ptxas for sm_86, sm_89 and sm_120 (no spills): the one-thread steps sum the block
+//   below, 800, is measured with ptxas for sm_86, sm_89 and sm_120 (no spills; the check of the near face and free
+//   solid steps of the inner solve gave RunInnerSolveStage 800, up from 512): the one-thread steps sum the block
 //   partials with math::TreeSumOf, which keeps 64 doubles (512 bytes) on the stack. viscosity/viscosity_stack_gpu.h
 //   takes the largest of the constants of the module's GPU files for the stack it reserves once at setup.
 //
@@ -36,9 +37,9 @@
 
 namespace fluidity::viscosity {
 
-// The local bytes per thread of the GPU function of the inner solve: 512, measured with ptxas for sm_86, sm_89 and
+// The local bytes per thread of the GPU function of the inner solve: 800, measured with ptxas for sm_86, sm_89 and
 // sm_120; the GPU test pins the number. Bytes.
-inline constexpr std::uint64_t kVelocitySolveStackBytes = 512;
+inline constexpr std::uint64_t kVelocitySolveStackBytes = 800;
 
 // Raises *largest_bytes to the local memory per thread that the GPU function of the inner solve keeps, as the compiler
 // sized it (cudaFuncGetAttributes, localSizeBytes).

@@ -478,13 +478,6 @@ double ComputeCellDot(const double* first, const double* second, std::uint32_t b
   return math::TreeSumOf(block_count, partial_of_block);
 }
 
-// The dot product of two blob vectors: math::TreeSumOf over the blobs in index order (pressure design step 20).
-double ComputeBlobDot(const double* first, const double* second, std::uint32_t blob_count) {
-  return math::TreeSumOf(blob_count, [first, second](std::size_t blob) {
-    return first[blob] * second[blob];
-  });
-}
-
 // The dot product of two vectors of the joint unknowns (the cells and the blobs): the cell part, then the blob part,
 // added once in that order (design 06 step 11). A call without a blob gives the cell part alone, so its bytes are those
 // of the cell dot.
@@ -1484,6 +1477,32 @@ JointState BuildJointState(
   state.pressure_diagonal = arrays.pressure_diagonal.data();
   state.pressure_candidate = arrays.pressure_candidate.data();
   state.cell_place_count = arrays.cell_viscosity.block_count() * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
+  state.blob_count = equations.sealed_gas_blob_count;
+  if (state.blob_count != 0) {
+    std::vector<Buffer<double>>& blob_vectors = arrays.sealed_gas_blob_vectors;
+    state.blob_pressure = blob_vectors[kBlobPressureVector].data();
+    state.blob_volume_error = blob_vectors[kBlobVolumeErrorVector].data();
+    state.blob_direction = blob_vectors[kBlobDirectionVector].data();
+    state.blob_response = blob_vectors[kBlobResponseVector].data();
+    state.blob_diagonal = blob_vectors[kBlobDiagonalVector].data();
+  }
+  state.blocking_material_push = arrays.blocking_material_push.data();
+  state.blocking_material_velocity = arrays.blocking_material_velocity.data();
+  const std::size_t near_face_count = buffers.material_face_count();
+  if (near_face_count != 0) {
+    state.material_blocking_index = arrays.material_face_blocking_index.data();
+    state.material_velocity_before_pressure = arrays.material_face_velocity_before_pressure.data();
+    state.material_base_momentum = FindMaterialFaceVector(arrays, kMaterialBaseMomentumVector, near_face_count);
+    state.material_momentum = arrays.material_face_momentum.data();
+    state.material_velocity = arrays.material_face_velocity.data();
+  }
+  const std::size_t free_solid_count = buffers.free_solid_count();
+  if (free_solid_count != 0) {
+    state.motion_before_pressure = arrays.free_solid_motion_before_pressure.data();
+    state.solid_base_momentum = FindFreeSolidVector(arrays, kFreeSolidBaseMomentumVector, free_solid_count);
+    state.solid_push = arrays.free_solid_push.data();
+    state.solid_momentum = arrays.free_solid_momentum.data();
+  }
   return state;
 }
 

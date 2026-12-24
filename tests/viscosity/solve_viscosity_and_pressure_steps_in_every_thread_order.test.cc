@@ -25,8 +25,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <iostream>
 #include <limits>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,6 +46,7 @@
 #include "fluidity/viscosity/velocity_solve_device_steps.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscosity_status_record.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -141,6 +144,9 @@ struct CallResult {
   std::expected<ViscosityResult, ViscosityFailure> result = std::unexpected(ViscosityFailure{});
   std::vector<std::uint64_t> pressure_words;
   std::vector<std::uint64_t> velocity_words;
+  // The coupling outputs: the blob pressures, the blocking faces' velocities, the near faces' w, the free solids'
+  // motion, and the viscous push on each solid.
+  std::vector<std::uint64_t> coupling_words;
   std::uint64_t step_try = 0;
   std::vector<std::string> callbacks;
 };
@@ -166,6 +172,29 @@ CallResult BuildCallResult(JointRun& run, std::expected<ViscosityResult, Viscosi
     call.velocity_words.push_back(std::bit_cast<std::uint64_t>(outputs.velocity_after_pressure->data()[place]));
   }
   call.step_try = outputs.step_try;
+  const auto add_words = [&call](std::span<const double> values) {
+    for (const double value : values) {
+      call.coupling_words.push_back(std::bit_cast<std::uint64_t>(value));
+    }
+  };
+  add_words(outputs.sealed_gas_pressure);
+  add_words(outputs.blocking_material_velocity_after_pressure);
+  add_words(run.solved->extra.material_face_velocity_after_solve);
+  add_words(run.solved->extra.free_solid_motion);
+  if (call.result.has_value()) {
+    for (const ViscousPushOnSolid& push : call.result->viscous_push_on_solids) {
+      add_words(
+          std::array<double, 6>{
+              push.push.x,
+              push.push.y,
+              push.push.z,
+              push.turning_push.x,
+              push.turning_push.y,
+              push.turning_push.z,
+          }
+      );
+    }
+  }
   return call;
 }
 
@@ -191,7 +220,6 @@ struct Callbacks {
 
 CallResult SolveOnCpu(JointRun& run, const ViscositySettings& settings, Cancel cancel) {
   const Callbacks callbacks(cancel);
-  const ViscousCouplingArrays no_coupling;
   CallResult call = BuildCallResult(
       run,
       SolveViscosityAndPressureReportingSolves(
@@ -200,7 +228,7 @@ CallResult SolveOnCpu(JointRun& run, const ViscositySettings& settings, Cancel c
           &callbacks.cancel_requested,
           run.fixture->buffers(),
           run.solved->arrays,
-          no_coupling,
+          run.solved->extra,
           callbacks.starting,
           callbacks.finished
       )
@@ -242,7 +270,6 @@ ReplayCall SolveOnReplay(
         return ApplyJointSolveLoop(launches, joint_run);
       },
   };
-  const ViscousCouplingArrays no_coupling;
   replayed.call = BuildCallResult(
       run,
       SolveViscosityAndPressureThroughLoop(
@@ -251,7 +278,7 @@ ReplayCall SolveOnReplay(
           &callbacks.cancel_requested,
           run.fixture->buffers(),
           run.solved->arrays,
-          no_coupling,
+          run.solved->extra,
           mode == CallbackMode::kLogged ? callbacks.starting : no_starting,
           mode == CallbackMode::kLogged ? callbacks.finished : no_finished,
           replay
@@ -289,6 +316,7 @@ void CheckSameCall(const CallResult& replay, const CallResult& cpu, const std::s
   }
   EXPECT_EQ(replay.pressure_words, cpu.pressure_words) << what;
   EXPECT_EQ(replay.velocity_words, cpu.velocity_words) << what;
+  EXPECT_EQ(replay.coupling_words, cpu.coupling_words) << what;
   const ViscosityResult& replay_result = *replay.result;
   const ViscosityResult& cpu_result = *cpu.result;
   EXPECT_EQ(replay_result.pressure_iteration_count, cpu_result.pressure_iteration_count) << what;
@@ -359,6 +387,78 @@ TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, InnerSolveWithOneIteratio
         ToLaunchMessage(launch)
     );
   }
+}
+
+// A scene with coupling terms, as the coupled joint tests build it.
+template <typename Settings>
+std::unique_ptr<JointRun> BuildCoupledRun(const Settings& settings) {
+  auto run = std::make_unique<JointRun>();
+  run->fixture = BuildRatePointFixture(settings);
+  if (run->fixture == nullptr) {
+    ADD_FAILURE() << "the scene did not build";
+    return nullptr;
+  }
+  run->solved = testing::BuildHeldSolvedArrays(*run->fixture);
+  if (run->solved == nullptr) {
+    ADD_FAILURE() << "the solved arrays did not build";
+    return nullptr;
+  }
+  return run;
+}
+
+// The replay of the accepted solve of `run` in every launch order is the CPU call to the bit, with the callbacks and
+// the outputs of every coupling term.
+void CheckCoupledSceneMatchesTheCpu(JointRun& run, const ViscositySettings& settings) {
+  const CallResult cpu = SolveOnCpu(run, settings, kNoCancel);
+  ASSERT_TRUE(cpu.result.has_value());
+  EXPECT_FALSE(cpu.coupling_words.empty());
+  std::cout << "outer " << cpu.result->pressure_iteration_count << ", inner solves " << cpu.result->velocity_solve_count
+            << ", inner iterations " << cpu.result->velocity_iteration_count << "\n";
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    CheckSameCall(
+        SolveOnReplay(run, settings, kNoCancel, launch, CallbackMode::kLogged).call,
+        cpu,
+        ToLaunchMessage(launch)
+    );
+  }
+  // The production cadence on a coupled scene: one read of the record for each outer iteration.
+  for (const grid::ReplayLaunch launch : BuildLaunches()) {
+    const ReplayCall replayed = SolveOnReplay(run, settings, kNoCancel, launch, CallbackMode::kNone);
+    ASSERT_TRUE(replayed.call.result.has_value()) << ToLaunchMessage(launch);
+    EXPECT_EQ(replayed.call.coupling_words, cpu.coupling_words) << ToLaunchMessage(launch);
+    EXPECT_EQ(replayed.read_count, replayed.call.result->pressure_iteration_count + 1) << ToLaunchMessage(launch);
+  }
+}
+
+// The blob, the near face with its blocking face, and the free plate with its solid point coefficients.
+TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, CoupledTermsScene_MatchesTheCpuCall) {
+  const std::unique_ptr<JointRun> run = BuildCoupledRun(testing::CoupledTermsSceneSettings{});
+  ASSERT_NE(run, nullptr);
+  CheckCoupledSceneMatchesTheCpu(*run, ViscositySettings{});
+}
+
+// A sealed gas column, carried and heated: the blob entries of the dots, the direction and the move.
+TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, GasColumn_MatchesTheCpuCall) {
+  const std::unique_ptr<JointRun> run = BuildCoupledRun(
+      testing::GasColumnSettings{.viscosity = 0.1, .blob_pressure_above_atmosphere = 3.0, .heat_volume_rate = 2e-6}
+  );
+  ASSERT_NE(run, nullptr);
+  CheckCoupledSceneMatchesTheCpu(*run, ViscositySettings{});
+}
+
+// Near faces over blocking faces, a layer of springs under water.
+TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, SpringyLayer_MatchesTheCpuCall) {
+  const std::unique_ptr<JointRun> run = BuildCoupledRun(testing::SpringyLayerSettings{.viscosity = 1.0});
+  ASSERT_NE(run, nullptr);
+  CheckCoupledSceneMatchesTheCpu(*run, ViscositySettings{});
+}
+
+// A free box in the water over the layer: near faces, a free solid and its solid point coefficients.
+TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, SpringyLayerWithFreeBox_MatchesTheCpuCall) {
+  const std::unique_ptr<JointRun> run =
+      BuildCoupledRun(testing::SpringyLayerSettings{.cell_width = 0.025, .viscosity = 1.0, .has_free_box = true});
+  ASSERT_NE(run, nullptr);
+  CheckCoupledSceneMatchesTheCpu(*run, ViscositySettings{});
 }
 
 // The production cadence: no callbacks, so the loop's own reads are the only ones. An accepted solve reads the control
@@ -485,6 +585,78 @@ TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, MoveStepFailure_IsTheFirs
     // The cells that did not overflow were moved by the step; the others keep their pressure.
     EXPECT_EQ(pressure[0], 1.0 - 10.0);
     EXPECT_EQ(pressure[1], start_pressure[1]);
+  }
+}
+
+// The joint steps' passes come after every pass of the operator and of the inner solve, so a key of an inner step is
+// never read as a joint step's.
+static_assert(kPassJointDirection > kPassSolveTrueErrorSolid, "the joint passes follow the inner solve's");
+static_assert(kPassJointBlobMove > kPassJointMove && kPassJointBlobDirection > kPassJointMove, "blobs follow cells");
+
+// The failures of the blob steps, with the keys the steps offer and the failure FindJointFailureOfKey finds again, as
+// the CPU's ApplyDirection and ApplyPressureCorrection report a blob: no cell place, no face piece. Blob 1 has a
+// diagonal of 0 over a volume error that is not 0, blob 2 a volume error that is NaN; and a move that overflows at
+// blob 1.
+TEST(SolveViscosityAndPressureStepsInEveryThreadOrder, BlobStepFailures_AreFoundAgainFromTheSmallestKey) {
+  constexpr std::size_t kBlobs = 4;
+  constexpr double kHuge = 1.0e308;
+  const std::array<double, kBlobs> volume_error = {0.5, 0.25, std::numeric_limits<double>::quiet_NaN(), 0.0};
+  const std::array<double, kBlobs> diagonal = {2.0, 0.0, 4.0, 0.0};
+  for (const grid::LaunchOrder order : grid::kLaunchOrders) {
+    std::array<double, kBlobs> direction = {};
+    std::array<double, kBlobs> state_direction = {};
+    std::array<double, kBlobs> pressure = {1.0, 2.0, 3.0, 4.0};
+    const std::array<double, kBlobs> move_direction = {1.0, kHuge, 1.0, kHuge};
+    InnerSolveControl control;
+    control.pressure_step = 10.0;
+    JointState state;
+    state.inner.control = &control;
+    state.blob_count = kBlobs;
+    state.blob_volume_error = volume_error.data();
+    state.blob_diagonal = diagonal.data();
+    state.blob_direction = state_direction.data();
+    state.blob_pressure = pressure.data();
+    JointStageArgs args;
+    args.output = direction.data();
+    std::array<std::uint64_t, kBlobs> offered_keys = {};
+    const grid::ReplayLaunch launch = {.order = order, .thread_count = 0};
+    grid::ApplyEveryThreadOfLaunch(kBlobs, launch, [&](std::size_t item) {
+      offered_keys[item] = ApplyJointStageAt(state, JointStage::kBlobDirection, args, static_cast<std::uint32_t>(item));
+      control.status.failure_key = std::min(control.status.failure_key, offered_keys[item]);
+      return true;
+    });
+    ASSERT_NE(control.status.failure_key, kNoFailureKey);
+    const ViscosityFailure first =
+        FindJointFailureOfKey(state, direction.data(), control.status.failure_key, direction.data());
+    EXPECT_EQ(first.error, ViscosityError::kPressureSolveDidNotConverge);
+    EXPECT_EQ(first.cell_index.value, grid::kNoIndex);
+    EXPECT_EQ(first.face_piece_index.value, grid::kNoIndex);
+    EXPECT_EQ(first.magnitude, 0.25);
+    ASSERT_NE(offered_keys[2], kNoFailureKey);
+    const ViscosityFailure not_finite =
+        FindJointFailureOfKey(state, direction.data(), offered_keys[2], direction.data());
+    EXPECT_EQ(not_finite.error, ViscosityError::kNotFinite);
+    EXPECT_EQ(not_finite.cell_index.value, grid::kNoIndex);
+    EXPECT_TRUE(std::isnan(not_finite.magnitude));
+    EXPECT_EQ(direction[0], 0.25);
+    // The move: blobs 1 and 3 overflow, blob 1 is the failure, and a blob that does not overflow is moved.
+    control = InnerSolveControl{};
+    control.pressure_step = 10.0;
+    args.output = const_cast<double*>(move_direction.data());  // NOLINT(cppcoreguidelines-pro-type-const-cast)
+    std::array<std::uint64_t, kBlobs> move_keys = {};
+    grid::ApplyEveryThreadOfLaunch(kBlobs, launch, [&](std::size_t item) {
+      move_keys[item] = ApplyJointStageAt(state, JointStage::kMoveBlobPressure, args, static_cast<std::uint32_t>(item));
+      control.status.failure_key = std::min(control.status.failure_key, move_keys[item]);
+      return true;
+    });
+    EXPECT_EQ(control.status.failure_key, move_keys[1]);
+    const ViscosityFailure moved =
+        FindJointFailureOfKey(state, direction.data(), control.status.failure_key, move_direction.data());
+    EXPECT_EQ(moved.error, ViscosityError::kNotFinite);
+    EXPECT_EQ(moved.cell_index.value, grid::kNoIndex);
+    EXPECT_EQ(moved.magnitude, 2.0 - (10.0 * kHuge));
+    EXPECT_EQ(pressure[0], 1.0 - 10.0);
+    EXPECT_EQ(pressure[1], 2.0);
   }
 }
 
