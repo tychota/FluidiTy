@@ -14,7 +14,7 @@
 // Owns:    HeldAmounts, HeldBuffers, HeldBufferLimits, RatePointRoom, ComputeBufferLimitsOfRoom,
 //          FindCoefficientOfPoint, RatePointFixture, BuildHeldAmounts, BuildHeldBuffers, BuildRatePointFixture,
 //          ApplyRatePointsAndWorkArrays, HeldSolvedArrays, BuildHeldSolvedArrays, ApplyLiquidViscosity,
-//          BuildStepEquationInputs, ApplyStepStart, RunViscousSceneSteps
+//          ApplyTwoLiquids, BuildStepEquationInputs, ApplyStepStart, RunViscousSceneSteps
 // Uses:    CPU-only guard (base/cpu_only.h), ViscousScene and the settings structs
 //          (viscosity/testing/viscosity_scenes.h), RatePointInputs (viscosity/rate_points.h), EdgeShearInputs
 //          (viscosity/rate_point_steps.h), ViscosityBuffers (viscosity/viscosity_buffers.h), HeldFaceValues
@@ -247,6 +247,13 @@ std::unique_ptr<HeldSolvedArrays> BuildHeldSolvedArrays(const RatePointFixture& 
 // Gives the liquid of `fixture` the viscosity `viscosity` (Pa s): its one ingredient, and the scene's viscosity of
 // every cell that holds liquid. For the scenes of one liquid; BuildRatePointFixture gives 1 Pa s.
 void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity);
+
+// Gives `fixture` two liquids: ingredient 0 at 1 Pa s in the cells where the scene's viscosity is 1 Pa s, ingredient 1
+// at `upper_viscosity` in every other cell with liquid. The fixture holds one ingredient; this replaces its cell
+// amounts and its buffers by ones that hold two, with the room of its scene (its solids, near faces, free solids and
+// sealed gas blobs, and the default room of rate points). For the two-viscosity scenes, whose cell viscosity is 1 Pa s
+// below the change and the ratio above it. False when a piece does not build (the fixture is then unchanged).
+bool ApplyTwoLiquids(RatePointFixture& fixture, double upper_viscosity);
 
 // The equations' inputs of the held scene at the start of a step: the scene's own inputs with its blocking-material
 // faces, its sealed gas blobs (when it has them) and the motion of its free solids before pressure. The spans and the

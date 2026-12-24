@@ -5,20 +5,19 @@
 // test:
 //
 // 1. The scenes at the size of the CPU tests, each run on both processors: the two-viscosity shear channel, the
-// settling
-//    cube and the settling sphere. Each step's solved velocity must be within 1e-9 m/s + 1e-7 x the largest speed of
-//    the CPU's, its pressure within 1e-6 Pa + 1e-6 x the largest pressure, and the free solids' motion within the
-//    velocity bound, one value at a time (design 06 section 6); the counts of the first step are equal exactly, and the
-//    counts of every step are printed with the largest differences, since the two runs may part by the solve tolerance
-//    after the first step.
+//    settling cube and the settling sphere. Each step's solved velocity must be within 1e-9 m/s + 1e-7 x the largest
+//    speed of the CPU's, its pressure within 1e-6 Pa + 1e-6 x the largest pressure, and the free solids' motion within
+//    the velocity bound, one value at a time (design 06 section 6); the counts of the first step are equal exactly, and
+//    the counts of every step are printed with the largest differences, since the two runs may part by the solve
+//    tolerance after the first step.
 //
 // 2. The design sizes that the CPU tests do not reach, on the GPU alone, each against the bound of its design test:
-//    - CubeSettlingInSyrup_StokesLinearity and NearWallCorrectedStokes at cells of 2.5 mm in the box 0.12 x 0.12 x 0.2
-//    m
-//      (48 x 48 x 80 cells, the cube 8 cells across, 184,320 cells), steps of 5 ms, 80 steps (0.4 s), the speed the
-//      mean over steps 71 to 80: the speed ratio is 1 / 2 for a doubled viscosity and 2 for a doubled density excess
-//      (2 % and 3 %), and the speed of the first run lies in [0.7, 1.2] x 0.02405 m/s (Stokes with the shape factor
-//      1.08 and Faxen's correction 0.5529; a bound). The step of 5 ms keeps the inner bound 12 sqrt(1 + 24 N) at 141
+//    - CubeSettlingInSyrup_StokesLinearity and NearWallCorrectedStokes at cells of 2.5 mm in the box
+//      0.12 x 0.12 x 0.2 m (48 x 48 x 80 cells, the cube 8 cells across, 184,320 cells), steps of 5 ms, 80 steps
+//      (0.4 s), the speed the mean over steps 71 to 80: the speed ratio is 1 / 2 for a doubled viscosity (2 %) and,
+//      for the cube of the design's 4200 kg/m3, the ratio of the net weights with the discrete buoyancy, 2625 / 1225 =
+//      2.143 (3 %); the speed of the first run lies in [0.7, 1.2] x 0.02405 m/s (Stokes with the shape factor 1.08 and
+//      Faxen's correction 0.5529; a bound). The step of 5 ms keeps the inner bound 12 sqrt(1 + 24 N) at 141
 //      for 10 Pa s and at 199 for 20 Pa s, under the limit of 256.
 //    - SettlingSphere at the box of 0.2 m and cells of 4 mm (50^3 cells), steps of 2 ms, 40 steps: the drag, the mean
 //      over steps 20 to 40 of the pressure push less the push of the hydrostatic field plus the viscous push, equals
@@ -30,13 +29,14 @@
 //
 // The CPU forms of the sphere and of the cylinder are known open (docs/known-open-physics.md). The sphere's drag misses
 // by the discrete buoyancy: each cell pushes the sphere with the pressure of its centre over its piece of the surface,
-// an error of the first order in the cell width over the radius, so the hydrostatic push is 3.3 % low at 4 mm, and the
-// target of 2 % on the drag is 0.2 % on that push. The cylinder's solve does not converge: the fit accepts four
-// positions within 0.006 cell widths of one plane, where the cut faces' open centres sit just off the lattice, their
-// coefficients reach 825 / w, and the inner solve does not finish in 256 iterations. These two tests keep the design's
-// bounds, so the GPU run shows whether the design size and the GPU's iteration counts change the CPU's finding; a
-// failure of either is the CPU's known-open finding, not a fault of the GPU, unless the GPU's numbers part from the
-// CPU's at the size of the first kind of test.
+// an error of the first order in the cell width over the radius, so the hydrostatic push H is 3.3 % low at 4 mm, and
+// the target of 2 % on the drag is 0.2 % on that push. The drag the test forms is m g less H, so an H 3.3 % low makes
+// it about 33 % high, and the sphere, pushed by that larger net force, may pass U_Stokes. The cylinder's solve does not
+// converge: the fit accepts four positions within 0.006 cell widths of one plane, where the cut faces' open centres sit
+// just off the lattice, their coefficients reach 825 / w, and the inner solve does not finish in 256 iterations. These
+// two tests keep the design's bounds, so the GPU run shows whether the design size and the GPU's iteration counts
+// change the CPU's finding; a failure of either is the CPU's known-open finding, not a fault of the GPU, unless the
+// GPU's numbers part from the CPU's at the size of the first kind of test.
 
 #include <gtest/gtest.h>
 
@@ -52,6 +52,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "fluidity/base/axis.h"
@@ -68,6 +69,7 @@
 #include "fluidity/viscosity/testing/gpu_scene_run.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
 
@@ -83,6 +85,8 @@ using testing::RotatingCylinderSettings;
 using testing::SettlingSphereSettings;
 
 constexpr double kGravity = 9.81;  // m/s2, along -z.
+// The motion values of the one free solid of the design-size cube and sphere: V then Omega.
+constexpr auto kOneSolidMotionCount = static_cast<std::size_t>(kFreeSolidMotionValues);
 
 // The line is printed and written to the notes file.
 void WriteLineToNotes(const std::string& line) {
@@ -287,8 +291,9 @@ void CheckSceneOnGpuMatchesCpu(const BuildFixture& build_fixture, int step_count
   }
 }
 
-// The channel of two viscosities across a size change: n 16, the lower half 1 Pa s and the upper 10 Pa s, the plate at
-// 1 m/s, steps of 0.005 s, the profile of the height given at the x ends.
+// The channel of two viscosities across a size change: n 16, the lower half 1 Pa s and the upper 10 Pa s (two
+// ingredients, ApplyTwoLiquids, as the CPU tests give it), the plate at 1 m/s, steps of 0.005 s, the profile of the
+// height given at the x ends. Null when a piece does not build.
 std::unique_ptr<RatePointFixture> BuildTwoViscosityShear() {
   testing::ShearChannelSettings settings;
   settings.layout = testing::SceneLayout::kSizeChange;
@@ -299,7 +304,11 @@ std::unique_ptr<RatePointFixture> BuildTwoViscosityShear() {
   settings.profile = [](double height) {
     return height;
   };
-  return testing::BuildRatePointFixture(settings);
+  std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(settings);
+  if (fixture == nullptr || !testing::ApplyTwoLiquids(*fixture, settings.ratio)) {
+    return nullptr;
+  }
+  return fixture;
 }
 
 TEST(ViscosityScenesOnGpu, TwoViscosityShear_MatchesCpu) {
@@ -402,6 +411,10 @@ SettlingRun SolveDesignSettlingCube(double viscosity, double cube_density, const
       return settling;
     }
     ApplyStepCounts(*result, run->solve_seconds(), settling.counts);
+    EXPECT_EQ(run->free_solid_motion().size(), kOneSolidMotionCount) << name;
+    if (run->free_solid_motion().size() != kOneSolidMotionCount) {
+      return settling;
+    }
     downward_speed.push_back(-run->free_solid_motion()[2]);
   }
   PrintCounts(name, settling.counts, kDesignCubeStepCount);
@@ -419,20 +432,23 @@ const SettlingRun& FindBaseSettlingRun() {
 
 // A cube of side s = n w settling in a closed box of syrup: the speed is the net weight over the drag, and the drag is
 // proportional to the viscosity (Stokes linearity). The pressure under the cube is read at the centres of the cells
-// beside its faces, half a cell outside, so the buoyancy is (n + 1) / n x rho_liquid g s^3 (n = 8 here: 9 / 8), and the
-// speed is proportional to the density of the cube less that effective density of the liquid. The ratios of the speeds
-// are then
-//   speed(mu 20) / speed(mu 10)         = 1 / 2
-//   speed(heavier) / speed(2800 kg/m3)  = 2, with the heavier cube at 1575 + 2 x (2800 - 1575) = 4025 kg/m3,
-// within 2 % and 3 %. The steps of 5 ms keep the inner bound 12 sqrt(1 + 24 N), N = nu dt / w^2, at 141 for the 10 Pa s
-// of the base run and at 199 for the 20 Pa s run (nu = 20 / 1400 m2/s), under the limit of 256.
+// beside its faces, half a cell outside, so the buoyancy is (n + 1) / n x rho_liquid g s^3 (n = 8 here: 9 / 8, an
+// effective liquid density of 1575 kg/m3), and the speed is proportional to the density of the cube less that
+// effective density. The ratios of the speeds are then, with the design's cubes (as the CPU form of the test):
+//   speed(mu 20) / speed(mu 10)            = 1 / 2
+//   speed(4200 kg/m3) / speed(2800 kg/m3)  = (4200 - 1575) / (2800 - 1575) = 2625 / 1225 = 2.143,
+// within 2 % and 3 %. The design's ratio of 2 for the density excess doubled holds for the continuum buoyancy only. The
+// steps of 5 ms keep the inner bound 12 sqrt(1 + 24 N), N = nu dt / w^2, at 141 for the 10 Pa s of the base run and at
+// 199 for the 20 Pa s run (nu = 20 / 1400 m2/s), under the limit of 256.
 TEST(ViscosityScenesOnGpu, CubeSettlingInSyrup_StokesLinearityAtDesignSize) {
   const SettlingRun& base = FindBaseSettlingRun();
   const SettlingRun twice_viscous = SolveDesignSettlingCube(20.0, 2800.0, "design settling cube, mu 20, 2800 kg/m3");
+  constexpr double kHeavierDensity = 4200.0;  // kg/m3: the design's cube of the density excess doubled.
+  const SettlingRun heavier = SolveDesignSettlingCube(10.0, kHeavierDensity, "design settling cube, mu 10, 4200 kg/m3");
   const double cells_across = BuildDesignSettlingCubeSettings(10.0, 2800.0).cube.side / kDesignCubeCellWidth;
   const double effective_liquid_density = 1400.0 * (cells_across + 1.0) / cells_across;
-  const double heavier_density = effective_liquid_density + (2.0 * (2800.0 - effective_liquid_density));
-  const SettlingRun heavier = SolveDesignSettlingCube(10.0, heavier_density, "design settling cube, mu 10, heavier");
+  const double expected_density_ratio =
+      (kHeavierDensity - effective_liquid_density) / (2800.0 - effective_liquid_density);
   ASSERT_TRUE(base.is_ok);
   ASSERT_TRUE(twice_viscous.is_ok);
   ASSERT_TRUE(heavier.is_ok);
@@ -440,11 +456,12 @@ TEST(ViscosityScenesOnGpu, CubeSettlingInSyrup_StokesLinearityAtDesignSize) {
   const double density_ratio = heavier.speed / base.speed;
   std::ostringstream line;
   line << "design cube speeds " << base.speed << " " << twice_viscous.speed << " " << heavier.speed << " m/s; ratios "
-       << viscosity_ratio << " (expected 0.5) and " << density_ratio << " (expected 2) with the heavier cube at "
-       << heavier_density << " kg/m3";
+       << viscosity_ratio << " (expected 0.5) and " << density_ratio << " (expected " << expected_density_ratio
+       << ") with the heavier cube at " << kHeavierDensity << " kg/m3";
   WriteLineToNotes(line.str());
+  EXPECT_NEAR(expected_density_ratio, 2625.0 / 1225.0, 1e-12);
   EXPECT_NEAR(viscosity_ratio, 0.5, 0.02 * 0.5);
-  EXPECT_NEAR(density_ratio, 2.0, 0.03 * 2.0);
+  EXPECT_NEAR(density_ratio, expected_density_ratio, 0.03 * expected_density_ratio);
 }
 
 // The terminal speed of the cube at the design size lies in [0.7, 1.2] x 0.02405 m/s: 0.02405 m/s is Stokes' speed with
@@ -498,6 +515,7 @@ SphereStep ComputeSphereStep(
     step.pressure_force += cell_push.force_per_pressure.z * pressure_of_cell;
     step.hydrostatic_force += cell_push.force_per_pressure.z * hydrostatic_pressure;
   }
+  // The caller checked both sizes before the call.
   step.viscous_force = result.viscous_push_on_solids[testing::kSettlingSphereEntry].push.z / settings.dt;
   step.speed = free_solid_motion[2];
   return step;
@@ -523,8 +541,13 @@ SettlingSphereSettings BuildDesignSphereSettings() {
 // rho_liquid g (z_top - z) at the equation cells; the test sums both over the sphere's FreeSolidPush entries.
 //
 // The CPU form of this test, at the box of 0.08 m and cells of 5 mm, is known open (see the top of this file): its
-// drag misses by the discrete buoyancy, which is 3.3 % low at 4 mm cells, so a miss here of that size is the same
-// finding and not a fault of the GPU.
+// drag misses by the discrete buoyancy. The drag formed here is m g less H, the hydrostatic push through the cells'
+// pushes, and H was measured 3.3 % low at 4 mm cells (3.97304e-2 N against rho g V = 4.10920e-2 N, in the 0.08 m box):
+// m g - H = 4.5202e-2 - 3.97304e-2 = 5.4716e-3 N against the net weight 4.1092e-3 N, a drag about 33 % high. The
+// sphere is pushed by that larger net force, so its speed may pass U_Stokes too (1.33 x the box sides' 0.79 of U_Stokes
+// is about 1.05 U_Stokes), and at 4 mm the CPU's first step failed kVelocitySolveDidNotConverge (the fit's limit of
+// the known-open entry). A miss of about +33 % on the drag, a speed just above U_Stokes or that failure in the first
+// step is the CPU's finding, not a fault of the GPU.
 TEST(ViscosityScenesOnGpu, SettlingSphereAtDesignSize_BalancesNetWeightWithinStokesSpeed) {
   const SettlingSphereSettings settings = BuildDesignSphereSettings();
   const std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(settings);
@@ -540,6 +563,8 @@ TEST(ViscosityScenesOnGpu, SettlingSphereAtDesignSize_BalancesNetWeightWithinSto
     const std::expected<ViscosityResult, ViscosityFailure> result = run->SolveNextStep(viscosity_settings);
     ASSERT_TRUE(result.has_value()) << "step " << step + 1 << ": " << ToFailureMessage(result.error());
     ApplyStepCounts(*result, run->solve_seconds(), counts);
+    ASSERT_GT(result->viscous_push_on_solids.size(), testing::kSettlingSphereEntry);
+    ASSERT_EQ(run->free_solid_motion().size(), kOneSolidMotionCount);
     steps.push_back(ComputeSphereStep(*fixture, run->pressure(), *result, run->free_solid_motion(), settings));
   }
   PrintCounts("design settling sphere", counts, kDesignSphereStepCount);

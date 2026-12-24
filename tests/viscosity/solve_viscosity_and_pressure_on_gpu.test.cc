@@ -87,20 +87,6 @@ struct TwoProcessors {
   std::size_t face_place_count = 0;
 };
 
-// The active cells of a grid on the CPU by cell place: the list that builds the same grid again on the GPU.
-std::vector<grid::CellId> FindActiveCells(const grid::StaggeredGrid& cpu_grid) {
-  const grid::GridTables tables = cpu_grid.tables(RunOn::kCpu);
-  const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  std::vector<grid::CellId> cells;
-  for (std::uint32_t place = 0; place < cell_places; ++place) {
-    const grid::CellPlaceIndex cell{.value = place};
-    if (grid::ComputeIsActiveCellPlace(tables, cell)) {
-      cells.push_back(grid::ToCellId(tables, cell));
-    }
-  }
-  return cells;
-}
-
 // Sets the velocity before pressure of every solved face to a fixed pseudo-random value of at most 0.005 m/s, and
 // rebuilds the equations: a velocity that has flow imbalance in most cells.
 bool ApplyDivergentVelocity(RatePointFixture& fixture, std::size_t face_place_count) {
@@ -131,7 +117,7 @@ std::unique_ptr<TwoProcessors> BuildTwoProcessors(std::unique_ptr<RatePointFixtu
   both->cpu_solved = testing::BuildHeldSolvedArrays(cpu);
   both->gpu_held = testing::BuildHeldSolvedArrays(cpu);
   both->rate_mirror = testing::BuildGpuRatePointMirror(cpu);
-  const std::vector<grid::CellId> active_cells = FindActiveCells(cpu_grid);
+  const std::vector<grid::CellId> active_cells = testing::FindActiveCells(cpu_grid);
   const grid::GridInputs grid_inputs = {
       .frame = cpu_grid.tables(RunOn::kCpu).frame,
       .active_cells = active_cells,
@@ -144,8 +130,10 @@ std::unique_ptr<TwoProcessors> BuildTwoProcessors(std::unique_ptr<RatePointFixtu
       || !equation_grid.has_value()) {
     return nullptr;
   }
+  // The equations' inputs of the CPU's scene with its blocking-material faces, sealed gas blobs and free solids'
+  // motion, the inputs its own equations were built from.
   both->equation_mirror =
-      pressure::BuildGpuEquationMirror(std::move(*equation_grid), cpu.scene->pressure_scene->inputs());
+      pressure::BuildGpuEquationMirror(std::move(*equation_grid), testing::BuildStepEquationInputs(*cpu.scene));
   EXPECT_NE(both->equation_mirror, nullptr);
   if (both->equation_mirror == nullptr) {
     return nullptr;

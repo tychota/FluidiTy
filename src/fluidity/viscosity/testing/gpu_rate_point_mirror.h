@@ -11,7 +11,7 @@
 //   BuildGpuRatePointMirror(*fixture) gives a mirror whose inputs() build the same rate points on the GPU as
 //   fixture->inputs() build on the CPU.
 //
-// Owns:    GpuRatePointMirror, BuildGpuRatePointMirror
+// Owns:    GpuRatePointMirror, BuildGpuRatePointMirror, FindActiveCells
 // Uses:    CPU-only guard (base/cpu_only.h), RatePointFixture (viscosity/testing/rate_point_fixture.h), TestGrid
 //          (grid/testing/grid_support.h), RatePointInputs (viscosity/rate_points.h), ViscosityBuffers
 //          (viscosity/viscosity_buffers.h), CellsFromParticles (transfer/cells_from_particles.h)
@@ -30,7 +30,9 @@
 
 #include "fluidity/base/run_memory.h"
 #include "fluidity/contact/solid_shapes.h"
+#include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
+#include "fluidity/grid/staggered_grid.h"
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
@@ -78,8 +80,13 @@ struct GpuRatePointMirror {
   [[nodiscard]] RatePointInputs inputs() const;
 };
 
-// Copies `fixture` to the GPU, with buffers of the room `limits` give. Null, with a gtest failure recorded, when a
-// piece fails to build or copy.
+// The active cells of a grid on the CPU, by cell place: the list that builds the same grid again on the GPU.
+std::vector<grid::CellId> FindActiveCells(const grid::StaggeredGrid& cpu_grid);
+
+// Copies `fixture` to the GPU, with buffers of the room `limits` give: the cell amounts with every ingredient the
+// fixture holds (one, or two after ApplyTwoLiquids), and the room of at least the fixture's ingredients. A count of
+// near faces, free solids or sealed gas blobs left at 0 in `limits` takes the fixture's scene's own. Null, with a gtest
+// failure recorded, when a piece fails to build or copy.
 std::unique_ptr<GpuRatePointMirror>
 BuildGpuRatePointMirror(const RatePointFixture& fixture, HeldBufferLimits limits = {});
 

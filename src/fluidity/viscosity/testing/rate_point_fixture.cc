@@ -211,6 +211,59 @@ void ApplyLiquidViscosity(RatePointFixture& fixture, double viscosity) {
   }
 }
 
+bool ApplyTwoLiquids(RatePointFixture& fixture, double upper_viscosity) {
+  constexpr std::uint32_t kIngredientCount = 2;
+  const grid::StaggeredGrid& staggered_grid = fixture.staggered_grid();
+  const std::uint32_t room = std::max<std::uint32_t>(staggered_grid.counts().cell_blocks, 1);
+  const std::size_t cell_places = std::size_t{room} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
+  const std::size_t byte_count = (3 * ComputeRunMemoryPieceBytes(cell_places * sizeof(double)))
+      + ComputeRunMemoryPieceBytes(cell_places * kIngredientCount * sizeof(double));
+  std::expected<RunMemory, BufferError> memory = BuildRunMemory(RunOn::kCpu, byte_count);
+  if (!memory.has_value()) {
+    return false;
+  }
+  HeldAmounts held;
+  held.run_memory = std::make_unique<RunMemory>(std::move(*memory));
+  std::expected<transfer::CellsFromParticles, transfer::TransferFailure> built =
+      transfer::BuildCellsFromParticles(RunOn::kCpu, room, kIngredientCount, *held.run_memory);
+  if (!built.has_value()) {
+    return false;
+  }
+  held.amounts = std::move(*built);
+  const bool is_bound = grid::ApplyGridVersion(held.amounts.mass, staggered_grid).has_value()
+      && grid::ApplyGridVersion(held.amounts.rest_volume, staggered_grid).has_value()
+      && grid::ApplyGridVersion(held.amounts.current_volume, staggered_grid).has_value();
+  if (!is_bound) {
+    return false;
+  }
+  held.amounts.grid_version = staggered_grid.version();
+  held.amounts.step_try = fixture.geometry.step_try;
+  for (std::size_t place = 0; place < cell_places; ++place) {
+    const double filled_volume = fixture.geometry.cells->data()[place].filled_volume;
+    held.amounts.mass.data()[place] = 1000.0 * filled_volume;
+    held.amounts.rest_volume.data()[place] = filled_volume;
+    held.amounts.current_volume.data()[place] = filled_volume;
+    const bool is_upper_liquid = fixture.scene->cell_viscosity[place] != 1.0;
+    held.amounts.ingredient_volume.data()[place * kIngredientCount] = is_upper_liquid ? 0.0 : filled_volume;
+    held.amounts.ingredient_volume.data()[(place * kIngredientCount) + 1] = is_upper_liquid ? filled_volume : 0.0;
+  }
+  HeldBufferLimits limits;
+  limits.max_solids = static_cast<std::uint32_t>(fixture.scene->solids.size());
+  limits.max_material_faces = static_cast<std::uint32_t>(fixture.scene->material_faces.size());
+  limits.max_free_solids = static_cast<std::uint32_t>(fixture.scene->free_solids.size());
+  limits.max_ingredients = kIngredientCount;
+  limits.max_sealed_gas_blobs = static_cast<std::uint32_t>(fixture.scene->sealed_gas_blobs.size());
+  std::optional<HeldBuffers> buffers = BuildHeldBuffers(staggered_grid, limits);
+  if (!buffers.has_value()) {
+    return false;
+  }
+  fixture.held_amounts = std::move(held);
+  fixture.held_buffers = std::move(*buffers);
+  fixture.ingredient_viscosity = {1.0, upper_viscosity};
+  fixture.amounts_pointer = &fixture.held_amounts.amounts;
+  return true;
+}
+
 namespace {
 
 // Carries each near face: its extension moves with the w the step before solved (`last_material_face_velocity[f]`), and

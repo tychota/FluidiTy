@@ -11,7 +11,9 @@
 //   mirror, which is built once. The solved pressure and velocity are read back into CPU arrays after each step: the
 //   next step starts from them, and a test reads them. The twin of the equations is built again every step because the
 //   start of a step changes what the equations read (the velocity before pressure and the flow of the free solids'
-//   motion); the rate points' mirror holds the geometry, which a step does not change.
+//   motion); the rate points' mirror keeps the geometry of its build. A step changes the geometry only in the flow
+//   through the pieces a free cube or sphere closes (ApplyFreeSolidFlows), which the rate points do not read: a free
+//   solid enters them through its R, and its fitted solid point does not read the given flow.
 //   Example: `GpuSceneRun::Build(*fixture, {})` then `run->SolveNextStep(settings)` for each step.
 //
 // Words:
@@ -66,7 +68,9 @@ class GpuSceneRun {
   // the result, a span over buffers() that the next step overwrites.
   //
   // Fails: the failure of the step's start or of the solve, as RunViscousSceneSteps gives it; kBadInput when a GPU copy
-  //   of the equations' inputs fails (with a gtest failure recorded).
+  //   of the equations' inputs fails (with a gtest failure recorded). A step that fails after its start has changed the
+  //   fixture's scene (gravity added, the carries applied) and step_count() does not advance, so a second call would
+  //   add them again: build a new run from a new fixture instead.
   std::expected<ViscosityResult, ViscosityFailure> SolveNextStep(const ViscositySettings& settings);
 
   // How many steps have succeeded.

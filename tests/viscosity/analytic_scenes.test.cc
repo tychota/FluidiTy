@@ -29,9 +29,6 @@
 #include <vector>
 
 #include "fluidity/base/axis.h"
-#include "fluidity/base/buffer.h"
-#include "fluidity/base/memory_count.h"
-#include "fluidity/base/run_memory.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
 #include "fluidity/grid/cell_block_range.h"
@@ -41,9 +38,6 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/pressure/geometry_types.h"
-#include "fluidity/transfer/cells_from_particles.h"
-#include "fluidity/transfer/transfer_arrays.h"
-#include "fluidity/transfer/transfer_error.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
@@ -77,66 +71,13 @@ struct AnalyticRun {
   std::unique_ptr<HeldSolvedArrays> solved;
 };
 
-// Gives `fixture` two liquids: ingredient 0 at 1 Pa s in the cells where the scene's viscosity is 1 Pa s, ingredient 1
-// at `upper_viscosity` in every other cell with liquid. The fixture holds one ingredient; this replaces its cell
-// amounts and its buffers by ones that hold two. False when a piece does not build.
-bool ApplyTwoLiquids(RatePointFixture& fixture, double upper_viscosity) {
-  constexpr std::uint32_t kIngredientCount = 2;
-  const grid::StaggeredGrid& staggered_grid = fixture.staggered_grid();
-  const std::uint32_t room = std::max<std::uint32_t>(staggered_grid.counts().cell_blocks, 1);
-  const std::size_t cell_places = std::size_t{room} * static_cast<std::size_t>(grid::kCellPlacesPerBlock);
-  const std::size_t byte_count = (3 * ComputeRunMemoryPieceBytes(cell_places * sizeof(double)))
-      + ComputeRunMemoryPieceBytes(cell_places * kIngredientCount * sizeof(double));
-  std::expected<RunMemory, BufferError> block = BuildRunMemory(RunOn::kCpu, byte_count);
-  if (!block.has_value()) {
-    return false;
-  }
-  testing::HeldAmounts held;
-  held.run_memory = std::make_unique<RunMemory>(std::move(*block));
-  std::expected<transfer::CellsFromParticles, transfer::TransferFailure> built =
-      transfer::BuildCellsFromParticles(RunOn::kCpu, room, kIngredientCount, *held.run_memory);
-  if (!built.has_value()) {
-    return false;
-  }
-  held.amounts = std::move(*built);
-  const bool is_bound = grid::ApplyGridVersion(held.amounts.mass, staggered_grid).has_value()
-      && grid::ApplyGridVersion(held.amounts.rest_volume, staggered_grid).has_value()
-      && grid::ApplyGridVersion(held.amounts.current_volume, staggered_grid).has_value();
-  if (!is_bound) {
-    return false;
-  }
-  held.amounts.grid_version = staggered_grid.version();
-  held.amounts.step_try = fixture.geometry.step_try;
-  for (std::size_t place = 0; place < cell_places; ++place) {
-    const double filled_volume = fixture.geometry.cells->data()[place].filled_volume;
-    held.amounts.mass.data()[place] = 1000.0 * filled_volume;
-    held.amounts.rest_volume.data()[place] = filled_volume;
-    held.amounts.current_volume.data()[place] = filled_volume;
-    const bool is_upper_liquid = fixture.scene->cell_viscosity[place] != 1.0;
-    held.amounts.ingredient_volume.data()[place * kIngredientCount] = is_upper_liquid ? 0.0 : filled_volume;
-    held.amounts.ingredient_volume.data()[(place * kIngredientCount) + 1] = is_upper_liquid ? filled_volume : 0.0;
-  }
-  testing::HeldBufferLimits limits;
-  limits.max_solids = static_cast<std::uint32_t>(fixture.scene->solids.size());
-  limits.max_ingredients = kIngredientCount;
-  std::optional<testing::HeldBuffers> buffers = testing::BuildHeldBuffers(staggered_grid, limits);
-  if (!buffers.has_value()) {
-    return false;
-  }
-  fixture.held_amounts = std::move(held);
-  fixture.held_buffers = std::move(*buffers);
-  fixture.ingredient_viscosity = {1.0, upper_viscosity};
-  fixture.amounts_pointer = &fixture.held_amounts.amounts;
-  return true;
-}
-
 // Builds the run of the scene of `settings` with a liquid of 1 Pa s where the scene says so and of `upper_viscosity`
 // elsewhere. Null (with a test failure) when a piece does not build.
 template <typename Settings>
 std::unique_ptr<AnalyticRun> BuildRunWithTwoLiquids(const Settings& settings, double upper_viscosity) {
   auto run = std::make_unique<AnalyticRun>();
   run->fixture = BuildRatePointFixture(settings);
-  if (run->fixture == nullptr || !ApplyTwoLiquids(*run->fixture, upper_viscosity)) {
+  if (run->fixture == nullptr || !testing::ApplyTwoLiquids(*run->fixture, upper_viscosity)) {
     ADD_FAILURE() << "the scene did not build";
     return nullptr;
   }

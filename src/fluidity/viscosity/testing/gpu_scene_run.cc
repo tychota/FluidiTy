@@ -34,23 +34,10 @@ namespace fluidity::viscosity::testing {
 namespace {
 
 // The arrays of the equations' twin that the call needs: one cell array (the pressure) and one face array (the
-// velocity), and two more of room. The twin of a scene of a million cells then keeps about 30 bytes of work arrays for
-// each cell place instead of the 1.4 kB of the default.
+// velocity), and two more of room. Each array has room for a double at each face place, 240 / 64 of them for each cell
+// place, so the twin keeps 4 x 8 B x 240 / 64 = 120 bytes of work arrays for each cell place instead of the 1,440 bytes
+// of the default 48.
 constexpr std::size_t kTwinWorkArrayCount = 4;
-
-// The active cells of a grid on the CPU by cell place: the list that builds the same grid again on the GPU.
-std::vector<grid::CellId> FindActiveCells(const grid::StaggeredGrid& cpu_grid) {
-  const grid::GridTables tables = cpu_grid.tables(RunOn::kCpu);
-  const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
-  std::vector<grid::CellId> cells;
-  for (std::uint32_t place = 0; place < cell_places; ++place) {
-    const grid::CellPlaceIndex cell{.value = place};
-    if (grid::ComputeIsActiveCellPlace(tables, cell)) {
-      cells.push_back(grid::ToCellId(tables, cell));
-    }
-  }
-  return cells;
-}
 
 }  // namespace
 

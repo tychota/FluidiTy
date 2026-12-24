@@ -37,8 +37,6 @@
 namespace fluidity::viscosity::testing {
 namespace {
 
-constexpr std::size_t kIngredientCount = 1;
-
 // Copies `place_count` values of an array on the CPU to the array of the GPU. False when the copy failed.
 template <typename Values>
 bool CopyToGpu(const Values& on_cpu, Values& on_gpu, std::size_t place_count) {
@@ -46,7 +44,8 @@ bool CopyToGpu(const Values& on_cpu, Values& on_gpu, std::size_t place_count) {
   return WriteBuffer<Value>(std::span<const Value>(on_cpu.data(), place_count), on_gpu.buffer()).has_value();
 }
 
-// The active cells of a grid on the CPU, by cell place: the list that builds the same grid again.
+}  // namespace
+
 std::vector<grid::CellId> FindActiveCells(const grid::StaggeredGrid& cpu_grid) {
   const grid::GridTables tables = cpu_grid.tables(RunOn::kCpu);
   const std::uint32_t cell_places = tables.block_count * static_cast<std::uint32_t>(grid::kCellPlacesPerBlock);
@@ -59,8 +58,6 @@ std::vector<grid::CellId> FindActiveCells(const grid::StaggeredGrid& cpu_grid) {
   }
   return cells;
 }
-
-}  // namespace
 
 RatePointInputs GpuRatePointMirror::inputs() const {
   return {
@@ -108,13 +105,16 @@ std::unique_ptr<GpuRatePointMirror> BuildGpuRatePointMirror(const RatePointFixtu
     return nullptr;
   }
 
+  // The fixture's ingredients: one, or two after ApplyTwoLiquids. The volumes of each are copied.
+  const transfer::CellsFromParticles& cpu_amounts = fixture.held_amounts.amounts;
+  const std::size_t ingredient_count = cpu_amounts.ingredient_count;
   const std::size_t array_bytes = ComputeRunMemoryPieceBytes(cell_places * sizeof(pressure::CellGeometry))
       + ComputeRunMemoryPieceBytes(face_places * sizeof(pressure::FacePieceGeometry))
       + ComputeRunMemoryPieceBytes(cell_places * sizeof(pressure::CellEighthGeometry))
       + ComputeRunMemoryPieceBytes(face_places * sizeof(pressure::FacePieceCentre))
       + (2 * ComputeRunMemoryPieceBytes(face_places * sizeof(double)));
   const std::size_t amounts_bytes = (3 * ComputeRunMemoryPieceBytes(cell_places * sizeof(double)))
-      + ComputeRunMemoryPieceBytes(cell_places * kIngredientCount * sizeof(double));
+      + ComputeRunMemoryPieceBytes(cell_places * ingredient_count * sizeof(double));
   std::expected<RunMemory, BufferError> run_memory = BuildRunMemory(RunOn::kGpu, array_bytes);
   std::expected<RunMemory, BufferError> amounts_memory = BuildRunMemory(RunOn::kGpu, amounts_bytes);
   EXPECT_TRUE(run_memory.has_value() && amounts_memory.has_value());
@@ -157,11 +157,10 @@ std::unique_ptr<GpuRatePointMirror> BuildGpuRatePointMirror(const RatePointFixtu
   }
 
   // The cell amounts: three cell arrays and the ingredient volumes, bound to the GPU grid, with the CPU fixture's mark.
-  const transfer::CellsFromParticles& cpu_amounts = fixture.held_amounts.amounts;
   std::expected<transfer::CellsFromParticles, transfer::TransferFailure> amounts = transfer::BuildCellsFromParticles(
       RunOn::kGpu,
       block_count,
-      static_cast<std::uint32_t>(kIngredientCount),
+      cpu_amounts.ingredient_count,
       *mirror->amounts_memory
   );
   EXPECT_TRUE(amounts.has_value());
@@ -176,7 +175,7 @@ std::unique_ptr<GpuRatePointMirror> BuildGpuRatePointMirror(const RatePointFixtu
       && CopyToGpu(cpu_amounts.rest_volume, mirror->amounts.rest_volume, cell_places)
       && CopyToGpu(cpu_amounts.current_volume, mirror->amounts.current_volume, cell_places)
       && WriteBuffer<double>(
-             std::span<const double>(cpu_amounts.ingredient_volume.data(), cell_places * kIngredientCount),
+             std::span<const double>(cpu_amounts.ingredient_volume.data(), cell_places * ingredient_count),
              mirror->amounts.ingredient_volume
       )
              .has_value();
@@ -205,19 +204,25 @@ std::unique_ptr<GpuRatePointMirror> BuildGpuRatePointMirror(const RatePointFixtu
       limits.max_rate_point_count > 0 ? limits.max_rate_point_count : kMaxRatePointsPerCell * cell_count;
   const std::int64_t coefficient_count =
       limits.max_coefficient_count > 0 ? limits.max_coefficient_count : point_count * kMaxFacesPerRatePoint;
-  // A limit left at 0 takes the fixture's own count of near faces or free solids.
+  // A limit left at 0 takes the fixture's own count of near faces, free solids or sealed gas blobs; the ingredients
+  // are at least the fixture's.
   if (limits.max_material_faces == 0) {
     limits.max_material_faces = static_cast<std::uint32_t>(fixture.scene->material_faces.size());
   }
   if (limits.max_free_solids == 0) {
     limits.max_free_solids = static_cast<std::uint32_t>(fixture.scene->free_solids.size());
   }
+  if (limits.max_sealed_gas_blobs == 0) {
+    limits.max_sealed_gas_blobs = static_cast<std::uint32_t>(fixture.scene->sealed_gas_blobs.size());
+  }
+  limits.max_ingredients = std::max(limits.max_ingredients, cpu_amounts.ingredient_count);
   const ViscosityBufferSettings buffer_settings = {
       .run_on = RunOn::kGpu,
       .max_face_count = room_blocks * grid::kFacePlacesPerBlock,
       .max_cell_count = cell_count,
       .max_rate_point_count = point_count,
       .max_coefficient_count = coefficient_count,
+      .max_sealed_gas_blobs = limits.max_sealed_gas_blobs,
       .max_material_faces = limits.max_material_faces,
       .max_free_solids = limits.max_free_solids,
       .max_solids = limits.max_solids,

@@ -3,14 +3,15 @@
 // The repeat run of design 06 section 7 (GPU): two runs of the two-viscosity shear case give the same bytes, and the
 // list of the rate points by face lists the same pairs as the list by rate point.
 //
-// The shear case is the channel of the CPU tests across a size change (n 32, ratio 10, the plate at 1 m/s, steps of
-// 0.005 s) stepped five times on the GPU. Each run builds its scene, its copies to the GPU and its buffers again, so
-// the second run shares nothing with the first but the code. After each step the run keeps the words of the pressure
-// and of the velocity; after the last it reads the rate points of the buffers: every field of every rate point (the
-// kind, the axes, the cell, the place of its first coefficient, the count, the weight and the rate from solids by
-// bits), the coefficients by rate point, the uses by face and the first use of each face. The two runs must give the
-// same words in every array and the same iteration counts. The words of the first run go to WriteResultDigest, so the
-// two runs of the owner's script (digests-first.txt and digests-second.txt) must agree as well.
+// The shear case is the channel of the CPU tests across a size change (n 32, ratio 10: two liquids of 1 and 10 Pa s,
+// the plate at 1 m/s, steps of 0.005 s) stepped five times on the GPU. Each run builds its scene, its copies to the GPU
+// and its buffers again, so the second run shares nothing with the first but the code. After each step the run keeps
+// the words of the pressure and of the velocity; after the last it reads the rate points of the buffers: every field of
+// every rate point (the kind, the axes, the cell, the place of its first coefficient, the count, the weight and the
+// rate from solids by bits), the coefficients by rate point, the uses by face and the first use of each face. The two
+// runs must give the same words in every array and the same iteration counts. The words of the first run go to
+// WriteResultDigest, so the two runs of the owner's script (digests-first.txt and digests-second.txt) must agree as
+// well.
 //
 // The list by face is the grouping of the coefficients by the face place they name (a coefficient of a near face names
 // a place after the face places, one for each near face). The check builds the pairs (face, rate point, coefficient)
@@ -145,9 +146,16 @@ testing::ShearChannelSettings BuildTwoViscosityShearSettings() {
 
 RepeatRun BuildTwoViscosityShearRun() {
   RepeatRun run;
-  const std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(BuildTwoViscosityShearSettings());
+  const testing::ShearChannelSettings scene_settings = BuildTwoViscosityShearSettings();
+  const std::unique_ptr<RatePointFixture> fixture = testing::BuildRatePointFixture(scene_settings);
   EXPECT_NE(fixture, nullptr);
   if (fixture == nullptr) {
+    return run;
+  }
+  // The two liquids of the scene: 1 Pa s below the change and the ratio above, as the CPU tests give them.
+  const bool has_two_liquids = testing::ApplyTwoLiquids(*fixture, scene_settings.ratio);
+  EXPECT_TRUE(has_two_liquids);
+  if (!has_two_liquids) {
     return run;
   }
   const std::unique_ptr<GpuSceneRun> gpu_run = GpuSceneRun::Build(*fixture);
