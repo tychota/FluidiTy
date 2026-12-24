@@ -2355,29 +2355,60 @@ SceneResult BuildInclinedShearWithEndScale(const InclinedShearSettings& settings
   return BuildAssembledScene(std::move(parts));
 }
 
+// The sealed blob's leftover rate of a build of the inclined shear scene (m3/s): its incompatible_volume_rate when the
+// build passed, the rate pressure's sealed volume check reported when it failed on it; none for any other failure.
+std::optional<double> FindInclinedLeftoverRate(const SceneResult& scene) {
+  if (scene.has_value()) {
+    const std::span<const pressure::PressureBlob> blobs = (*scene)->equations.blobs;
+    if (blobs.size() != 1) {
+      return std::nullopt;
+    }
+    return blobs[0].incompatible_volume_rate;
+  }
+  if (scene.error().error == pressure::PressureError::kSealedBlobVolumeMismatch) {
+    return scene.error().magnitude;
+  }
+  return std::nullopt;
+}
+
 // Builds the inclined shear scene. The plane of a plate cuts the cells in steps, and the plate's crossed cells and the
 // two x ends do not balance exactly: the liquid between the plates is one sealed body (the plates and the closed x and
 // y sides bound it), and its net inflow, the sum of what the given faces and the plates' blocked parts push in, must be
 // 0 within pressure's volume error limit. At 30 degrees the plates rise 0.577 m = 18.475 cells between the x ends, not
 // a whole number of cells, and the net inflow is -2.6e-5 m3/s against the 7.8e-3 m3/s through an end and a limit of
-// 7e-7 m3/s. So the velocity given at the high x end is scaled by 1 + the net inflow over the flow through that end,
-// found by repeated builds (each failure of pressure's sealed volume check reports the net inflow), until the build
-// passes.
+// 7e-7 m3/s. So the velocity given at the high x end is scaled until the leftover is round-off: the leftover is linear
+// in the scale, so the first round moves the scale by the leftover over the flow through that end and each later round
+// by the secant of the last two builds, until a round no longer halves the leftover (the build before it is kept).
 SceneResult BuildInclinedShearScene(const InclinedShearSettings& settings) {
-  constexpr int kMaxScaleRounds = 6;
+  constexpr int kMaxScaleRounds = 12;
   // m3/s, the flow of the linear profile through one x end: the mean of the speed along x over the height between the
   // plates, cos 30 x plate_speed / 2, times the end's area, `kInclinedPlateSpacing` / cos 30 x the domain's width in y.
   const double end_flow = 0.5 * settings.plate_speed * kInclinedPlateSpacing * kInclinedDomainWidthY;
   double high_end_scale = 1.0;
   SceneResult scene = BuildInclinedShearWithEndScale(settings, high_end_scale);
+  std::optional<double> leftover_rate = FindInclinedLeftoverRate(scene);
+  if (!(end_flow > 0.0)) {
+    return scene;
+  }
+  // m3/s per unit of scale: a larger flow given at the high end, which flows out, lowers the net inflow by end_flow.
+  double leftover_per_scale = -end_flow;
   for (int scale_round = 1; scale_round < kMaxScaleRounds; ++scale_round) {
-    const bool is_volume_mismatch =
-        !scene.has_value() && scene.error().error == pressure::PressureError::kSealedBlobVolumeMismatch;
-    if (!is_volume_mismatch || !(end_flow > 0.0)) {
+    const bool is_balanced = leftover_rate.has_value() && *leftover_rate == 0.0;
+    if (!leftover_rate.has_value() || is_balanced) {
       break;
     }
-    high_end_scale += scene.error().magnitude / end_flow;
-    scene = BuildInclinedShearWithEndScale(settings, high_end_scale);
+    const double next_scale = high_end_scale - (*leftover_rate / leftover_per_scale);
+    SceneResult next_scene = BuildInclinedShearWithEndScale(settings, next_scale);
+    const std::optional<double> next_leftover_rate = FindInclinedLeftoverRate(next_scene);
+    const bool is_halved =
+        next_leftover_rate.has_value() && std::abs(*next_leftover_rate) <= 0.5 * std::abs(*leftover_rate);
+    if (!is_halved) {
+      break;
+    }
+    leftover_per_scale = (*next_leftover_rate - *leftover_rate) / (next_scale - high_end_scale);
+    high_end_scale = next_scale;
+    leftover_rate = next_leftover_rate;
+    scene = std::move(next_scene);
   }
   return scene;
 }
