@@ -1,5 +1,5 @@
 // Functional tests of the fixed and driven solids through cells of design 06 section 5.7, the tests that lift
-// kSolidThroughCellsNotSupported: a driven plate through a shear channel.
+// kSolidThroughCellsNotSupported: a driven plate through a shear channel, and fixed boxes off the cell planes.
 //
 // The expected values are derived in the test from the scene's numbers: no number is copied from a run. Every solve
 // prints the outer and inner iteration counts and its seconds (decision 36).
@@ -15,10 +15,12 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <random>
 #include <vector>
 
 #include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
@@ -248,6 +250,97 @@ TEST(DrivenSolid, DISABLED_PlateAt051_PushIsMuUOverHeight_KnownOpen) {
 
 TEST(DrivenSolid, DISABLED_PlateAt0515625_PushIsMuUOverHeight_KnownOpen) {
   CheckPlatePushIsMuUOverHeight(0.515625);
+}
+
+// ---- Fixed boxes off the cell planes, built only ----
+
+constexpr std::uint64_t kBoxSeed = 20261221;
+constexpr int kBoxChannelCount = 20;
+constexpr double kSmallestBoxSide = 1.5;  // Cell widths.
+constexpr double kLargestBoxSide = 4.0;  // Cell widths.
+// The share of a cell, from either of its planes, that a box plane keeps away from: a plane at 0.1 to 0.9 of a cell.
+constexpr double kPlaneClearance = 0.1;
+
+// Whether `coordinate` (cell widths) is at least `kPlaneClearance` of a cell from both planes beside it.
+bool ComputeIsOffCellPlanes(double coordinate) {
+  const double share_of_cell = coordinate - std::floor(coordinate);
+  return share_of_cell >= kPlaneClearance && share_of_cell <= 1.0 - kPlaneClearance;
+}
+
+// A box side drawn as a low plane in `[low_limit, high_limit]` cell widths and a length in the range of box sides, with
+// both planes off the cell planes.
+struct BoxSide {
+  double low = 0;  // Cell widths.
+  double length = 0;  // Cell widths.
+};
+
+BoxSide BuildBoxSide(std::mt19937_64& generator, double low_limit, double high_limit) {
+  std::uniform_real_distribution<double> side_distribution(kSmallestBoxSide, kLargestBoxSide);
+  std::uniform_real_distribution<double> low_distribution(low_limit, high_limit);
+  while (true) {
+    const BoxSide side = {.low = low_distribution(generator), .length = side_distribution(generator)};
+    if (ComputeIsOffCellPlanes(side.low) && ComputeIsOffCellPlanes(side.low + side.length)) {
+      return side;
+    }
+  }
+}
+
+// The fixed box of one channel: its low corner and sides in cell widths drawn from `generator`. The box reaches into
+// the channel from x or y and sits clear of the base and the plate in z.
+contact::Box BuildRandomBox(std::mt19937_64& generator, BoxSide& side_x, BoxSide& side_y, BoxSide& side_z) {
+  side_x = BuildBoxSide(generator, -1.0, 1.5);
+  side_y = BuildBoxSide(generator, -1.0, 1.5);
+  side_z = BuildBoxSide(generator, 2.0, 24.0);
+  const auto to_metres = [](double cells) {
+    return cells * kCellWidth;
+  };
+  return {
+      .center =
+          {
+              .x = to_metres(side_x.low + (0.5 * side_x.length)),
+              .y = to_metres(side_y.low + (0.5 * side_y.length)),
+              .z = to_metres(side_z.low + (0.5 * side_z.length)),
+          },
+      .axes = {.xx = 1.0, .xy = 0.0, .xz = 0.0, .yx = 0.0, .yy = 1.0, .yz = 0.0, .zx = 0.0, .zy = 0.0, .zz = 1.0},
+      .half_size = {
+          .x = to_metres(0.5 * side_x.length),
+          .y = to_metres(0.5 * side_y.length),
+          .z = to_metres(0.5 * side_z.length),
+      },
+  };
+}
+
+// Twenty seeded channels, each with one fixed axis-aligned box of 1.5 to 4 cells a side with its six planes off the
+// cell planes, build their rate points: no kTooFewNearbyFaces, no kNotFinite. The seed and each box are printed.
+TEST(DrivenSolid, FixedBoxOffTheCellPlanesInTwentyChannels_RatePointsBuild) {
+  std::mt19937_64 generator(kBoxSeed);  // NOLINT(bugprone-random-generator-seed): the fixed seed is the point.
+  std::cout << "  seed " << kBoxSeed << "\n";
+  int built_count = 0;
+  for (int channel = 0; channel < kBoxChannelCount; ++channel) {
+    BoxSide side_x;
+    BoxSide side_y;
+    BoxSide side_z;
+    const contact::Box box = BuildRandomBox(generator, side_x, side_y, side_z);
+    std::cout << "  channel " << channel << ": box x " << side_x.low << " + " << side_x.length << ", y " << side_y.low
+              << " + " << side_y.length << ", z " << side_z.low << " + " << side_z.length << " cell widths\n";
+    const std::vector<contact::Box> boxes = {box};
+    const ShearChannelSettings settings = {
+        .n = kCellsAcrossHeight,
+        .dt = kStepDuration,
+        .fixed_boxes = &boxes,
+    };
+    const std::unique_ptr<RatePointFixture> fixture = BuildRatePointFixture(settings);
+    ASSERT_NE(fixture, nullptr) << "channel " << channel << ": the scene did not build";
+    const std::expected<void, ViscosityFailure> built = testing::ApplyRatePointsAndWorkArrays(*fixture);
+    if (!built.has_value()) {
+      ADD_FAILURE() << "channel " << channel << ": BuildRatePoints failed with error "
+                    << static_cast<int>(built.error().error) << " at cell place " << built.error().cell_index.value;
+      continue;
+    }
+    ++built_count;
+  }
+  std::cout << "  " << built_count << " of " << kBoxChannelCount << " channels built\n";
+  EXPECT_EQ(built_count, kBoxChannelCount);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
