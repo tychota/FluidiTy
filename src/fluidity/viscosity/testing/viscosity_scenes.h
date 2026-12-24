@@ -188,12 +188,12 @@ struct SyrupColumnSettings {
 // solid. No gravity.
 // A layer of liquid that is stretched along X and thinned along Z, with a free surface on top.
 //
-// Grid: 16 x 2 x 16 cells of 1/16 m over [0, 1] x [0, 1/8] x [0, 1]. Liquid: `density` and `viscosity` up to z
-//   `surface_height` (in a layer of partly filled cells when that is not on a cell plane), air above, no gravity.
+// Grid (`layout` kSameSize): 16 x 2 x 16 cells of 1/16 m over [0, 1] x [0, 1/8] x [0, 1]. Liquid: `density` and
+//   `viscosity` up to z `surface_height` (in a layer of partly filled cells when that is not on a cell plane), air
+//   above, no gravity.
 // Solids: 1 the domain box, closed on every side but the top, slip length +infinity. The X faces on its sides at x 0
-// and
-//   x 1 are given at u_x = `stretch_rate` x, in both arrays. Every other velocity before pressure is 0: a test sets the
-//   stretched field u = (a x, 0, -a z) in the liquid.
+//   and x 1 are given at u_x = `stretch_rate` x, in both arrays. Every other velocity before pressure is 0: a test sets
+//   the stretched field u = (a x, 0, -a z) in the liquid.
 // With `layout` kSizeChange the grid is 16 x 4 x 16 cells of 1/16 m over [0, 1] x [0, 1/4] x [0, 1] and the cells above
 //   z 0.5 are 1/8 m wide (8 x 2 x 4 of them over the upper half), so the size change lies at z 0.5 and a surface above
 //   it cuts the big cells.

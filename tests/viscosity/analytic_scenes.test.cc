@@ -1402,9 +1402,8 @@ TEST(AnalyticScenes, SticksToSolids_SameSizeChannelKeepsTheLinearProfile) {
 // written at JointSolve.LinearShearSizeChange_StaysNearTheProfile and
 // JointSolve.LinearShearSizeChange_InteriorStaysAtTheProfile (tests/viscosity/joint_solve.test.cc): a checkerboard of
 // the z faces on the size change where edge points meet fitted points (1.7e-3 m/s in the interior). It left 6.13e-3
-// m/s while the fitted solid point beside an x end read the sticking wall at rest. The size change
-// lift revisits this entry. The ctest entry of this disabled test expects it to fail. Tightened stop rules; no
-// tolerance widened.
+// m/s while the fitted solid point beside an x end read the sticking wall at rest. The ctest entry of this disabled
+// test expects it to fail. Tightened stop rules; no tolerance widened.
 TEST(AnalyticScenes, DISABLED_SticksToSolids_SizeChangeChannelKeepsTheLinearProfile_KnownOpen) {
   ViscositySettings settings;
   settings.velocity_solve.tolerance = 1e-12;
