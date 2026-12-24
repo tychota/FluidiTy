@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -27,16 +28,20 @@
 #include "fluidity/base/axis.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/vec3.h"
+#include "fluidity/contact/solid_shapes.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_tables.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/nearby_face_weights.h"
 #include "fluidity/grid/staggered_grid.h"
+#include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
+#include "fluidity/pressure/pressure_error.h"
 #include "fluidity/pressure/viscosity_geometry.h"
 #include "fluidity/viscosity/deformation_rate.h"
 #include "fluidity/viscosity/fitted_change.h"
 #include "fluidity/viscosity/rate_point_steps.h"
+#include "fluidity/viscosity/testing/edge_rules_reference.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
@@ -225,6 +230,80 @@ TEST(BuildRatePoints, FittedSolidPointWithSlipLength_IsMovedIntoTheSolidAndSorte
           + (surface_offset_z * surface_offset_z),
       1e-12
   );
+}
+
+TEST(FindFittedSolidPoint, AtAPlaneTiltedBy30Degrees_LiesOnThePlaneAlongItsNormal) {
+  // A closed grid of 4 x 2 x 4 cells of 1/8 m filled with liquid above a fixed plane tilted by 30 degrees about Y, as
+  // the inclined shear's plates are: its liquid side is the plane through (1/4, 0, 1/8) with the normal out of the
+  // solid n = (-sin 30, 0, cos 30). The domain box (slip length +infinity) gives no solid point. In each cell whose
+  // liquid touches the plane, the surface point is the covered centre moved against n by its distance to the plane,
+  // so it lies on the plane and the move is along n. The covered centre of a cell the plane crosses is off the plane,
+  // so a normal taken from the nearest axis (+z) would leave the point off the plane by (1 - cos 30) times that
+  // distance.
+  const double cell_width = 0.125;
+  const Vec3 normal = {.x = -testing::kInclinedTiltSine, .y = 0.0, .z = testing::kInclinedTiltCosine};
+  const Vec3 point_on_plane = {.x = 2.0 * cell_width, .y = 0.0, .z = cell_width};
+  const contact::FlatSolid plane = {.point_on_surface = point_on_plane, .normal_out_of_solid = normal};
+  const contact::SolidMotion at_rest{};
+  const EdgeRuleSolid fixed_plane = {
+      .shape = contact::ToSolid(plane, at_rest, 1),
+      .slip_length = 0.0,
+      .is_free = false,
+  };
+  const HandSceneSettings settings = {
+      .cell_counts = {4, 2, 4},
+      .cell_width = cell_width,
+      .closed_sides = {.left = true, .right = true, .front = true, .back = true, .bottom = true, .top = true},
+      .domain_slip_length = std::numeric_limits<double>::infinity(),
+      .solids = {fixed_plane},
+  };
+  std::expected<std::unique_ptr<EdgeRuleSceneData>, pressure::PressureFailure> built = BuildHandEdgeRuleScene(settings);
+  ASSERT_TRUE(built.has_value());
+  const EdgeRuleScene scene = (*built)->Scene();
+  const grid::GridTables tables = scene.staggered_grid.tables(RunOn::kCpu);
+  std::vector<contact::Solid> solids;
+  std::vector<double> solid_slip_length;
+  for (const EdgeRuleSolid& solid : scene.solids) {
+    solids.push_back(solid.shape);
+    solid_slip_length.push_back(solid.slip_length);
+  }
+  const std::size_t place_count = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  const std::vector<double> cell_viscosity(place_count, 1.0);
+  const EdgeShearInputs inputs = {
+      .tables = tables,
+      .geometry = pressure::ToGeometrySnapshotOnProcessor(scene.geometry),
+      .cell_viscosity = cell_viscosity.data(),
+      .first_place = 0,
+      .end_place = static_cast<std::uint32_t>(place_count),
+      .face_inertia = nullptr,
+      .solids = solids.data(),
+      .solid_slip_length = solid_slip_length.data(),
+      .solid_count = static_cast<int>(solids.size()),
+  };
+  int plane_point_count = 0;
+  int off_plane_centre_count = 0;
+  for (std::uint32_t place = 0; place < place_count; ++place) {
+    const grid::CellPlaceIndex cell{.value = place};
+    if (!grid::ComputeIsActiveCellPlace(tables, cell)) {
+      continue;
+    }
+    const FittedSolidPoint point = FindFittedSolidPoint(inputs, cell);
+    if (!point.is_found || point.solid_index != 1) {
+      continue;
+    }
+    ++plane_point_count;
+    const Vec3 covered_centre = inputs.geometry.cell_eighths[place].liquid_covered_solid_centre;
+    const Vec3 move = covered_centre - point.surface_point;
+    const double centre_height = math::Dot(covered_centre - point_on_plane, normal);
+    off_plane_centre_count += std::abs(centre_height) > 1e-3 * cell_width ? 1 : 0;
+    // On the plane, and moved from the covered centre along n only.
+    EXPECT_NEAR(math::Dot(point.surface_point - point_on_plane, normal), 0.0, 1e-12) << "cell place " << place;
+    const Vec3 move_across_normal = move - (math::Dot(move, normal) * normal);
+    EXPECT_NEAR(math::Dot(move_across_normal, move_across_normal), 0.0, 1e-24) << "cell place " << place;
+  }
+  EXPECT_GT(plane_point_count, 0);
+  // The test's precondition: some covered centres lie off the plane, where the normal matters.
+  EXPECT_GT(off_plane_centre_count, 0);
 }
 
 // Checks that the XZ fitted point of every big cell of the channel reads `expected_rate` for the velocity function.
