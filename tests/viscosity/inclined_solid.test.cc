@@ -44,7 +44,14 @@ constexpr double kStepDuration = 0.005;  // s.
 constexpr double kPlateSpeed = 0.5;  // m/s along t.
 constexpr int kStepCount = 10;
 constexpr double kRelativeLimit = 0.10;  // The design's tolerance on the stress.
-constexpr double kSecondsLimit = 60.0;  // s, in a release build.
+constexpr double kSecondsLimit = 60.0;  // s, asserted in a release build only (kIsReleaseBuild).
+// Whether this is a release build: NDEBUG, which CMake's Release build type defines. A debug build runs the same 10
+// steps in 103 to 106 s, so the time bound is not asserted there.
+#if defined(NDEBUG)
+constexpr bool kIsReleaseBuild = true;
+#else
+constexpr bool kIsReleaseBuild = false;
+#endif
 
 // A scene started at the linear profile, with the arrays of its solves. Held by a unique_ptr: the arrays point into it.
 struct InclinedRun {
@@ -208,7 +215,9 @@ TEST(InclinedSolid, ShearBetweenTiltedPlates_MiddleBoxPushIsMuUOverSpacing) {
             << measurement->velocity_solve_count << " inner solves, " << measurement->velocity_iteration_count
             << " inner iterations, " << measurement->seconds << " s\n";
   EXPECT_LT(relative_error, kRelativeLimit);
-  EXPECT_LT(measurement->seconds, kSecondsLimit);
+  if (kIsReleaseBuild) {
+    EXPECT_LT(measurement->seconds, kSecondsLimit);
+  }
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
