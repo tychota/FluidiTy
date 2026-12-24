@@ -455,7 +455,7 @@ struct CellDotPartialOfBlock {
 };
 
 // The dot product of two cell arrays: one partial for each cell block, then math::TreeSumOf over the blocks in block
-// order (decision 9).
+// order, the fixed order of every sum of the solve.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 // clang-tidy: a dot product is symmetric, so the two arrays may be given in either order.
 double ComputeCellDot(const double* first, const double* second, std::uint32_t block_count) {
@@ -861,10 +861,11 @@ void ApplyBlobCopy(const double* source, std::uint32_t count, Buffer<double>& ta
 
 // Steps 6 and 7 for one outer iteration that was not accepted: the direction, its inner solve, its response, the
 // orthonormal pair and the move of the pressure and of the blob pressures. `kept_count` is the number of pairs held and
-// gives the kept index. The blob entries go the same way as the cells: the direction E_j / diagonal_j, the push with
-// the far end of each blob connection at the direction's blob entry (given terms left out), the response by the blob
-// form of ComputeVolumeError (given terms left out), the same pair made orthonormal with the cells, and q_j moves by
-// the same step.
+// gives the kept index; when every kept index is in use it goes back to 0, and the new pair replaces the first one and
+// is made orthogonal to none of the others. The blob entries go the same way as the cells: the direction
+// E_j / diagonal_j, the push with the far end of each blob connection at the direction's blob entry (given terms left
+// out), the response by the blob form of ComputeVolumeError (given terms left out), the same pair made orthonormal
+// with the cells, and q_j moves by the same step.
 std::expected<void, ViscosityFailure> ApplyPressureCorrection(
     const SolveContext& context,
     const ViscositySettings& settings,
@@ -1350,7 +1351,7 @@ std::expected<void, ViscosityFailure> ReadCouplingOutputs(
 
 // The joint solve with the callbacks of the private forms; both may be empty. The public call and the private forms
 // are this function with their callbacks.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters): the two callbacks are named at the three calls below.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): the two callbacks are named at the calls below.
 std::expected<ViscosityResult, ViscosityFailure> SolveWithCallbacks(
     const ViscosityInputs& inputs,
     const ViscositySettings& settings,

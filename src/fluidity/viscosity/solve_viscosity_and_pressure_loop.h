@@ -17,7 +17,7 @@
 //   before each inner solve, the candidate's and the direction's, as the CPU solve does. The callbacks of the private
 //   forms are told as the CPU solve tells them; the finished callback reads the record first, so it hears of a solve
 //   that finished. Pressure's pieces are not counted in that cadence: each allocates its own one-entry state and reads
-//   its stage states on every call, as the pressure design accepts (decision 43); viscosity adds no read of its own.
+//   its stage states on every call, as pressure's own pieces do; viscosity adds no read of its own.
 //   The loop is a template over a launcher, so the CPU replay test runs the whole outer loop on CPU arrays, thread by
 //   thread in launch order or in reverse, and compares it with the CPU solve bit for bit.
 //

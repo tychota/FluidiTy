@@ -126,7 +126,7 @@ struct ViscosityBufferSettings {
   std::int64_t max_cell_count = 0;  // Cell places: a positive multiple of 64, else kBadInput.
   std::int64_t max_rate_point_count = 0;  // At most kMaxRatePointsPerCell per cell.
   std::int64_t max_coefficient_count = 0;  // At most kMaxFacesPerRatePoint per rate point.
-  // 0 only: one piece. Above 0 BuildViscosityBuffers fails kSolveInBatchesNotSupported (decision 40).
+  // 0 only: one piece. Above 0 BuildViscosityBuffers fails kSolveInBatchesNotSupported.
   std::uint32_t max_loaded_blocks = 0;
   std::uint32_t max_sealed_gas_blobs = 0;  // At least the equations' sealed_gas_blob_count; 0 without gas.
   std::uint32_t max_material_faces = 0;  // At least the material face count.

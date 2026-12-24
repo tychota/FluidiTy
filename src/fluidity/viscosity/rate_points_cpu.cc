@@ -523,7 +523,7 @@ struct CellPointCounts {
 };
 
 // The failure when the points and coefficients of `cell`, `added`, do not fit after the `written` ones in the arrays
-// of `point_room` and `coefficient_room` entries, else none.
+// that the arrays hold, else none.
 ViscosityFailure CheckPointRoom(
     const WrittenCounts& written,
     const CellPointCounts& added,
@@ -673,7 +673,7 @@ ApplyCoefficientScales(const RatePointInputs& inputs, ViscosityBuffers& buffers,
   return {};
 }
 
-// Builds the list of rate points by face (step 4): for each face place of the grid, its uses in ascending rate point
+// Builds the list of rate points by face (step 5): for each face place of the grid, its uses in ascending rate point
 // index. Gives the failure of the grouping, which cannot happen with the room the buffers were built for.
 ViscosityFailure
 ApplyListByFace(const RatePointInputs& inputs, ViscosityBuffers& buffers, const WrittenCounts& written) {

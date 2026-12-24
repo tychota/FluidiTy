@@ -404,7 +404,7 @@ inline constexpr std::size_t kSettlingSphereEntry = 1;
 //   open part, and the face's solid_volume_rate is A_blocked times that velocity. A turn's velocity is linear in r, so
 //   the flow through each blocked part is then exact. A test sets the liquid's own field on the faces that have an
 //   open part. Every other velocity is 0.
-// The mixed cells (decision 46): the cylinder's cells in the bottom and top layers also touch the domain box's closed
+// The mixed cells: the cylinder's cells in the bottom and top layers also touch the domain box's closed
 //   end, and their fitted solid point is the cylinder's (the domain box has slip length +infinity); cells at the
 //   square's corners hold only the two fixed boxes, on the cell planes (0.1 m with w 0.005 m lies on them within
 //   kSolidPlaneTolerance, the plane-rule case).

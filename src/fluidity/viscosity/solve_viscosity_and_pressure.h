@@ -34,7 +34,7 @@
 //     them to the rate points itself), and the blocking faces from ViscosityInputs::blocking_material_faces.
 //   - The outer diagonal gives each blocking face's own weight g_k x (face mass over the diagonal of its near face)
 //     and leaves the free solids out, as design 06 states it.
-//   - A sealed gas blob is an unknown q_j of the outer loop, as design 06 decision 13 has it, and not eliminated as in
+//   - A sealed gas blob is an unknown q_j of the outer loop, as design 06 has it, and not eliminated as in
 //     pressure::SolvePressure. It stands where a cell's pressure stands, through the forms of pressure's pieces that
 //     take a buffer of blob values: the diagonal of step 3, the start of step 5, the push of steps 4 and 6, the volume
 //     error of step 6 and the check, the direction, response and orthonormal pair of step 7. Those values live in the

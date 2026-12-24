@@ -210,7 +210,7 @@ struct RateEdge {
 struct EdgeRuleVariant {
   bool class_from_face_inertia_alone = false;  // A closed face is never a solid-flow face: the x-end faces are missing.
   bool cylinder_cap_slides = false;  // The flat ends of a cylinder are no candidates, as for a free-slip solid.
-  bool nearest_solid_from_q = false;  // The solid nearest Q, whatever its faces (decision 46 rejects it).
+  bool nearest_solid_from_q = false;  // The solid nearest Q, whatever its faces (the edge rules reject it).
   bool extent_without_tolerance = false;  // Q must lie inside the exact extent, with no widening.
   bool fail_on_no_pair = false;  // A derivative with no pair fails with kNoFacePairForShear instead of the flag.
 };

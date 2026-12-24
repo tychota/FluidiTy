@@ -285,8 +285,8 @@ SolveArrays BuildSolveArrays(
   return solve;
 }
 
-// The pointers of the error, the scaled error, the direction, the operator's output and the velocity of the solve, each
-// as the three kinds of unknown.
+// The pointers of the error, the scaled error, the direction and the operator's output of the solve, each as the
+// three kinds of unknown.
 UnknownPointers FindError(const SolveArrays& solve) {
   return {.faces = solve.error, .materials = solve.material_error, .solids = solve.solid_error};
 }
@@ -613,10 +613,12 @@ ApplyOperatorToDirection(const SolveArrays& solve, ViscosityArrays& arrays, cons
   );
 }
 
-// One iteration of the conjugate gradient method (step 4): one use of the operator on the direction, the curvature, the
-// step, and the move of the velocity and of the running error. Gives the largest magnitude of the running error over
-// the unknowns. Fails kNotFinite when the product of the error and the scaled error, the curvature or the step is not
-// usable, or a value is not finite; or with the failure of the operator.
+// One iteration of the conjugate gradient method (step 4), which solves K x = momentum for the velocity x of a
+// symmetric operator K by moving x along a direction that is made conjugate to the earlier ones: one use of the
+// operator on the direction, the curvature, the step, and the move of the velocity and of the running error. Gives the
+// largest magnitude of the running error over the unknowns. Fails kNotFinite when the product of the error and the
+// scaled error, the curvature or the step is not usable, or a value is not finite; or with the failure of the
+// operator.
 std::expected<double, ViscosityFailure> ApplyIteration(
     const SolveArrays& solve,
     ViscosityArrays& arrays,
@@ -682,8 +684,8 @@ std::expected<VelocitySolveReport, ViscosityFailure> SolveWithOperator(
   ViscosityArrays& arrays = buffers.arrays();
   const SolveArrays solve = BuildSolveArrays(buffers, momentum, velocity, records);
 
-  // Step 2: the diagonal, the start x = 0 and the error, which is then the momentum. A momentum of 0 at every solved
-  // face, material face and free solid is solved by x = 0.
+  // Step 2: the diagonal, the start velocity x = 0 and the error, which is then the momentum. A momentum of 0 at every
+  // solved face, material face and free solid is solved by x = 0.
   const std::expected<double, ViscosityFailure> largest_momentum_entry = ApplyStart(buffers, solve);
   if (!largest_momentum_entry.has_value()) {
     return std::unexpected(largest_momentum_entry.error());

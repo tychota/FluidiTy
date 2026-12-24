@@ -419,7 +419,7 @@ EdgeCells FindEdgeCells(const grid::GridTables& tables, const RateEdge& edge) {
   return cells;
 }
 
-// Whether a cell at the edge is crossed by a solid, by ComputeIsCellCrossedBySolid (design 06 decision 46).
+// Whether a cell at the edge is crossed by a solid, by ComputeIsCellCrossedBySolid.
 bool ComputeIsAnyEdgeCellCrossed(const EdgeRuleScene& scene, const EdgeCells& cells) {
   for (std::uint32_t cell_number = 0; cell_number < 4; ++cell_number) {
     const bool is_crossed = cells.is_present[static_cast<std::size_t>(cell_number)]
