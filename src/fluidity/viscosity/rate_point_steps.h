@@ -78,7 +78,7 @@
 //          ComputeIsBlockingMaterialEntry, ComputeBlockingMaterialEntryCount, StretchAxisTerms,
 //          kBlockingSolidReach, ComputeIsOnDomainBoxPlane, FindBlockingSolidOfPiece, ApplyFixedSolidStretchTerm,
 //          FindStoredSolidTerms, ApplyBlockingMaterialStretchPiece, ApplyBlockingMaterialCoefficients,
-//          ApplyClosedStretchPiece, StretchPieceResult, ApplyStretchPiece
+//          ApplyClosedStretchPiece, ApplyOpenStretchPiece, StretchPieceResult, ApplyStretchPiece
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h),
 //          GridTables, FindCellLow, ToCellId, ToAxis, FindCellPlace, FindFacePlace, ComputeFaceArea,
 //          ComputeFacePosition, ComputeCellCenter, ComputeCellWidth (grid/grid_tables.h), FindFacePieces,
@@ -1612,11 +1612,76 @@ struct StretchPieceResult {
   FaceCoefficient face_coefficient{};
 };
 
+// Adds what the open face piece `face` (open area above 0) of the active cell at `cell` gives the stretch point of its
+// axis beyond its coefficient on its own w, when no blocking set holds it.
+// A piece whose part that is not open a free solid blocks (FindBlockingSolidOfPiece: the blocked area above
+// kSolidPlaneTolerance of the area, not a near material face) moves that part with the solid's unknown motion xi, as a
+// closed piece in the solid does: it adds sign x blocked_area / open_volume times the solid's velocity along the axis
+// at the piece's centre to that solid's terms in terms.free_solid_terms (ApplySolidTerm, the arm from the solid's
+// origin to the centre), and nothing to terms.rate_from_solids: the whole blocked part is the free solid's. Any other
+// piece adds its `solid_rate` (1/s, sign x solid_volume_rate / open_volume) to terms.rate_from_solids, and the
+// coefficients R of the fixed or driven solid that blocks it (ApplyFixedSolidStretchTerm).
+// Why: pressure's flow imbalance holds the blocked flow of a free solid at xi (the solid_volume_rate at xi_before plus
+//   the push times the change of the motion). Read at xi_before through solid_rate, the point would hold the blocked
+//   part at the motion before pressure and miss the change pressure adds: a sphere settling in syrup, whose motion
+//   before pressure holds a step of gravity, then falls 3.6 times too fast (1.409e-2 against 3.863e-3 m/s), with the
+//   liquid beside it pumped up past it.
+// Example: a cell of width w = 0.125 m holding a free box's corner column a quarter cell wide (open volume 15/16 w^3),
+//   whose low x piece the box blocks over a quarter of its area: -0.25 w^2 / (15/16 w^3) = -32/15 1/m on the box's V_x
+//   (and the arm's parts on Omega), and nothing to rate_from_solids, where the flow before pressure would give it
+//   -0.64 1/s at V_x = 0.3 m/s.
+// Requires: the cell's open volume is above 0 and finite.
+FLUIDITY_CPU_AND_GPU inline void ApplyOpenStretchPiece(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    grid::FacePlaceIndex face,
+    double solid_rate,
+    StretchAxisTerms& terms
+) {
+  // Step 1: the blocked part of the piece, and the solid that blocks it.
+  const grid::GridTables& tables = inputs.tables;
+  const double piece_area = grid::ComputeFaceArea(tables, face);
+  const double blocked_area = piece_area - inputs.geometry.face_pieces[face.value].open_area;
+  const bool has_blocked_part = blocked_area > kSolidPlaneTolerance * piece_area;
+  const bool is_near_material_face = FindMaterialFaceEntry(inputs.records, face) >= 0;
+  int free_solid_index = -1;
+  if (has_blocked_part && !is_near_material_face) {
+    const double cell_width =
+        grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+    const int blocking_solid_index = FindBlockingSolidOfPiece(inputs, face, cell_width);
+    const bool is_blocked_by_free_solid =
+        blocking_solid_index >= 0 && FindFreeSolidEntry(inputs.records, blocking_solid_index) >= 0;
+    free_solid_index = is_blocked_by_free_solid ? blocking_solid_index : -1;
+  }
+  // Step 2: a part a fixed or driven solid blocks, or none, is read at its known flow.
+  if (free_solid_index < 0) {
+    terms.rate_from_solids += solid_rate;
+    ApplyFixedSolidStretchTerm(inputs, cell, face, terms);
+    return;
+  }
+  // Step 3: a part a free solid blocks moves with it: its flow is blocked_area x R xi at the piece's centre.
+  const bool is_high_side = grid::FindCellLow(tables, face).value == cell.value;
+  const double side_sign = is_high_side ? 1.0 : -1.0;
+  const double open_volume = inputs.geometry.cells[cell.value].open_volume;
+  const double coefficient_on_solid = side_sign * blocked_area / open_volume;
+  double unused_known_rate = 0.0;
+  ApplySolidTerm(
+      inputs,
+      free_solid_index,
+      coefficient_on_solid,
+      grid::ToAxis(face),
+      grid::ComputeFacePosition(tables, face),
+      0.0,
+      terms.free_solid_terms,
+      unused_known_rate
+  );
+}
+
 // Adds face piece `face` of `cell` to the stretch point of its axis: an open piece gives a coefficient on its own w
 // (returned), and its known flow joins terms.rate_from_solids unless blocking sets move part of it
-// (ApplyBlockingMaterialStretchPiece), with the coefficients R of the fixed or driven solid that blocks the rest of it
-// (ApplyFixedSolidStretchTerm); a closed piece goes to ApplyClosedStretchPiece. Fails as ComputeStretchPieceValues
-// does.
+// (ApplyBlockingMaterialStretchPiece) or a free solid blocks part of it (ApplyOpenStretchPiece), with the coefficients
+// R of the fixed or driven solid that blocks the rest of it (ApplyFixedSolidStretchTerm); a closed piece goes to
+// ApplyClosedStretchPiece. Fails as ComputeStretchPieceValues does.
 FLUIDITY_CPU_AND_GPU inline StretchPieceResult ApplyStretchPiece(
     const EdgeShearInputs& inputs,
     grid::CellPlaceIndex cell,
@@ -1639,8 +1704,7 @@ FLUIDITY_CPU_AND_GPU inline StretchPieceResult ApplyStretchPiece(
     return result;
   }
   if (is_open) {
-    terms.rate_from_solids += values.solid_rate;
-    ApplyFixedSolidStretchTerm(inputs, cell, face, terms);
+    ApplyOpenStretchPiece(inputs, cell, face, values.solid_rate, terms);
     return result;
   }
   ApplyClosedStretchPiece(inputs, cell, face, values.solid_rate, terms);
@@ -1659,13 +1723,16 @@ FLUIDITY_CPU_AND_GPU inline StretchPieceResult ApplyStretchPiece(
 //   (ApplyBlockingMaterialStretchPiece, ApplyBlockingMaterialCoefficients). A
 //   closed piece that is not a near material face and whose centre lies in or on a free solid (rule M's (m3) test)
 //   moves with the solid's unknown motion xi: it adds sign x area / open_volume times the solid's velocity along the
-//   axis at the piece's centre, R xi, to the coefficients R of that solid, and nothing to rate_from_solids. Every other
-//   piece adds sign x solid_volume_rate / open_volume to rate_from_solids, the value pressure's flow imbalance adds for
-//   the same piece: the known flow of a fixed or driven solid (ApplyClosedStretchPiece for a closed piece). Such a
-//   piece, unless it is a near material face, also adds sign x blocked_area / open_volume times the velocity along the
-//   axis at its centre of the solid that blocks it to that solid's coefficients R, for the force report only: the
-//   nearest solid of finite slip length within 1.5 cell widths of the centre, not a domain box, the lower index on a
-//   tie, and none for a piece on a closed side of a domain box or when that solid is free (ApplyFixedSolidStretchTerm).
+//   axis at the piece's centre, R xi, to the coefficients R of that solid, and nothing to rate_from_solids. An open
+//   piece whose blocked part a free solid blocks (the nearest solid as below) moves that part with xi the same way:
+//   sign x blocked_area / open_volume on R at the piece's centre, and nothing to rate_from_solids
+//   (ApplyOpenStretchPiece). Every other piece adds sign x solid_volume_rate / open_volume to rate_from_solids, the
+//   value pressure's flow imbalance adds for the same piece: the known flow of a fixed or driven solid
+//   (ApplyClosedStretchPiece for a closed piece). Such a piece, unless it is a near material face, also adds sign x
+//   blocked_area / open_volume times the velocity along the axis at its centre of the solid that blocks it to that
+//   solid's coefficients R, for the force report only: the nearest solid of finite slip length within 1.5 cell widths
+//   of the centre, not a domain box, the lower index on a tie, and none for a piece on a closed side of a domain box
+//   or when that solid is free (ApplyFixedSolidStretchTerm).
 //   A point that reads a free solid stores a free solid, so a fixed or driven solid's term never folds a free solid's
 //   motion: of two free solids it stores the lower solid index and folds the other into rate_from_solids at its motion
 //   before pressure (ApplyFinalSolidTerms). A point that reads no free solid stores the fixed or driven solid of the

@@ -78,10 +78,20 @@ enum class BoxKind : std::uint8_t {
              // derivatives stick to the box and the Omega parts of R cancel.
   kTwoCells,  // 0.25 m wide at (0.5, 0.5, 0.5), planes at 0.375 and 0.625. The face of the box is wider than a cell, so
               // the point Q of a stick is off the centre of the face and R has Omega parts.
+  kCornerInCell,  // x and y in [0.375, 0.53125], z in [0.4375, 0.6875], centre (0.453125, 0.453125, 0.5625): its
+                  // corner column enters the cell (4, 4, 4) a quarter cell along x and y, and blocks part of the cell's
+                  // low x piece. Its z planes are off the cell planes, so the piece's corners at y = 0.5 are inside.
 };
 
 // The free box at rest.
 contact::Box BuildFreeBox(BoxKind kind) {
+  if (kind == BoxKind::kCornerInCell) {
+    return {
+        .center = {.x = 0.453125, .y = 0.453125, .z = 0.5625},
+        .axes = {.xx = 1.0, .xy = 0.0, .xz = 0.0, .yx = 0.0, .yy = 1.0, .yz = 0.0, .zx = 0.0, .zy = 0.0, .zz = 1.0},
+        .half_size = {.x = 0.078125, .y = 0.078125, .z = 0.125},
+    };
+  }
   const bool is_wide = kind == BoxKind::kTwoCells;
   const double half_width = is_wide ? 0.125 : 0.0625;
   return {
@@ -400,6 +410,58 @@ TEST(BuildRatePoints, FreeBoxClosedPieceOffTheAxis_StretchPointStoresTheTurnOfTh
         beside_wide.solid.coefficients[value],
         wide_expected[value],
         1e-15 + (1e-13 * std::abs(wide_expected[value]))
+    ) << "value "
+      << value;
+  }
+}
+
+// A stretch point reads the part of an open piece that a free solid blocks at the solid's unknown motion, R xi, as it
+// reads a closed piece, and not at the motion before pressure: the part's flow is sign x blocked_area / open_volume x
+// R(piece centre), which the point stores beside it, and rate_from_solids holds nothing of it. The cell (4, 4, 4) of
+// the corner box's scene, x, y and z in [0.5, 0.625], holds the box's corner column x and y in [0.5, 0.53125]: open
+// volume 15/16 w^3. Its low x piece at x = 0.5 is on the box for y in [0.5, 0.53125], a quarter of its area (sign -1:
+// -0.25 w^2 / (15/16 w^3) = -32/15 1/m). The piece's centre (0.5, 0.5625, 0.5625) has the arm (0.046875, 0.109375, 0)
+// from the box's origin: arm x e_x = (0, 0, -0.109375), so R = -32/15 x (1, 0, 0, 0, 0, -0.109375) = (-32/15, 0, 0,
+// 0, 0, 7/30). The piece's solid flow is the blocked part's at the motion before pressure, 0.25 w^2 x 0.3 m3/s: read
+// through rate_from_solids, as the stretch points read it before the rule, it gives -0.64 1/s and no R.
+TEST(BuildRatePoints, FreeBoxPartlyBlockedPiece_StretchPointStoresTheBoxMotion) {
+  const std::optional<SolidsScene> corner =
+      BuildSolidsScene(ComputeTranslation, {.x = 0.0, .y = 0.0, .z = 0.0}, false, BoxKind::kCornerInCell);
+  ASSERT_TRUE(corner.has_value());
+  const grid::GridTables tables = corner->fixture->staggered_grid().tables(RunOn::kCpu);
+  const grid::CellPlaceIndex cell =
+      grid::FindCellPlace(tables, grid::ToCellId(grid::SizeLevel{0}, {.x = 4, .y = 4, .z = 4}));
+  ASSERT_NE(cell.value, grid::kNoIndex);
+  // The cell's low x piece: the X piece whose high end is the cell.
+  grid::FacePlaceIndex low_x_piece{.value = grid::kNoIndex};
+  const grid::CellFacePieces pieces = grid::FindFacePieces(tables, cell);
+  for (int piece_number = 0; piece_number < pieces.count; ++piece_number) {
+    const grid::FacePlaceIndex face = pieces.faces[piece_number];
+    const bool is_low_x_piece = grid::ToAxis(face) == Axis::kX && grid::FindCellLow(tables, face).value != cell.value;
+    if (is_low_x_piece) {
+      low_x_piece = face;
+    }
+  }
+  ASSERT_NE(low_x_piece.value, grid::kNoIndex);
+  const double piece_area = kCellWidth * kCellWidth;
+  pressure::FacePieceGeometry& piece =
+      pressure::ToPressureArrays(corner->fixture->pressure_buffers()).face_piece_geometry.data()[low_x_piece.value];
+  ASSERT_NEAR(piece.open_area, 0.75 * piece_area, 1e-15 * piece_area);
+  const double cell_volume = piece_area * kCellWidth;
+  const double open_volume = corner->fixture->geometry.cells->data()[cell.value].open_volume;
+  ASSERT_NEAR(open_volume, 0.9375 * cell_volume, 1e-15 * cell_volume);
+  const double blocked_volume_rate = 0.25 * piece_area * ComputeTranslation({}).x;
+  piece.solid_volume_rate = blocked_volume_rate;
+  const CellStretchX beside_corner = BuildCellStretchX(*corner, {.x = 4, .y = 4, .z = 4});
+  ASSERT_TRUE(beside_corner.is_built);
+  EXPECT_EQ(beside_corner.solid.solid_index, kBoxSolidIndex);
+  EXPECT_EQ(beside_corner.point.rate_from_solids, 0.0);
+  const std::array<double, 6> corner_expected = {-32.0 / 15.0, 0.0, 0.0, 0.0, 0.0, 7.0 / 30.0};
+  for (std::size_t value = 0; value < corner_expected.size(); ++value) {
+    EXPECT_NEAR(
+        beside_corner.solid.coefficients[value],
+        corner_expected[value],
+        1e-15 + (1e-13 * std::abs(corner_expected[value]))
     ) << "value "
       << value;
   }

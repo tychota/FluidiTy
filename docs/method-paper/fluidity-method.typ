@@ -5954,7 +5954,10 @@ the motion before pressure with a weight $2 mu V_"cell"$ that grows with the vis
 then stop growing with $mu$. A cube that sinks in a closed box of syrup, read that way, keeps 10.7 % of its speed
 after a step at $mu = 10^3$ Pa s and still 6.5 % at $10^6$ Pa s, where the share should fall as $1 \/ mu$; read at
 $bold(xi)$, it keeps 4.2 % and 0.0045 %. Both forms give a symmetric and positive $M + Delta t thin E^T W E$. A
-piece that the solid blocks only in part keeps the blocked part in $bold(g)$ at $bold(xi)_"before"$.
+piece that the solid blocks only in part, its nearest solid within 1.5 cell widths, is read the same way: its blocked
+area $A_b$ puts $plus.minus A_b \/ V_"open"$ times $R(y) bold(xi)$ into the rate and nothing into $bold(g)$. Kept in
+$bold(g)$ at $bold(xi)_"before"$, the blocked parts of a sphere settling in syrup, whose motion before pressure holds a
+step of gravity, move faster than the sphere, and the sphere falls 3.6 times too fast.
 
 *A sealed gas blob.* Gas with $p V^gamma$ constant obeys $Delta q = -gamma p_0 Delta V \/ V$ for a small change about
 the background pressure $p_0$ of the blob (its absolute pressure, `background_pressure`, not the atmosphere's). Liquid
