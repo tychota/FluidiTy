@@ -463,6 +463,81 @@ TEST(BuildRatePoints, StretchAtTheDrivenSides_HoldsTheSolidFlow) {
   EXPECT_EQ(low_side_point_count, 16);
 }
 
+// The push on a fixed or driven solid sums every rate point that stores it, so a stretch point whose piece the solid
+// blocks stores its coefficients R, for the report only. In the channel of 2 x 2 x 4 cells of 0.25 m (the domain box
+// index 0, the base 1 below z 0, the plate 2 at z 1, both on open sides of the domain box), the z point of each top
+// cell has the plate's closed piece on its high side, of area w^2 over an open volume of w^3: R = +1 / w = 4 1/m on
+// V_z, and on Omega 4 x (arm.y, -arm.x, 0), the arm from the plate's origin to the piece's centre. The z point of each
+// bottom cell stores the base with -4 on V_z. No other point stores a solid: the x end pieces lie on the domain box's
+// closed x sides and the y side pieces on its closed y sides, which the domain box itself blocks.
+TEST(BuildRatePoints, StretchPointBesideAFixedOrDrivenSolid_StoresItsCoefficients) {
+  const std::unique_ptr<Fixture> fixture = BuildFixture(
+      testing::ShearChannelSettings{
+          .n = 4,
+          .top_speed = 1.0,
+          .profile = [](double height) {
+            return height;
+          },
+      }
+  );
+  ASSERT_NE(fixture, nullptr);
+  ASSERT_EQ(fixture->scene->solids.size(), 3U);
+  const std::expected<void, ViscosityFailure> built = BuildRatePoints(fixture->inputs(), fixture->buffers());
+  ASSERT_TRUE(built.has_value());
+  const RatePointsSnapshot snapshot = ReadRatePoints(fixture->buffers());
+  const grid::GridTables tables = fixture->staggered_grid().tables(RunOn::kCpu);
+  const ViscosityArrays& arrays = fixture->buffers().arrays();
+  constexpr double kCellWidth = 0.25;  // m.
+  constexpr std::int32_t kBaseIndex = 1;
+  constexpr std::int32_t kPlateIndex = 2;
+  int top_point_count = 0;
+  int bottom_point_count = 0;
+  for (std::size_t point_index = 0; point_index < snapshot.points.size(); ++point_index) {
+    const DeformationRatePoint& point = snapshot.points[point_index];
+    if (point.kind != RatePointKind::kStretch) {
+      continue;
+    }
+    const Vec3 centre = grid::ComputeCellCenter(tables, grid::FindCellPlace(tables, point.cell));
+    const bool is_top_z_point = point.first_axis == Axis::kZ && centre.z > 1.0 - kCellWidth;
+    const bool is_bottom_z_point = point.first_axis == Axis::kZ && centre.z < kCellWidth;
+    const std::int32_t stored_solid = arrays.solid_index_of_point.data()[point_index];
+    if (!is_top_z_point && !is_bottom_z_point) {
+      EXPECT_EQ(stored_solid, -1) << "rate point " << point_index;
+      continue;
+    }
+    top_point_count += is_top_z_point ? 1 : 0;
+    bottom_point_count += is_bottom_z_point ? 1 : 0;
+    const std::int32_t expected_solid = is_top_z_point ? kPlateIndex : kBaseIndex;
+    ASSERT_EQ(stored_solid, expected_solid) << "rate point " << point_index;
+    // The stored coefficients carry the scale sqrt(step duration x weight); the plain R is the stored over it.
+    const double scale = std::sqrt(fixture->scene->step_duration * point.point_weight);
+    ASSERT_GT(scale, 0.0);
+    const double coefficient_on_solid = is_top_z_point ? 1.0 / kCellWidth : -1.0 / kCellWidth;
+    const Vec3 piece_centre = {
+        .x = centre.x,
+        .y = centre.y,
+        .z = centre.z + (is_top_z_point ? 0.5 : -0.5) * kCellWidth,
+    };
+    const Vec3 arm =
+        piece_centre - fixture->scene->solids[static_cast<std::size_t>(expected_solid)].pose_at_step_start.origin;
+    const std::array<double, 6> expected_coefficients = {
+        0.0,
+        0.0,
+        coefficient_on_solid,
+        coefficient_on_solid * arm.y,
+        -coefficient_on_solid * arm.x,
+        0.0,
+    };
+    for (std::size_t value = 0; value < expected_coefficients.size(); ++value) {
+      const double stored = arrays.solid_point_coefficients.data()[(point_index * 6) + value];
+      EXPECT_NEAR(stored / scale, expected_coefficients[value], 1e-12)
+          << "rate point " << point_index << " value " << value;
+    }
+  }
+  EXPECT_EQ(top_point_count, 4);
+  EXPECT_EQ(bottom_point_count, 4);
+}
+
 TEST(BuildRatePoints, SurfaceCellWithCentreInAir_KeepsStretchPoints) {
   // A column of syrup of 4 x 4 x 8 cells of 0.025 m with the surface at 0.13 m, in the cell layer of z 0.125 to 0.15 m
   // whose centre, 0.1375 m, lies in air: those 16 cells are kAir with 0.2 of their volume liquid and hold no equation.

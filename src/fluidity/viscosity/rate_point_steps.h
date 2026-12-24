@@ -76,8 +76,9 @@
 //          ApplyDerivativeTerms, SolidRecordInputs, FindMaterialFaceEntry, FindFreeSolidEntry, kSolidCoefficientCount,
 //          PointSolid, SolidTermSet, FindSolidOrigin, ApplySolidTerm, ApplyFinalSolidTerms, FindFreeSolidAtFace,
 //          ComputeIsBlockingMaterialEntry, ComputeBlockingMaterialEntryCount, StretchAxisTerms,
-//          ApplyBlockingMaterialStretchPiece, ApplyBlockingMaterialCoefficients, ApplyClosedStretchPiece,
-//          StretchPieceResult, ApplyStretchPiece
+//          kBlockingSolidReach, ComputeIsOnDomainBoxPlane, FindBlockingSolidOfPiece, ApplyFixedSolidStretchTerm,
+//          FindStoredSolidTerms, ApplyBlockingMaterialStretchPiece, ApplyBlockingMaterialCoefficients,
+//          ApplyClosedStretchPiece, StretchPieceResult, ApplyStretchPiece
 // Uses:    Axis (base/axis.h), FLUIDITY_CPU_AND_GPU (base/cpu_and_gpu.h), math::IsFinite (base/scalar_math.h),
 //          GridTables, FindCellLow, ToCellId, ToAxis, FindCellPlace, FindFacePlace, ComputeFaceArea,
 //          ComputeFacePosition, ComputeCellCenter, ComputeCellWidth (grid/grid_tables.h), FindFacePieces,
@@ -1358,7 +1359,131 @@ ComputeStretchCoefficientCount(const EdgeShearInputs& inputs, grid::CellPlaceInd
 struct StretchAxisTerms {
   double rate_from_solids = 0;  // 1/s.
   SolidTermSet free_solid_terms{};
+  // The coefficients R of the fixed or driven solids that block the pieces, for the force report only (their known
+  // flow is in rate_from_solids). A third solid finds no room and is not reported; is_over_full is not read here.
+  SolidTermSet fixed_solid_terms{};
 };
+
+// How far from the centre of a face piece the solid that blocks part of it is looked for, in widths of the piece's
+// cell (FindBlockingSolidOfPiece).
+inline constexpr double kBlockingSolidReach = 1.5;
+
+// Whether `point` (m, world) lies on a closed side of a domain box among inputs.solids (FindDomainBoxFacePlane), within
+// kSolidPlaneTolerance x `cell_width` (m).
+FLUIDITY_CPU_AND_GPU inline bool
+ComputeIsOnDomainBoxPlane(const EdgeShearInputs& inputs, Vec3 point, double cell_width) {
+  const double tolerance_length = kSolidPlaneTolerance * cell_width;
+  for (int solid_index = 0; solid_index < inputs.solid_count; ++solid_index) {
+    const contact::Solid& solid = inputs.solids[solid_index];
+    if (solid.shape != contact::SolidShape::kDomainBox) {
+      continue;
+    }
+    for (int face_number = 0; face_number < ComputeSolidFacePlaneCount(solid); ++face_number) {
+      const SolidFacePlane side = FindDomainBoxFacePlane(solid, face_number);
+      if (side.is_valid && math::Abs(math::ComputeAlongAxis(point, side.axis) - side.plane) <= tolerance_length) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// The solid that blocks the part of the face piece `face` that is not open, for the stretch point's stored R: of the
+// solids of a finite slip length (a solid_slip_length of +infinity, free slip, is left out, and a null array means 0
+// for every solid) other than a domain box, the one whose ComputeDistanceToSolid from the piece's centre at its start
+// pose is the smallest and at most kBlockingSolidReach x `cell_width` (m), the lowest solid index on a tie. -1 when
+// none is in reach, and for a piece whose centre lies on a closed side of a domain box (ComputeIsOnDomainBoxPlane): the
+// domain box blocks it, and a solid near such a piece is not what blocks it.
+// Example: an X piece whose centre lies 0.4 of a cell width outside a fixed box, the domain box's closed sides 3 widths
+//   away: the box.
+FLUIDITY_CPU_AND_GPU inline int
+FindBlockingSolidOfPiece(const EdgeShearInputs& inputs, grid::FacePlaceIndex face, double cell_width) {
+  const Vec3 centre = grid::ComputeFacePosition(inputs.tables, face);
+  if (ComputeIsOnDomainBoxPlane(inputs, centre, cell_width)) {
+    return -1;
+  }
+  const double reach = kBlockingSolidReach * cell_width;
+  int nearest_solid_index = -1;
+  double nearest_distance = 0.0;
+  for (int solid_index = 0; solid_index < inputs.solid_count; ++solid_index) {
+    const contact::Solid& solid = inputs.solids[solid_index];
+    if (solid.shape == contact::SolidShape::kDomainBox) {
+      continue;
+    }
+    const double slip_length = inputs.solid_slip_length == nullptr ? 0.0 : inputs.solid_slip_length[solid_index];
+    if (!math::IsFinite(slip_length)) {
+      continue;
+    }
+    const double distance = contact::ComputeDistanceToSolid(solid, solid.pose_at_step_start, centre).distance;
+    const bool is_in_reach = distance <= reach;
+    const bool is_nearer = nearest_solid_index < 0 || distance < nearest_distance;
+    if (is_in_reach && is_nearer) {
+      nearest_solid_index = solid_index;
+      nearest_distance = distance;
+    }
+  }
+  return nearest_solid_index;
+}
+
+// Adds to terms.fixed_solid_terms the coefficients R of the part of the face piece `face` of the active cell at `cell`
+// that a fixed or driven solid blocks: sign x blocked_area / open_volume (blocked_area the piece's area less its open
+// area) times that solid's velocity along the piece's axis at the piece's centre, with the arm from the solid's origin
+// to the centre (ApplySolidTerm). The known flow of that part is already in terms.rate_from_solids, through the piece's
+// solid_rate, and is not added again. Adds nothing when the blocked area is at most kSolidPlaneTolerance of the area,
+// for a near material face (its blocked part is the material's), and when the blocking solid
+// (FindBlockingSolidOfPiece) is none or a free solid.
+// Why: the push on a solid, -dt R^T E_s^T W (E x + g), sums the rate points that store it, and a stretch point reads a
+//   fixed or driven solid through the blocked flow of its pieces, which carries the viscous normal stress on the
+//   solid. Without it a plate tilted by theta reports only the shear point's share of the tangential stress,
+//   cos^2(2 theta): a quarter at 30 degrees.
+// Requires: the cell's open volume is above 0 and finite.
+FLUIDITY_CPU_AND_GPU inline void ApplyFixedSolidStretchTerm(
+    const EdgeShearInputs& inputs,
+    grid::CellPlaceIndex cell,
+    grid::FacePlaceIndex face,
+    StretchAxisTerms& terms
+) {
+  // Step 1: the blocked part of the piece, and the solid that blocks it.
+  const grid::GridTables& tables = inputs.tables;
+  const double piece_area = grid::ComputeFaceArea(tables, face);
+  const double blocked_area = piece_area - inputs.geometry.face_pieces[face.value].open_area;
+  const bool has_blocked_part = blocked_area > kSolidPlaneTolerance * piece_area;
+  if (!has_blocked_part || FindMaterialFaceEntry(inputs.records, face) >= 0) {
+    return;
+  }
+  const double cell_width =
+      grid::ComputeCellWidth(tables.frame, grid::ToSizeLevel(tables, grid::ToCellBlockIndex(cell)));
+  const int blocking_solid_index = FindBlockingSolidOfPiece(inputs, face, cell_width);
+  if (blocking_solid_index < 0 || FindFreeSolidEntry(inputs.records, blocking_solid_index) >= 0) {
+    return;
+  }
+  // Step 2: its coefficients R; the known rate ApplySolidTerm gives is already in the piece's solid_rate.
+  const bool is_high_side = grid::FindCellLow(tables, face).value == cell.value;
+  const double side_sign = is_high_side ? 1.0 : -1.0;
+  const double open_volume = inputs.geometry.cells[cell.value].open_volume;
+  const double coefficient_on_solid = side_sign * blocked_area / open_volume;
+  double known_rate_in_solid_rate = 0.0;
+  ApplySolidTerm(
+      inputs,
+      blocking_solid_index,
+      coefficient_on_solid,
+      grid::ToAxis(face),
+      grid::ComputeFacePosition(tables, face),
+      0.0,
+      terms.fixed_solid_terms,
+      known_rate_in_solid_rate
+  );
+}
+
+// The solid terms a stretch point stores: those of the free solids when it reads one, else those of the fixed or driven
+// solids. A fixed or driven solid's R is for the report only, so it never takes the place of a free solid's.
+FLUIDITY_CPU_AND_GPU inline const SolidTermSet& FindStoredSolidTerms(const StretchAxisTerms& terms) {
+  const bool has_free_solid = terms.free_solid_terms.count > 0;
+  if (has_free_solid) {
+    return terms.free_solid_terms;
+  }
+  return terms.fixed_solid_terms;
+}
 
 // Adds the known part of the face piece `face` of the active cell at `cell` to terms.rate_from_solids when one or more
 // blocking sets hold the piece (ComputeIsBlockingMaterialEntry): each set's material moves with its own unknown w, so
@@ -1442,8 +1567,9 @@ struct StretchPointOutputs {
 // (m3), FindFreeSolidAtFace) moves with the solid's unknown motion xi: it adds sign x area / open_volume times the
 // solid's velocity along the axis at the piece's centre to that solid's terms in terms.free_solid_terms
 // (ApplySolidTerm), and nothing to terms.rate_from_solids. Any other piece adds its `solid_rate` (1/s, sign x
-// solid_volume_rate / open_volume) to terms.rate_from_solids. A piece that blocking sets hold is read before this, by
-// ApplyBlockingMaterialStretchPiece. Requires: the cell's open volume is above 0 and finite.
+// solid_volume_rate / open_volume) to terms.rate_from_solids, and, unless it is a near material face, the coefficients
+// R of the fixed or driven solid that blocks it (ApplyFixedSolidStretchTerm). A piece that blocking sets hold is read
+// before this, by ApplyBlockingMaterialStretchPiece. Requires: the cell's open volume is above 0 and finite.
 FLUIDITY_CPU_AND_GPU inline void ApplyClosedStretchPiece(
     const EdgeShearInputs& inputs,
     grid::CellPlaceIndex cell,
@@ -1458,6 +1584,7 @@ FLUIDITY_CPU_AND_GPU inline void ApplyClosedStretchPiece(
   const int free_solid_index = is_near_material_face ? -1 : FindFreeSolidAtFace(inputs, face, cell_width);
   if (free_solid_index < 0) {
     terms.rate_from_solids += solid_rate;
+    ApplyFixedSolidStretchTerm(inputs, cell, face, terms);
     return;
   }
   // The piece moves with the free solid: its flow is area x R xi at its centre.
@@ -1487,8 +1614,9 @@ struct StretchPieceResult {
 
 // Adds face piece `face` of `cell` to the stretch point of its axis: an open piece gives a coefficient on its own w
 // (returned), and its known flow joins terms.rate_from_solids unless blocking sets move part of it
-// (ApplyBlockingMaterialStretchPiece); a closed piece goes to ApplyClosedStretchPiece. Fails as
-// ComputeStretchPieceValues does.
+// (ApplyBlockingMaterialStretchPiece), with the coefficients R of the fixed or driven solid that blocks the rest of it
+// (ApplyFixedSolidStretchTerm); a closed piece goes to ApplyClosedStretchPiece. Fails as ComputeStretchPieceValues
+// does.
 FLUIDITY_CPU_AND_GPU inline StretchPieceResult ApplyStretchPiece(
     const EdgeShearInputs& inputs,
     grid::CellPlaceIndex cell,
@@ -1512,6 +1640,7 @@ FLUIDITY_CPU_AND_GPU inline StretchPieceResult ApplyStretchPiece(
   }
   if (is_open) {
     terms.rate_from_solids += values.solid_rate;
+    ApplyFixedSolidStretchTerm(inputs, cell, face, terms);
     return result;
   }
   ApplyClosedStretchPiece(inputs, cell, face, values.solid_rate, terms);
@@ -1532,9 +1661,15 @@ FLUIDITY_CPU_AND_GPU inline StretchPieceResult ApplyStretchPiece(
 //   moves with the solid's unknown motion xi: it adds sign x area / open_volume times the solid's velocity along the
 //   axis at the piece's centre, R xi, to the coefficients R of that solid, and nothing to rate_from_solids. Every other
 //   piece adds sign x solid_volume_rate / open_volume to rate_from_solids, the value pressure's flow imbalance adds for
-//   the same piece: the known flow of a fixed or driven solid (ApplyClosedStretchPiece for a closed piece). A point
-//   that reads two free solids stores the lower solid index and folds the other into rate_from_solids at its motion
-//   before pressure (ApplyFinalSolidTerms). The weight is ComputeStretchWeight(viscosity, filled_volume).
+//   the same piece: the known flow of a fixed or driven solid (ApplyClosedStretchPiece for a closed piece). Such a
+//   piece, unless it is a near material face, also adds sign x blocked_area / open_volume times the velocity along the
+//   axis at its centre of the solid that blocks it to that solid's coefficients R, for the force report only: the
+//   nearest solid of finite slip length within 1.5 cell widths of the centre, not a domain box, the lower index on a
+//   tie, and none for a piece on a closed side of a domain box or when that solid is free (ApplyFixedSolidStretchTerm).
+//   A point that reads a free solid stores a free solid, so a fixed or driven solid's term never folds a free solid's
+//   motion: of two free solids it stores the lower solid index and folds the other into rate_from_solids at its motion
+//   before pressure (ApplyFinalSolidTerms). A point that reads no free solid stores the fixed or driven solid of the
+//   lower index; the other's share is not reported. The weight is ComputeStretchWeight(viscosity, filled_volume).
 // Why: the flow imbalance of pressure holds a free solid's flow at xi (its geometry's solid_volume_rate, the flow at
 //   xi_before, plus the push times the change of the motion) and a blocking material's at w (blocked_area x w in place
 //   of its coverage in solid_volume_rate), so the stretch points read the same flows at xi and w, and the viscous
@@ -1607,7 +1742,7 @@ FLUIDITY_CPU_AND_GPU inline RatePointItemResult BuildStretchPointsOfCell(
       next_coefficient += written_count;
       axis_coefficient_count += written_count;
     }
-    outputs.solids[axis_number] = ApplyFinalSolidTerms(inputs, terms.free_solid_terms, terms.rate_from_solids);
+    outputs.solids[axis_number] = ApplyFinalSolidTerms(inputs, FindStoredSolidTerms(terms), terms.rate_from_solids);
     if (!math::IsFinite(terms.rate_from_solids)) {
       return {.error = ViscosityError::kNotFinite, .magnitude = terms.rate_from_solids};
     }
