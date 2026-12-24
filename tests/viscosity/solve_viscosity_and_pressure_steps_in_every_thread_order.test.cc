@@ -33,7 +33,9 @@
 #include <utility>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on_call.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/testing/thread_replay.h"
@@ -251,6 +253,97 @@ struct ReplayCall {
   int read_count = 0;
 };
 
+// The value a poisoned double array holds: a NaN, so a replay that reads a value it never wrote fails its comparison.
+constexpr double kPoisonValue = std::numeric_limits<double>::quiet_NaN();
+// The byte of a poisoned integer array: every entry reads as 0xA5A5..., which no index, mark or count takes.
+constexpr int kPoisonByte = 0xA5;
+
+void ApplyPoisonToValues(double* values, std::size_t count) {
+  if (values != nullptr) {
+    std::fill_n(values, count, kPoisonValue);
+  }
+}
+
+void ApplyPoisonToBuffer(Buffer<double>& buffer) {
+  ApplyPoisonToValues(buffer.data(), buffer.size());
+}
+
+void ApplyPoisonToCellValues(grid::CellValues<double>& values) {
+  ApplyPoisonToBuffer(values.buffer());
+}
+
+void ApplyPoisonToFaceValues(grid::FaceValues<double>& values) {
+  ApplyPoisonToBuffer(values.buffer());
+}
+
+// Fills every working array of the buffers and every output of the call with poison, before a replay. A replay runs
+// on the buffers that the CPU call before it left with the CPU's own values, so a launch that reads an array it never
+// wrote would read the CPU's bits and pass; with the arrays poisoned it reads poison and the replay fails. Not
+// poisoned: what the build of the rate points and the caller write before the solve (the rate points, their lists,
+// the near faces' and free solids' inputs and the face inertia).
+void ApplyPoisonToWorkingArrays(JointRun& run) {
+  ViscosityArrays& arrays = run.fixture->buffers().arrays();
+  ApplyPoisonToCellValues(arrays.pressure_candidate);
+  ApplyPoisonToCellValues(arrays.imbalance);
+  ApplyPoisonToCellValues(arrays.pressure_diagonal);
+  for (grid::CellValues<double>& direction : arrays.kept_directions) {
+    ApplyPoisonToCellValues(direction);
+  }
+  for (grid::CellValues<double>& response : arrays.kept_responses) {
+    ApplyPoisonToCellValues(response);
+  }
+  ApplyPoisonToBuffer(arrays.point_rate);
+  ApplyPoisonToBuffer(arrays.power_partials);
+  ApplyPoisonToFaceValues(arrays.velocity_diagonal);
+  ApplyPoisonToFaceValues(arrays.base_momentum);
+  ApplyPoisonToFaceValues(arrays.momentum);
+  ApplyPoisonToFaceValues(arrays.candidate_velocity);
+  ApplyPoisonToFaceValues(arrays.error);
+  ApplyPoisonToFaceValues(arrays.scaled_error);
+  ApplyPoisonToFaceValues(arrays.direction);
+  ApplyPoisonToFaceValues(arrays.operator_output);
+  for (Buffer<double>& blob_vector : arrays.sealed_gas_blob_vectors) {
+    ApplyPoisonToBuffer(blob_vector);
+  }
+  ApplyPoisonToBuffer(arrays.material_face_vectors);
+  ApplyPoisonToBuffer(arrays.free_solid_vectors);
+  ApplyPoisonToBuffer(arrays.material_face_momentum);
+  ApplyPoisonToBuffer(arrays.material_face_velocity);
+  ApplyPoisonToBuffer(arrays.blocking_material_velocity);
+  ApplyPoisonToBuffer(arrays.blocking_material_push);
+  ApplyPoisonToBuffer(arrays.free_solid_momentum);
+  ApplyPoisonToBuffer(arrays.free_solid_motion);
+  ApplyPoisonToBuffer(arrays.free_solid_push);
+  ApplyPoisonToBuffer(arrays.free_solid_blocks);
+  ApplyPoisonToBuffer(arrays.free_solid_factors);
+  ApplyPoisonToBuffer(arrays.solid_push_partials);
+  ApplyPoisonToBuffer(arrays.push_on_solids);
+  const Vec3 poison_vector = {.x = kPoisonValue, .y = kPoisonValue, .z = kPoisonValue};
+  for (std::size_t solid = 0; solid < arrays.push_on_solids_cpu.size(); ++solid) {
+    arrays.push_on_solids_cpu.data()[solid] = {.push = poison_vector, .turning_push = poison_vector};
+  }
+  if (arrays.blocking_face_marks_cpu.data() != nullptr) {
+    std::fill_n(
+        arrays.blocking_face_marks_cpu.data(),
+        arrays.blocking_face_marks_cpu.size(),
+        std::uint8_t{kPoisonByte}
+    );
+  }
+  HeldSolvedArrays& solved = *run.solved;
+  ApplyPoisonToCellValues(*solved.arrays.pressure);
+  ApplyPoisonToFaceValues(*solved.arrays.velocity_after_pressure);
+  ApplyPoisonToValues(solved.arrays.sealed_gas_pressure.data(), solved.arrays.sealed_gas_pressure.size());
+  ApplyPoisonToValues(
+      solved.arrays.blocking_material_velocity_after_pressure.data(),
+      solved.arrays.blocking_material_velocity_after_pressure.size()
+  );
+  ApplyPoisonToValues(
+      solved.extra.material_face_velocity_after_solve.data(),
+      solved.extra.material_face_velocity_after_solve.size()
+  );
+  ApplyPoisonToValues(solved.extra.free_solid_motion.data(), solved.extra.free_solid_motion.size());
+}
+
 ReplayCall SolveOnReplay(
     JointRun& run,
     const ViscositySettings& settings,
@@ -258,6 +351,7 @@ ReplayCall SolveOnReplay(
     grid::ReplayLaunch launch,
     CallbackMode mode
 ) {
+  ApplyPoisonToWorkingArrays(run);
   const Callbacks callbacks(cancel);
   const OnInnerSolveStarting no_starting;
   const OnInnerSolveFinished no_finished;

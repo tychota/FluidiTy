@@ -198,8 +198,9 @@ class Runner {
     ViscosityArrays& arrays = run_.buffers.arrays();
     const JointStageArgs no_args;
     const InnerStageArgs no_inner_args;
+    // One thread for each unknown: the face places' diagonals, the near faces' and the free solids' factors.
     if (const std::expected<void, ViscosityFailure> diagonal =
-            LaunchInner(InnerSolveStage::kDiagonal, no_inner_args, counts_.face_places);
+            LaunchInner(InnerSolveStage::kDiagonal, no_inner_args, ComputeUnknownCount(run_.state.inner));
         !diagonal.has_value()) {
       return diagonal;
     }
