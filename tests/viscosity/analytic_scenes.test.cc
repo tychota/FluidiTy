@@ -49,6 +49,7 @@
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
+#include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
 #include "fluidity/viscosity/viscous_solid_types.h"
 
@@ -442,6 +443,10 @@ struct ShearForceMeasurement {
   double plate_relative_error = 0;  // |plate_stress - Couette stress| / Couette stress.
   double base_relative_error = 0;
   double domain_box_push_x = 0;  // N s, the domain box's push along x over the step: the sticking end walls'.
+  // N s, the parts of domain_box_push_x that the rate points of the cells in the low half (x below half the channel's
+  // length) and in the high half give: the push on the wall at x 0 and on the wall at the far end, apart.
+  double low_end_push_x = 0;
+  double high_end_push_x = 0;
   StepsCost cost;
 };
 
@@ -451,6 +456,31 @@ struct ShearForceMeasurement {
 constexpr std::size_t kDomainBoxSolidEntry = 0;
 constexpr std::size_t kBaseSolidEntry = 1;
 constexpr std::size_t kPlateSolidEntry = 4;
+
+// The pushes along x of the domain box from the rate points of the cells of `run` whose centre lies below and above
+// `middle_x` (m), over a step of `step_duration` s: for each point that stores the domain box, minus its stored
+// coefficient along x times its scaled rate after the step, sqrt(dt W) x the rate, as the push of the library sums
+// them.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): a duration and a position, named at the one call.
+std::pair<double, double> ComputeDomainBoxPushByHalf(const AnalyticRun& run, double step_duration, double middle_x) {
+  const grid::GridTables tables = run.fixture->staggered_grid().tables(RunOn::kCpu);
+  const RatePointsSnapshot snapshot = ReadRatePoints(run.fixture->buffers());
+  const ViscosityArrays& arrays = run.fixture->buffers().arrays();
+  double low_push = 0.0;
+  double high_push = 0.0;
+  for (std::size_t index = 0; index < snapshot.points.size(); ++index) {
+    if (std::cmp_not_equal(arrays.solid_index_of_point.data()[index], kDomainBoxSolidEntry)) {
+      continue;
+    }
+    const DeformationRatePoint& point = snapshot.points[index];
+    const double rate = ComputeRateOfPoint(snapshot, point, *run.solved->arrays.velocity_after_pressure);
+    const double coefficient_x = arrays.solid_point_coefficients.data()[index * kSolidPointValues];
+    const double push_part = -coefficient_x * std::sqrt(step_duration * point.point_weight) * rate;
+    const double centre_x = grid::ComputeCellCenter(tables, grid::FindCellPlace(tables, point.cell)).x;
+    (centre_x < middle_x ? low_push : high_push) += push_part;
+  }
+  return {low_push, high_push};
+}
 
 // The area (m2) that a flat solid of the channel pushes through: `length_x` m along x, `width_y` m across, over cells
 // `cell_width` m wide next to it. Each XZ edge point between two cells next to the solid pushes it with weight x rate x
@@ -514,6 +544,10 @@ ComputeShearForceErrors(const TwoViscosityCase& shear_case, int x_cell_count, co
       -cost->last_push_on_solids[kPlateSolidEntry].push.x / (shear_case.step_duration * plate_area);
   measurement.base_stress = cost->last_push_on_solids[kBaseSolidEntry].push.x / (shear_case.step_duration * base_area);
   measurement.domain_box_push_x = cost->last_push_on_solids[kDomainBoxSolidEntry].push.x;
+  const std::pair<double, double> end_pushes =
+      ComputeDomainBoxPushByHalf(*run, shear_case.step_duration, 0.5 * length_x);
+  measurement.low_end_push_x = end_pushes.first;
+  measurement.high_end_push_x = end_pushes.second;
   measurement.plate_relative_error = std::abs(measurement.plate_stress - expected_stress) / expected_stress;
   measurement.base_relative_error = std::abs(measurement.base_stress - expected_stress) / expected_stress;
   if (!std::isfinite(measurement.plate_relative_error) || !std::isfinite(measurement.base_relative_error)) {
@@ -600,11 +634,12 @@ TEST(AnalyticScenes, DISABLED_LinearShearSizeChange_ForceAtRatio1000N16_KnownOpe
 
 // The sticking end walls of the size-change channel at the ratio 1 take no push along x: the Couette flow has no
 // normal stress (du/dx is 0), and the X faces through the walls carry the flow they are given, in the velocity before
-// pressure and in the geometry. Before the fitted solid point read that given flow, a big cell's fit beside an end read
-// the wall at rest along x where the given profile is 0.5 to 1 m/s, and the walls' push gave 0.46 to 0.50 Pa of mean
-// normal stress over their area (1.24e-3 N s at n 16, dt 0.005 s). The bound is 1e-3 of the Couette stress as that
-// mean: over 460 times below what the end walls gave then, and 12 times above the largest measured since (7.8e-5 Pa at
-// n 32, dt 0.005 s).
+// pressure and in the geometry. Each wall is bounded on its own (ComputeDomainBoxPushByHalf), so equal faults on the
+// two cannot cancel. Before the fitted solid point read that given flow, a big cell's fit beside an end read the wall
+// at rest along x where the given profile is 0.5 to 1 m/s, and each wall's push gave 0.46 to 0.50 Pa of mean normal
+// stress over its area (6.21e-4 N s at n 16, dt 0.005 s, on each wall). The bound is 1e-3 of the Couette stress as that
+// mean: over 460 times below what the walls gave then, and 11 times above the largest measured since (8.9e-5 Pa, the
+// wall at x 0 at n 32, dt 0.005 s).
 TEST(AnalyticScenes, LinearShearSizeChange_EndWallsTakeNoPushAlongXAtRatio1) {
   constexpr double kHeight = 1.0;  // m, the liquid's depth between the base and the plate.
   int case_count = 0;
@@ -617,13 +652,22 @@ TEST(AnalyticScenes, LinearShearSizeChange_EndWallsTakeNoPushAlongXAtRatio1) {
         ComputeShearForceErrors(shear_case, 0, ViscositySettings{});
     ASSERT_TRUE(measurement.has_value());
     const double width_y = 4.0 / shear_case.n;
-    const double end_wall_area = 2.0 * width_y * kHeight;
-    const double mean_normal_stress =
-        std::abs(measurement->domain_box_push_x) / (shear_case.step_duration * end_wall_area);
+    const double end_wall_area = width_y * kHeight;  // m2, each wall.
     const double limit = 1e-3 * ComputeCouetteStress(shear_case.ratio);
-    std::cout << "  end walls' push along x " << measurement->domain_box_push_x << " N s, mean normal stress "
-              << mean_normal_stress << " Pa (limit " << limit << ")\n";
-    EXPECT_LT(mean_normal_stress, limit);
+    const double low_end_stress = std::abs(measurement->low_end_push_x) / (shear_case.step_duration * end_wall_area);
+    const double high_end_stress = std::abs(measurement->high_end_push_x) / (shear_case.step_duration * end_wall_area);
+    std::cout << "  end walls' push along x " << measurement->domain_box_push_x << " N s: wall at x 0 "
+              << measurement->low_end_push_x << " N s (mean normal stress " << low_end_stress << " Pa), far wall "
+              << measurement->high_end_push_x << " N s (" << high_end_stress << " Pa), limit " << limit << " Pa\n";
+    // The two halves are the whole push, to the rounding of sums whose terms cancel (2.2e-11 relative measured).
+    const double push_scale = std::abs(measurement->low_end_push_x) + std::abs(measurement->high_end_push_x);
+    EXPECT_NEAR(
+        measurement->low_end_push_x + measurement->high_end_push_x,
+        measurement->domain_box_push_x,
+        1e-9 * push_scale
+    );
+    EXPECT_LT(low_end_stress, limit);
+    EXPECT_LT(high_end_stress, limit);
     ++case_count;
   }
   EXPECT_EQ(case_count, 4);

@@ -21,6 +21,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -34,6 +35,7 @@
 #include "fluidity/grid/grid_values.h"
 #include "fluidity/grid/nearby_face_weights.h"
 #include "fluidity/grid/staggered_grid.h"
+#include "fluidity/grid/touching_cells.h"
 #include "fluidity/pressure/geometry_snapshot.h"
 #include "fluidity/pressure/geometry_types.h"
 #include "fluidity/pressure/pressure_error.h"
@@ -304,6 +306,108 @@ TEST(FindFittedSolidPoint, AtAPlaneTiltedBy30Degrees_LiesOnThePlaneAlongItsNorma
   EXPECT_GT(plane_point_count, 0);
   // The test's precondition: some covered centres lie off the plane, where the normal matters.
   EXPECT_GT(off_plane_centre_count, 0);
+}
+
+TEST(FindFittedSolidPoint, AtAGivenFaceOnEachAxis_TakesTheGivenNormalVelocityAlongThatAxis) {
+  // A closed box of 3 x 3 x 3 cells of 1/8 m full of liquid, the domain box (solid 0) of slip length 0. The cell in the
+  // middle of the low side of each axis touches that side only, so its solid point is the centre of its own face piece
+  // on the side, with the normal along the axis. Each of the three pieces is given a flow through it, as a face given
+  // at a profile on a closed side is: its solid_volume_rate is the area times 0.3, 0.5 and 0.7 m/s along +x, +y and +z.
+  // The solid point's velocity along the piece's axis is that flow; along the other two axes the box's, 0. A point off
+  // the piece's plane, or a normal off its axis, finds no piece.
+  const double cell_width = 0.125;
+  const HandSceneSettings settings = {
+      .cell_counts = {3, 3, 3},
+      .cell_width = cell_width,
+      .closed_sides = {.left = true, .right = true, .front = true, .back = true, .bottom = true, .top = true},
+      .domain_slip_length = 0.0,
+      .solids = {},
+  };
+  std::expected<std::unique_ptr<EdgeRuleSceneData>, pressure::PressureFailure> built = BuildHandEdgeRuleScene(settings);
+  ASSERT_TRUE(built.has_value());
+  const EdgeRuleScene scene = (*built)->Scene();
+  const grid::GridTables tables = scene.staggered_grid.tables(RunOn::kCpu);
+  std::vector<contact::Solid> solids;
+  std::vector<double> solid_slip_length;
+  for (const EdgeRuleSolid& solid : scene.solids) {
+    solids.push_back(solid.shape);
+    solid_slip_length.push_back(solid.slip_length);
+  }
+  const std::size_t cell_places = std::size_t{tables.block_count} * grid::kCellPlacesPerBlock;
+  const std::size_t face_places = std::size_t{tables.block_count} * grid::kFacePlacesPerBlock;
+  const std::vector<double> cell_viscosity(cell_places, 1.0);
+  pressure::GeometrySnapshotOnProcessor geometry = pressure::ToGeometrySnapshotOnProcessor(scene.geometry);
+  std::vector<pressure::FacePieceGeometry> face_pieces(geometry.face_pieces, geometry.face_pieces + face_places);
+  constexpr std::array<double, 3> kGivenVelocity = {0.3, 0.5, 0.7};  // m/s along +axis, by axis.
+  std::array<grid::CellPlaceIndex, 3> side_cells{};
+  std::array<grid::FacePlaceIndex, 3> side_faces{};
+  for (int axis_number = 0; axis_number < 3; ++axis_number) {
+    const Axis axis = static_cast<Axis>(axis_number);
+    Vec3 centre = {.x = 1.5 * cell_width, .y = 1.5 * cell_width, .z = 1.5 * cell_width};
+    centre = centre - (math::ComputeAlongAxis(centre, axis) - (0.5 * cell_width)) * math::UnitVector(axis);
+    side_cells[axis_number] = FindCellPlaceAt(tables, centre);
+    ASSERT_NE(side_cells[axis_number].value, grid::kNoIndex);
+    const grid::CellFacePieces pieces = grid::FindFacePieces(tables, side_cells[axis_number]);
+    side_faces[axis_number] = grid::FacePlaceIndex{grid::kNoIndex};
+    for (int piece_number = 0; piece_number < pieces.count; ++piece_number) {
+      const grid::FacePlaceIndex face = pieces.faces[piece_number];
+      const bool is_on_low_side = math::ComputeAlongAxis(grid::ComputeFacePosition(tables, face), axis) < 1e-12;
+      if (grid::ToAxis(face) == axis && is_on_low_side) {
+        side_faces[axis_number] = face;
+      }
+    }
+    ASSERT_NE(side_faces[axis_number].value, grid::kNoIndex);
+    pressure::FacePieceGeometry& piece = face_pieces[side_faces[axis_number].value];
+    const double blocked_area = grid::ComputeFaceArea(tables, side_faces[axis_number]) - piece.open_area;
+    ASSERT_GT(blocked_area, 0.0);
+    piece.solid_volume_rate = blocked_area * kGivenVelocity[axis_number];
+  }
+  geometry.face_pieces = face_pieces.data();
+  const EdgeShearInputs inputs = {
+      .tables = tables,
+      .geometry = geometry,
+      .cell_viscosity = cell_viscosity.data(),
+      .first_place = 0,
+      .end_place = static_cast<std::uint32_t>(cell_places),
+      .face_inertia = nullptr,
+      .solids = solids.data(),
+      .solid_slip_length = solid_slip_length.data(),
+      .solid_count = static_cast<int>(solids.size()),
+  };
+  for (int axis_number = 0; axis_number < 3; ++axis_number) {
+    SCOPED_TRACE("axis " + std::to_string(axis_number));
+    const Axis axis = static_cast<Axis>(axis_number);
+    const FittedSolidPoint point = FindFittedSolidPoint(inputs, side_cells[axis_number]);
+    ASSERT_TRUE(point.is_found);
+    EXPECT_EQ(point.solid_index, 0);
+    EXPECT_NEAR(math::ComputeAlongAxis(point.surface_point, axis), 0.0, 1e-12);
+    for (int other_number = 0; other_number < 3; ++other_number) {
+      const double expected = other_number == axis_number ? kGivenVelocity[axis_number] : 0.0;
+      EXPECT_NEAR(math::ComputeAlongAxis(point.velocity, static_cast<Axis>(other_number)), expected, 1e-15)
+          << "component " << other_number;
+    }
+    const GivenNormalVelocity given = FindGivenNormalVelocity(
+        inputs,
+        side_cells[axis_number],
+        point.surface_point,
+        math::UnitVector(axis),
+        cell_width
+    );
+    ASSERT_TRUE(given.is_found);
+    EXPECT_EQ(given.axis, axis);
+    EXPECT_NEAR(given.velocity, kGivenVelocity[axis_number], 1e-15);
+    const Vec3 off_plane = point.surface_point + (1e-6 * cell_width * math::UnitVector(axis));
+    EXPECT_FALSE(
+        FindGivenNormalVelocity(inputs, side_cells[axis_number], off_plane, math::UnitVector(axis), cell_width).is_found
+    );
+    const Axis next_axis = static_cast<Axis>((axis_number + 1) % 3);
+    const Vec3 tilted_normal =
+        (std::sqrt(0.5) * math::UnitVector(axis)) + (std::sqrt(0.5) * math::UnitVector(next_axis));
+    EXPECT_FALSE(
+        FindGivenNormalVelocity(inputs, side_cells[axis_number], point.surface_point, tilted_normal, cell_width)
+            .is_found
+    );
+  }
 }
 
 // Checks that the XZ fitted point of every big cell of the channel reads `expected_rate` for the velocity function.
