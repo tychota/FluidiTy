@@ -1,0 +1,27 @@
+docs/superpowers/specs/modules/06-viscosity-design.md
+  s_3c9d154010e85d::t_21f87377f51bb1 2115-2117
+  s_3c9d154010e85d::t_6a57ab06628fa8 2158-2163
+  s_3c9d154010e85d::t_603ad732b1089a 2059-2062,2068-2072
+  s_3c9d154010e85d::t_e281bb348d1c03 2058,2063-2064,2094
+  s_3c9d154010e85d::t_5c1f55b623a442 1854
+  s_3c9d154010e85d::t_aca003b20c7ea3 2065-2067
+  s_3c9d154010e85d::t_f50eb0415e34a3 2093,2095-2100
+docs/superpowers/sdd/resume-card-viscosity.md
+  s_3c9d154010e85d::t_20eaf5ddbc105b 261-270
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bc1e2fbe66ddc781aaf37c6a976be239d41d8c0d",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
