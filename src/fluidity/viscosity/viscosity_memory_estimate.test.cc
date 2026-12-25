@@ -372,7 +372,7 @@ TEST(BuildViscosityStackEstimate, OnCpu_CountsNothing) {
 }
 
 // The stack the GPU functions of every viscosity file may use. The frames are what ptxas sized for sm_86, sm_89 and
-// sm_120: the rate point file's largest is 7,776 bytes (WriteFailureOfKey on sm_120), and no function of the passes
+// sm_120: the rate point file's largest is 10,256 bytes (on sm_86 and sm_89), and no function of the passes
 // file keeps any local memory. The stack reserved for every resident thread is the largest of the constants, so no
 // launch of any viscosity GPU function needs the driver to grow it.
 struct MeasuredFileFrame {
@@ -383,7 +383,7 @@ struct MeasuredFileFrame {
 
 TEST(ViscosityStack, EntryIsAtLeastTheFrameOfEveryGpuFile) {
   const std::vector<MeasuredFileFrame> frames = {
-      {.file = "rate_points_gpu", .constant_bytes = kRatePointStackBytes, .measured_bytes = 7776},
+      {.file = "rate_points_gpu", .constant_bytes = kRatePointStackBytes, .measured_bytes = 10256},
       {.file = "viscosity_passes_gpu", .constant_bytes = kViscosityPassStackBytes, .measured_bytes = 0},
       // The push takes the tree sum of ComputeSolidPushValue: 512 bytes, as the record momentum's. The coordinator's
       // CUDA check measures the figure (viscous_push_gpu.h).

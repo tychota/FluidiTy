@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/grid/staggered_grid.h"
 #include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/rate_point_steps.h"
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/rate_points_gpu.h"
 #include "fluidity/viscosity/testing/gpu_rate_point_mirror.h"
@@ -36,6 +38,7 @@
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -239,11 +242,10 @@ std::unique_ptr<RatePointFixture> BuildCoupledTerms() {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(BuildRatePoints, OnGpu_MatchesCpu) {
   // The last two hold near faces and a free solid: the GPU build takes them with R and the records.
-  const char* const names[] =
-      {"channel", "liquid block", "springy layer", "coupled terms"};  // NOLINT(modernize-avoid-c-arrays)
+  constexpr std::array<const char*, 4> names = {"channel", "liquid block", "springy layer", "coupled terms"};
   int name_index = 0;
   for (const auto& build_fixture : {&BuildChannel, &BuildLiquidBlock, &BuildSpringyLayer, &BuildCoupledTerms}) {
-    const char* const name = names[name_index++];
+    const char* const name = names.at(name_index++);
     const std::unique_ptr<RatePointFixture> fixture = build_fixture();
     ASSERT_NE(fixture, nullptr) << name;
     ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value()) << name;
