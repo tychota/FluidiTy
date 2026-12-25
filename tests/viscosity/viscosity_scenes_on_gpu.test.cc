@@ -5,11 +5,13 @@
 //
 // 1. The scenes at the size of the CPU tests, each run on both processors: the two-viscosity shear channel, the
 //    settling cube and the settling sphere. Each step's solved velocity must be within 1e-9 m/s + 1e-7 x the largest
-//    speed of the CPU's, its pressure within 1e-6 Pa + 1e-6 x the largest pressure, and the free solids' motion and the
-//    viscous push on each solid (force and turning push) within the velocity bound, one value at a time; the counts of
-//    the first step are equal exactly, and the counts of every step are printed with the largest differences, since
-//    the two runs may part by the solve tolerance after the first step. The push is compared because the design-size
-//    sphere and cylinder tests below measure their targets from it.
+//    speed of the CPU's, its pressure within 1e-6 Pa + 1e-6 x the largest pressure, and the free solids' motion within
+//    the velocity bound, one value at a time; the counts of the first step are equal exactly, and the counts of every
+//    step are printed with the largest differences, since the two runs may part by the solve tolerance after the first
+//    step. The viscous push on each solid is compared too, the force and the turning push each against its own largest
+//    value, at the velocity's relative bound times kPushToleranceFactor (a push is more sensitive to the velocity). The
+//    sphere's drag target uses the force, so this backs it. None of the three scenes turns, so the turning push is
+//    compared where it is about zero: the cylinder's torque target has no CPU comparison.
 //
 // 2. The design sizes that the CPU tests do not reach, on the GPU alone, each against the bound of its design test:
 //    - CubeSettlingInSyrup_StokesLinearity and NearWallCorrectedStokes at cells of 2.5 mm in the box
@@ -85,6 +87,12 @@ using testing::RotatingCylinderSettings;
 using testing::SettlingSphereSettings;
 
 constexpr double kGravity = 9.81;  // m/s2, along -z.
+constexpr double kVelocityRelativeBound = 1e-7;  // Of the largest speed of the CPU's step.
+// A wall's push comes from a one-cell velocity difference (about mu A dt (v_wall - v_next) / w), so a velocity error
+// that the velocity bound admits is a larger share of it. In the shear channel (n 16, ratio 10) the upper liquid drops
+// about 1 / 11 m/s over 8 cells, 0.011 m/s per cell, against a largest speed of 1 m/s: about 90 times. The push bound
+// is the velocity's relative bound times 100, so a GPU and a CPU that agree to the velocity bound pass.
+constexpr double kPushToleranceFactor = 100.0;
 // The motion values of the one free solid of the design-size cube and sphere: V then Omega.
 constexpr auto kOneSolidMotionCount = static_cast<std::size_t>(kFreeSolidMotionValues);
 
@@ -147,13 +155,19 @@ double ComputeMeanOverSteps(const std::vector<double>& values, std::size_t first
 
 // ---- The scenes at the size of the CPU tests, on both processors ----
 
+// The viscous push on each solid as plain values, three for each solid: the force (N s) and the turning push (N m s).
+struct PushValues {
+  std::vector<double> force;
+  std::vector<double> turning_push;
+};
+
 // What one step solved, copied: the pressure, the velocity, the free solids' motion, the viscous push on each solid and
 // the counts.
 struct StepValues {
   std::vector<double> pressure;
   std::vector<double> velocity;
   std::vector<double> free_solid_motion;
-  std::vector<double> viscous_push;  // For each solid, the push (N s) then the turning push (N m s), three values each.
+  PushValues viscous_push;
   int outer_iteration_count = 0;
   int velocity_solve_count = 0;
   int velocity_iteration_count = 0;
@@ -165,16 +179,16 @@ std::vector<double> CopyValues(std::span<const double> values) {
   return copy;
 }
 
-// The push on each solid as plain values: the force, then the turning push, of each solid in turn.
-std::vector<double> CopyPushValues(std::span<const ViscousPushOnSolid> pushes) {
-  std::vector<double> values;
+// The push on each solid as plain values, each solid in turn.
+PushValues CopyPushValues(std::span<const ViscousPushOnSolid> pushes) {
+  PushValues values;
   for (const ViscousPushOnSolid& push : pushes) {
-    values.push_back(push.push.x);
-    values.push_back(push.push.y);
-    values.push_back(push.push.z);
-    values.push_back(push.turning_push.x);
-    values.push_back(push.turning_push.y);
-    values.push_back(push.turning_push.z);
+    values.force.push_back(push.push.x);
+    values.force.push_back(push.push.y);
+    values.force.push_back(push.push.z);
+    values.turning_push.push_back(push.turning_push.x);
+    values.turning_push.push_back(push.turning_push.y);
+    values.turning_push.push_back(push.turning_push.z);
   }
   return values;
 }
@@ -273,7 +287,7 @@ double CheckValuesWithinBound(
 }
 
 // Runs the scenes `build_fixture` makes twice, on the CPU and on the GPU, for `step_count` steps and compares every
-// step at the section 6 bounds.
+// step at the bounds of the file header.
 template <typename BuildFixture>
 void CheckSceneOnGpuMatchesCpu(const BuildFixture& build_fixture, int step_count, const std::string& name) {
   const std::unique_ptr<RatePointFixture> cpu_fixture = build_fixture();
@@ -296,8 +310,13 @@ void CheckSceneOnGpuMatchesCpu(const BuildFixture& build_fixture, int step_count
       EXPECT_EQ(gpu_step.velocity_solve_count, cpu_step.velocity_solve_count) << step_name;
       EXPECT_EQ(gpu_step.velocity_iteration_count, cpu_step.velocity_iteration_count) << step_name;
     }
-    const double velocity_difference =
-        CheckValuesWithinBound(cpu_step.velocity, gpu_step.velocity, step_name + " velocity", 1e-9, 1e-7);
+    const double velocity_difference = CheckValuesWithinBound(
+        cpu_step.velocity,
+        gpu_step.velocity,
+        step_name + " velocity",
+        1e-9,
+        kVelocityRelativeBound
+    );
     const double pressure_difference =
         CheckValuesWithinBound(cpu_step.pressure, gpu_step.pressure, step_name + " pressure", 1e-6, 1e-6);
     const double motion_difference = CheckValuesWithinBound(
@@ -305,16 +324,30 @@ void CheckSceneOnGpuMatchesCpu(const BuildFixture& build_fixture, int step_count
         gpu_step.free_solid_motion,
         step_name + " free solid motion",
         1e-9,
-        1e-7
+        kVelocityRelativeBound
     );
-    const double push_difference =
-        CheckValuesWithinBound(cpu_step.viscous_push, gpu_step.viscous_push, step_name + " viscous push", 1e-9, 1e-7);
+    constexpr double kPushRelativeBound = kPushToleranceFactor * kVelocityRelativeBound;
+    const double force_difference = CheckValuesWithinBound(
+        cpu_step.viscous_push.force,
+        gpu_step.viscous_push.force,
+        step_name + " viscous force",
+        1e-9,
+        kPushRelativeBound
+    );
+    const double turning_difference = CheckValuesWithinBound(
+        cpu_step.viscous_push.turning_push,
+        gpu_step.viscous_push.turning_push,
+        step_name + " viscous turning push",
+        1e-9,
+        kPushRelativeBound
+    );
     std::ostringstream line;
     line << step_name << ": outer " << cpu_step.outer_iteration_count << " (GPU " << gpu_step.outer_iteration_count
          << "), inner solves " << cpu_step.velocity_solve_count << " (GPU " << gpu_step.velocity_solve_count
          << "), inner iterations " << cpu_step.velocity_iteration_count << " (GPU " << gpu_step.velocity_iteration_count
          << "); largest GPU difference " << velocity_difference << " m/s, " << pressure_difference
-         << " Pa, free solids " << motion_difference << " m/s, viscous push " << push_difference << " (N s, N m s)";
+         << " Pa, free solids " << motion_difference << " m/s, viscous force " << force_difference
+         << " N s, turning push " << turning_difference << " N m s";
     WriteLineToNotes(line.str());
   }
 }

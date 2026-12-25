@@ -567,13 +567,15 @@ one of them and runs the whole scene list on the GPU and compares it with the CP
   default 256 iterations, and those after the solve is accepted are full-grid no-ops. Measure the launches and the
   seconds per outer iteration on the syrup sizing, and write them here; if the no-op launches dominate, the loop may
   queue iterations in batches.
-- The scenes on the GPU (`viscosity_scenes_on_gpu_functional_test`, 7 tests; compiled, not run). Each step
-  starts the held scene on the CPU, builds the equations on the GPU and calls `SolveViscosityAndPressure` there
+- The scenes on the GPU (`viscosity_scenes_on_gpu_functional_test`, 7 tests; compiled, not run). Each step starts the
+  held scene on the CPU, builds the equations on the GPU and calls `SolveViscosityAndPressure` there
   (`testing/gpu_scene_run.h`). Run it with a timeout of 4 hours (the CMake entry sets it); the design sizes below are
-  the long part. The tests at the size of the CPU tests run on both processors and compare each step (velocity and the viscous push on each
-  solid within 1e-9 + 1e-7 x largest, pressure within 1e-6 + 1e-6 x largest): `TwoViscosityShear_MatchesCpu` (n 16, size change, two
-  liquids of 1 and 10 Pa s, dt 0.005, 5 steps), `SettlingCube_MatchesCpu` (box 0.1 m, w 0.01, dt 0.02, 5 steps) and
-  `SettlingSphere_MatchesCpu` (box 0.08 m, w 0.005, dt 0.004, 5 steps). The tests at the design sizes, which the CPU
+  the long part. The tests at the size of the CPU tests run on both processors and compare each step (velocity within
+  1e-9 + 1e-7 x largest, the viscous push on each solid, force and turning push against their own largest values,
+  within 1e-9 + 1e-5 x largest, since a wall's push is about 90 times more sensitive to the velocity, pressure within
+  1e-6 + 1e-6 x largest): `TwoViscosityShear_MatchesCpu` (n 16, size change, two liquids of 1 and 10 Pa s, dt 0.005, 5
+  steps), `SettlingCube_MatchesCpu` (box 0.1 m, w 0.01, dt 0.02, 5 steps) and `SettlingSphere_MatchesCpu` (box 0.08 m,
+  w 0.005, dt 0.004, 5 steps). The tests at the design sizes, which the CPU
   tests do not reach, run on the GPU alone. Each step's equations' twin keeps room for exactly that step's free solids
   and pushes (384 for the design cube, 128 for the design sphere; the pressure tests' mirror keeps 64), and
   `gpu_run_room_functional_test` (label cpu) builds each scene's first equations on the CPU into buffers of the twin's
@@ -602,11 +604,12 @@ one of them and runs the whole scene list on the GPU and compares it with the CP
     of a step here names the error, magnitude and limit. Read from the notes: every run prints its steps, outer and
     inner iteration counts and GPU seconds; each step line of a comparison test gives the largest GPU difference from
     the CPU.
-- Repeat runs (`repeat_runs_on_gpu_functional_test`, 2 tests; compiled, not run): the two-viscosity shear
-  case (n 32, size change, two liquids of 1 and 10 Pa s, dt 0.005, 5 steps) run twice from fresh buffers gives the same
-  bytes for the rate point lists (with the solid coefficients R, the cell viscosity and the point rates), the velocity,
-  the pressure and the viscous push on each solid of every step (digests of both runs go in the digest file); and the list by face holds the same (face, rate point, coefficient) pairs as the list by rate point on the
-  shear scene and the springy layer.
+- Repeat runs (`repeat_runs_on_gpu_functional_test`, 2 tests; compiled, not run): the two-viscosity shear case (n 32,
+  size change, two liquids of 1 and 10 Pa s, dt 0.005, 5 steps) run twice from fresh buffers gives the same bytes for
+  the rate point lists (with the solid coefficients R, the cell viscosity and the point rates), the velocity, the
+  pressure and the viscous push on each solid of every step (digests of both runs go in the digest file); and the list
+  by face holds the same (face, rate point, coefficient) pairs as the list by rate point on the shear scene and the
+  springy layer.
 - Syrup sizing (`syrup_sizing_on_gpu_functional_test`, 2 tests; compiled, not run): the syrup column (10
   Pa s, 1400 kg/m3) at w 2.5 mm and 1.25 mm with dt 5 ms, 3 steps each, with room for 6 rate points per cell place and 5
   coefficients per rate point (the design's pour has 6 and 4.3, rounded up; the columns measured at most 5.03 and 2.93).
