@@ -9,6 +9,7 @@
 #include <memory>
 #include <vector>
 
+#include "fluidity/base/buffer.h"
 #include "fluidity/base/run_on.h"
 #include "fluidity/base/testing/base_support.h"
 #include "fluidity/viscosity/deformation_rate.h"
@@ -38,6 +39,8 @@ TEST(ToWord, PositiveAndNegativeZero_Differ) {
   EXPECT_EQ(ToWord(1.0), std::uint64_t{0x3FF0000000000000});
 }
 
+// NOLINTBEGIN(readability-function-cognitive-complexity): a test expands one branch for each EXPECT_ macro.
+
 // The rate points of a built scene fill the first part of buffers that have room for more: the read of the filled
 // count, as the GPU tests make it, holds the points the build wrote, and not the zeros of an unfilled vector.
 TEST(ReadValues, RatePointsOfABuiltScene_HoldTheCountOfTheBuild) {
@@ -60,6 +63,8 @@ TEST(ReadValues, RatePointsOfABuiltScene_HoldTheCountOfTheBuild) {
     EXPECT_GT(points[index].coefficient_count, 0) << index;
   }
 }
+
+// NOLINTEND(readability-function-cognitive-complexity)
 
 }  // namespace
 }  // namespace fluidity::viscosity::testing

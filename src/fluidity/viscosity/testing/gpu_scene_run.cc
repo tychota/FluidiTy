@@ -164,8 +164,9 @@ std::expected<ViscosityResult, ViscosityFailure> GpuSceneRun::SolveNextStep(cons
   if (!started.has_value()) {
     return std::unexpected(started.error());
   }
+  // A twin that does not build or copy is a fault of the harness, not of the scene's input: the printed error says so.
   if (!BuildEquationTwin()) {
-    return std::unexpected(ViscosityFailure{.error = ViscosityError::kBadInput});
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kOutOfMemory});
   }
   // The solve takes the face inertia and the free solids' motion from the equations, and the velocity before pressure
   // from the twin's array, which the equations view.
@@ -177,7 +178,7 @@ std::expected<ViscosityResult, ViscosityFailure> GpuSceneRun::SolveNextStep(cons
   inputs.rate_point_inputs.material_faces = fixture_.scene->material_faces;
   inputs.rate_point_inputs.free_solids = fixture_.scene->free_solids;
   if (!gpu_equations_.has_value()) {
-    return std::unexpected(ViscosityFailure{.error = ViscosityError::kBadInput});
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kInternalFault});
   }
   inputs.pressure_equations = &*gpu_equations_;
   inputs.pressure_buffers = equation_twin_->held.buffers.get();
@@ -192,7 +193,7 @@ std::expected<ViscosityResult, ViscosityFailure> GpuSceneRun::SolveNextStep(cons
   }
   held_solved_->arrays.step_try = gpu_arrays_.step_try;
   if (!ReadSolvedArrays()) {
-    return std::unexpected(ViscosityFailure{.error = ViscosityError::kBadInput});
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kInternalFault});
   }
   ++step_count_;
   return result;

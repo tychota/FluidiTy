@@ -567,11 +567,11 @@ one of them and runs the whole scene list on the GPU and compares it with the CP
   default 256 iterations, and those after the solve is accepted are full-grid no-ops. Measure the launches and the
   seconds per outer iteration on the syrup sizing, and write them here; if the no-op launches dominate, the loop may
   queue iterations in batches.
-- The scenes on the GPU (`viscosity_scenes_on_gpu_functional_test`, 7 tests; pending the CUDA check, not run). Each step
+- The scenes on the GPU (`viscosity_scenes_on_gpu_functional_test`, 7 tests; compiled, not run). Each step
   starts the held scene on the CPU, builds the equations on the GPU and calls `SolveViscosityAndPressure` there
   (`testing/gpu_scene_run.h`). Run it with a timeout of 4 hours (the CMake entry sets it); the design sizes below are
-  the long part. The tests at the size of the CPU tests run on both processors and compare each step (velocity within
-  1e-9 + 1e-7 x largest, pressure within 1e-6 + 1e-6 x largest): `TwoViscosityShear_MatchesCpu` (n 16, size change, two
+  the long part. The tests at the size of the CPU tests run on both processors and compare each step (velocity and the viscous push on each
+  solid within 1e-9 + 1e-7 x largest, pressure within 1e-6 + 1e-6 x largest): `TwoViscosityShear_MatchesCpu` (n 16, size change, two
   liquids of 1 and 10 Pa s, dt 0.005, 5 steps), `SettlingCube_MatchesCpu` (box 0.1 m, w 0.01, dt 0.02, 5 steps) and
   `SettlingSphere_MatchesCpu` (box 0.08 m, w 0.005, dt 0.004, 5 steps). The tests at the design sizes, which the CPU
   tests do not reach, run on the GPU alone. Each step's equations' twin keeps room for exactly that step's free solids
@@ -602,12 +602,12 @@ one of them and runs the whole scene list on the GPU and compares it with the CP
     of a step here names the error, magnitude and limit. Read from the notes: every run prints its steps, outer and
     inner iteration counts and GPU seconds; each step line of a comparison test gives the largest GPU difference from
     the CPU.
-- Repeat runs (`repeat_runs_on_gpu_functional_test`, 2 tests; pending the CUDA check, not run): the two-viscosity shear
+- Repeat runs (`repeat_runs_on_gpu_functional_test`, 2 tests; compiled, not run): the two-viscosity shear
   case (n 32, size change, two liquids of 1 and 10 Pa s, dt 0.005, 5 steps) run twice from fresh buffers gives the same
-  bytes for the rate point lists, the velocity and the pressure of every step (digests of both runs go in the digest
-  file); and the list by face holds the same (face, rate point, coefficient) pairs as the list by rate point on the
+  bytes for the rate point lists (with the solid coefficients R, the cell viscosity and the point rates), the velocity,
+  the pressure and the viscous push on each solid of every step (digests of both runs go in the digest file); and the list by face holds the same (face, rate point, coefficient) pairs as the list by rate point on the
   shear scene and the springy layer.
-- Syrup sizing (`syrup_sizing_on_gpu_functional_test`, 2 tests; pending the CUDA check, not run): the syrup column (10
+- Syrup sizing (`syrup_sizing_on_gpu_functional_test`, 2 tests; compiled, not run): the syrup column (10
   Pa s, 1400 kg/m3) at w 2.5 mm and 1.25 mm with dt 5 ms, 3 steps each, with room for 6 rate points per cell place and 5
   coefficients per rate point (the design's pour has 6 and 4.3, rounded up; the columns measured at most 5.03 and 2.93).
   It prints, in the notes, the bytes of the viscosity buffers per cell place against the design's 2,180 B/cell before
@@ -619,7 +619,11 @@ one of them and runs the whole scene list on the GPU and compares it with the CP
   limit and the outer direction are to be decided on numbers from the pour, or on these with that caveat. The inner
   bound 12 sqrt(1 + 24 N) is 141 at 2.5 mm (the design rounds it to 140) and 281 at 1.25 mm, above the limit of 256, so
   a failure at 1.25 mm with `kVelocitySolveDidNotConverge` is the expected sign that the step needs shortening or the
-  limit raising; the test then fails after writing the counts.
+  limit raising; the test then fails after writing the counts. So `At1p25mmWith5ms_PrintsSizing` is expected to fail by
+  design: read its failure as the planned result and its printed counts and bytes as the finding, not as a regression.
+  A solve that reaches the limit does not return, so the printed counts are the only reading of how near a solve came.
+  The host bytes printed beside the GPU bytes are a lower bound: the CPU scene's own viscosity buffers and the CPU
+  reserve of the GPU mirror (the whole estimate again), without the scene's other arrays or the twin's inputs.
 - Exact counts: the step-by-step comparisons and the single-call comparisons require the first step's outer and inner
   iteration counts to equal the CPU's. With `--fmad=false` the passes are the CPU's bits and the counts should agree; a
   count that differs by one at a stop rule while every value is within its bound is not a value fault: note it.

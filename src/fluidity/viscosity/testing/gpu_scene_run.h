@@ -13,7 +13,9 @@
 //   start of a step changes what the equations read (the velocity before pressure and the flow of the free solids'
 //   motion); the rate points' mirror keeps the geometry of its build. A step changes the geometry only in the flow
 //   through the pieces a free cube or sphere closes (ApplyFreeSolidFlows), which the rate points do not read: a free
-//   solid enters them through its R, and its fitted solid point does not read the given flow.
+//   solid enters them through its R, and its fitted solid point does not read the given flow. One exception, of about
+//   1e-9 relative effect: a piece whose blocked area is in (0, kSolidPlaneTolerance x area] takes the flow
+//   ApplyFreeSolidFlows writes into its rate from solids, and the mirror keeps the flow of its build.
 //   Example: `GpuSceneRun::Build(*fixture, {})` then `run->SolveNextStep(settings)` for each step.
 //
 // Words:
@@ -73,8 +75,10 @@ class GpuSceneRun {
   // pressure(), velocity_after_pressure() and free_solid_motion() hold the step's values; the step's viscous push is in
   // the result, a span over buffers() that the next step overwrites.
   //
-  // Fails: the failure of the step's start or of the solve, as RunViscousSceneSteps gives it; kBadInput when a GPU copy
-  //   of the equations' inputs fails (with a gtest failure recorded). A step that fails after its start has changed the
+  // Fails: the failure of the step's start or of the solve, as RunViscousSceneSteps gives it; kOutOfMemory when the
+  //   equations' twin does not build or its inputs do not copy to the GPU, and kInternalFault when the solved values
+  //   do not read back (each with a gtest failure recorded, so the harness's faults differ from a scene's kBadInput).
+  //   A step that fails after its start has changed the
   //   fixture's scene (gravity added, the carries applied) and step_count() does not advance, so a second call would
   //   add them again: build a new run from a new fixture instead.
   std::expected<ViscosityResult, ViscosityFailure> SolveNextStep(const ViscositySettings& settings);

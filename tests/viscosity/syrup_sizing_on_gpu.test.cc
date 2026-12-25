@@ -1,11 +1,13 @@
 // Needs a CUDA GPU: label gpu. Built in the CUDA container, run only on the owner's machine with a GPU.
 //
-// The syrup sizing of design 06 section 6, measured on the GPU: a column of syrup (10 Pa s, 1400 kg/m3,
+// The syrup sizing, measured on the GPU: a column of syrup (10 Pa s, 1400 kg/m3,
 // 0.1 x 0.1 x 0.2 m, liquid to z 0.145 m, the domain box closed on its sides and bottom) under gravity, in cells of 2.5
 // mm and of 1.25 mm, stepped three times with a step of 5 ms from rest. Each size prints, for the owner's reading:
 //   - the cells and faces of the scene and the bytes of the viscosity buffers (the exact figure of
 //     ComputeViscosityBufferBytes) in all and for each cell place, against the design's estimate of about 2,180 bytes
-//     for each cell, before the first step;
+//     for each cell, before the first step, and beside them the bytes the same scene takes in host memory: the CPU
+//     scene's own viscosity buffers and the CPU reserve of the GPU mirror, which is the whole estimate again (the
+//     scene's other arrays and the twin's inputs are not counted, so the host total is a lower bound);
 //   - for each step the outer iterations, the inner solves and the inner iterations, the inner iterations for each
 //     solve against the bound 12 sqrt(1 + 24 N) with N = nu dt / w^2 (nu = 10 / 1400 m2/s: 141 at 2.5 mm, which the
 //     design rounds to 140, and 281 at 1.25 mm, above the limit of 256), the seconds of the solve and the seconds for
@@ -13,7 +15,10 @@
 //   - the rate points and coefficients the last step built, after the steps, whether or not a step failed;
 // and writes the same lines to the notes file. A step that does not converge fails the test with its error, after the
 // counts are written; the decision on the inner limit of 256 and on the outer direction is taken on these numbers, so
-// a run that needs more is a finding to send back, not a number to hide.
+// a run that needs more is a finding to send back, not a number to hide. A solve that reaches the limit does not
+// return: it fails with kVelocitySolveDidNotConverge, so the test checks the failure, and the printed counts are the
+// only reading of how near a solve came. At 1.25 mm the bound is 281, above the limit, so At1p25mmWith5ms_PrintsSizing
+// is expected to fail with that error: it is a planned failure that gives the numbers, not a regression.
 //
 // The scene is not the design's pour. The design's syrup scene is a stream of 2 cm poured into a box of 0.4 x 0.4 x 0.3
 // m and settling for 10 s, which needs the particles and the steps of a whole run; no builder of that scene exists in
@@ -25,8 +30,8 @@
 // cells (6) and 13 million coefficients (4.3 for each rate point, rounded up), and columns of cells of 12.5 mm, 6.25 mm
 // and 5 mm measured at most 5.03 and 2.93. That is not the module's maximum of 15 and 8, which takes about 7 kB for
 // each cell place and would not fit a scene of a million cells. A scene that needs more fails with kBuffersTooSmall at
-// once. At 1.25 mm the scene has 80 x 80 x 160 cells; the CPU copy of the scene takes host memory too, which this test
-// does not measure.
+// once. At 1.25 mm the scene has 80 x 80 x 160 cells; the CPU copy of the scene takes host memory too, of which
+// the test prints the viscosity buffers (the header line above).
 
 #include <gtest/gtest.h>
 
@@ -59,7 +64,7 @@ using testing::RatePointFixture;
 
 constexpr double kSizingStepDuration = 0.005;  // s.
 constexpr int kSizingStepCount = 3;
-constexpr double kDesignBytesPerCell = 2180.0;  // Design 06 section 6.
+constexpr double kDesignBytesPerCell = 2180.0;  // The design's estimate for each cell.
 // The room of the rate point buffers: the design pour's 6 rate points for each cell and its 4.3 coefficients for each
 // rate point rounded up, above the 5.03 and 2.93 that the syrup column measured.
 constexpr testing::RatePointRoom kSyrupRoom = {.rate_points_per_cell = 6, .coefficients_per_rate_point = 5};
@@ -70,7 +75,7 @@ void WriteLineToNotes(const std::string& line) {
   WriteResultNote(line);
 }
 
-// The bound of design 06 section 6 on the inner iterations of one solve: 12 sqrt(1 + 24 N), N = nu dt / w^2.
+// The bound on the inner iterations of one solve: 12 sqrt(1 + 24 N), N = nu dt / w^2.
 double ComputeInnerIterationBound(const testing::SyrupColumnSettings& settings) {
   const double kinematic_viscosity = settings.viscosity / settings.density;
   const double step_ratio = kinematic_viscosity * settings.dt / (settings.cell_width * settings.cell_width);
@@ -101,6 +106,9 @@ void CheckSyrupSizing(double cell_width, const std::string& name) {
   const std::size_t cell_place_count = block_count * grid::kCellPlacesPerBlock;
   const std::size_t face_place_count = block_count * grid::kFacePlacesPerBlock;
   const auto buffer_bytes = static_cast<double>(ComputeViscosityBufferBytes(run->buffers().settings()));
+  // Host memory: the CPU scene's own buffers, and the mirror's CPU reserve of the whole estimate of the GPU buffers.
+  const auto scene_buffer_bytes = static_cast<double>(ComputeViscosityBufferBytes(fixture->buffers().settings()));
+  const double host_bytes = scene_buffer_bytes + buffer_bytes;
   const double inner_bound = ComputeInnerIterationBound(settings);
   std::ostringstream header;
   header << name << ": " << cell_place_count << " cell places in " << block_count << " blocks, " << face_place_count
@@ -108,7 +116,9 @@ void CheckSyrupSizing(double cell_width, const std::string& name) {
          << ViscositySettings{}.velocity_solve.max_iterations << "), viscosity buffers " << buffer_bytes
          << " bytes in all, " << buffer_bytes / static_cast<double>(cell_place_count)
          << " bytes for each cell place (design: about " << kDesignBytesPerCell
-         << " with the module's own room of rate points)";
+         << " with the module's own room of rate points); host memory at least " << host_bytes << " bytes ("
+         << scene_buffer_bytes << " for the CPU scene's viscosity buffers and " << buffer_bytes
+         << " reserved by the GPU mirror)";
   WriteLineToNotes(header.str());
   EXPECT_GT(buffer_bytes, 0.0);
   const ViscositySettings viscosity_settings;
@@ -137,8 +147,6 @@ void CheckSyrupSizing(double cell_width, const std::string& name) {
          << " m/s";
     WriteLineToNotes(line.str());
     EXPECT_LT(outer_count, viscosity_settings.max_pressure_iterations) << name << " step " << step;
-    EXPECT_LE(iterations_per_solve, static_cast<double>(viscosity_settings.velocity_solve.max_iterations))
-        << name << " step " << step;
   }
   // The rate points of the last step's build: the joint solve builds them before its loop, so a step that failed in
   // the loop (kVelocitySolveDidNotConverge) leaves its counts; 0 when the build itself failed.
