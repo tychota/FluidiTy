@@ -258,3 +258,13 @@ two-cell channels). 37, 44 superseded by W1. 38 +infinity slip gives no solid po
   96c96aab "The other eleven", joint m10's other banned words in final-review-joint.md) and widen the hook;
   (5) full gate && push; read CI once (Windows C4127); (6) final message with every ledger "Ruling:" line and the
   owner items. Rulings to 151.
+- 2026-12-25 (session 3, handover 19): MODULE PUSHED. The owner freed disk (59 GiB) and colima was restarted.
+  CUDA checks 28-33: 4 GPU-test tidy errors and one naming error fixed by agents; kRatePointStackBytes 7776 ->
+  10256 (the frame was 10,192-10,512 since CUDA check 24, from PointSolid in the per-point structs; the old pin
+  was below the measured frame) and kViscosityPassStackBytes 0 -> 512. Task 41's Opus device review: C1 (whole-
+  buffer ReadBuffer with a shorter span, so four GPU tests could not pass), I1-I3, 10 minors; 2 fix rounds, 3
+  minors parked; Task 41 and Task 35 complete. Ruling 124 done: 14 messages reworded by one rebase, trees
+  unchanged, notes copied; all commit ids from Task 0 on changed (old -> new map: $W/reword-map.txt; backup
+  branch backup/rebuild-before-reword). Ids in this card before this line are the OLD ids. Full gate exit 0,
+  pushed c4f976ff..7a97a8bc; CI run 51791208199 read once. Section 12 updated (stacks, GPU status, 2 owner items:
+  stack reduction + a ptxas-against-pin gate step; the GPU push bound). NEXT: the final message only.

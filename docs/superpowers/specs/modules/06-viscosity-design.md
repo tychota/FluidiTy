@@ -1851,7 +1851,7 @@ decided by A24 and option C):
 
 ## 12. As built (2026-12-24)
 
-Code commit "Tighten the viscosity tests and pin the solid tie rules" (d89b1af8, branch `rebuild`, 176 commits from
+Code commit "Pin the passes stack at the measured 512 bytes" (7a97a8bc, branch `rebuild`, pushed, 185 commits from
 c4f976ff), folder `src/fluidity/viscosity/`, tests in `tests/viscosity/`. The ledger is
 `.superpowers/sdd/2026-12-21-rebuild-06-viscosity/progress.md` of the code checkout (local, not in git); "ledger
 Ruling N" below is its numbering, not section 11's. Ledger Rulings 1 to 22 (the pre-flight, the Fable cross-check and
@@ -2055,16 +2055,21 @@ iterations).
   193 outer, 8.4 and 5.4 s; the size-change channel known open 72, 154, 996.
 - The cylinder at w 0.025, 0.0125 and 0.01: 178 / 366 / 4,912 (0.058 s), 350 / 710 / 51,096 (1.8 s), 560 / 1,130 /
   120,955 (9.1 s); at w 0.005 the first step fails `kVelocitySolveDidNotConverge` in 0.221 s.
-- Stack (`ptxas`, bytes per thread): `kRatePointStackBytes` 7,776 (sm_120 `WriteFailureOfKey`; sm_86 and sm_89
-  `CountPointsOfRange` 7,736; CUDA check 8), `kViscosityPassStackBytes` 0, `kVelocitySolveStackBytes` 800 (measured at
-  51fda0c1), `kJointSolveStackBytes` 512 (measured at 16fc178d, no spills), `kViscousPushStackBytes` 512 (a first
-  value, the frame of `math::TreeSumOf`, never measured). `kViscosityStackBytes` is their largest, 7,776.
-- Not measured yet on the GPU: every figure above is CPU. The CUDA check of Tasks 35 to 43 is pending (the container's
-  disk was full; ledger Rulings 123, 125, 133, 148), so `kRatePointStackBytes` 7,776 and `kJointSolveStackBytes` 512
-  (after the stretch `R` and the sealed share), `kVelocitySolveStackBytes` 800 and `kViscousPushStackBytes` 512 are to
-  be re-measured; the launch count (about 5,898 launches an inner solve at 256 iterations), the seconds per outer
-  iteration, the buffer bytes per cell against 2,180 and the inner count at the syrup's 1.25 mm cells (bound 281 above
-  the limit 256) are the owner's run's.
+- Stack (`ptxas` for sm_86, sm_89 and sm_120, bytes per thread, CUDA check 28 at 3a6ead3d; no device source changed
+  after it): `kRatePointStackBytes` 10,256 (`CountPointsOfRange` on sm_86 and sm_89, with 196 bytes of spill stores;
+  8,912 on sm_120), `kViscosityPassStackBytes` 512 (`ApplyRecordMomentumOfRecords`), `kVelocitySolveStackBytes` 800,
+  `kJointSolveStackBytes` 512, `kViscousPushStackBytes` 512, all without spills but the rate points.
+  `kViscosityStackBytes` is their largest, 10,256. The rate point figure had been 7,776 at CUDA check 8; it reached
+  10,192 to 10,512 from CUDA check 24 (74817faf), when the 56-byte solid record `PointSolid` and the material points
+  went into every per-cell point struct, while the pin stayed at 7,776 until 67a4777e (ledger, CUDA checks 28 to 32).
+  Before that repin the stack the program sets, the largest constant, was 7,776, below the 10,256 the rate point build
+  needs, so that build could not have run on a GPU. The passes pin read 0 against a measured 512 until the next pin
+  fix; that drift had no effect, since 512 is below the largest constant. At 10,256 bytes the rate
+  point build is the largest stack in the program, 2.4 times the next module's: the driver reserves it for every
+  resident thread, about 2.0 GB on an RTX 4090 (owner item below).
+- Measured on the CPU only: the launch count (about 5,898 launches an inner solve at 256 iterations), the seconds per
+  outer iteration, the buffer bytes per cell against 2,180 and the inner count at the syrup's 1.25 mm cells (bound 281
+  above the limit 256, so `syrup_sizing_on_gpu`'s 1.25 mm test fails by design) are the owner's run's.
 
 **Known open** (`docs/known-open-physics.md`; each `DISABLED_..._KnownOpen` test runs as a `WILL_FAIL` ctest entry).
 - `AnalyticScenes, ..._SticksToSolids_SizeChangeChannelKeepsTheLinearProfile_KnownOpen`: 1.35e-3 m/s against 1e-10;
@@ -2085,11 +2090,14 @@ iterations).
 - The pinned unsupported layout of ledger Task 27 N4: a material surface on a size change from the fine side fails
   `kTooFewNearbyFaces` (`rate_points.h`, its test).
 
-**GPU: compiled, not run.** No viscosity device code has run on a GPU, and the GPU code changed since 51fda0c1 (the
-coupled joint solve, the GPU rate point build with records and `R`, the GPU push, the shared-header changes of
-ledger Rulings 129, 130, 140 and 144, the GPU test programs of Task 41 and the final fix 659c302c) has not passed
-nvcc: the last passing CUDA check is check 26 at e2a8a9ed; check 27 passed `ptxas` on three architectures at 51fda0c1
-and stopped at the container build. Commit subjects that touch GPU code end with "GPU: compiled, not run". The record
+**GPU: compiled, not run.** No viscosity device code has run on a GPU. The full gate with the CUDA build and the GPU
+clang-tidy passes at ce9910be (CUDA check 32, after checks 28 to 31 found four include and naming errors in the GPU
+tests and the two stale stack pins above). The Opus device review of the GPU tests (ledger, Task 41) found that the
+repeat-run and rate point GPU tests read their buffers with the whole-buffer `ReadBuffer` and a shorter span, so they
+could not pass on any GPU and compared zeros; fix rounds 1 and 2 read by slice, hash every output of the repeat runs
+(the solid terms, cell viscosity, point rate and push on solids), compare the push on solids in the scene tests at
+`kPushToleranceFactor` 100 times the velocity's relative bound (derived on the n 16 shear channel only; owner item
+below), and name the GPU run's faults. Commit subjects that touch GPU code end with "GPU: compiled, not run". The record
 in `docs/gpu-runs.md` lists nine programs for the owner's run: `rate_points_on_gpu` (7 tests), `viscous_push_on_gpu`
 (6), `velocity_solve_on_gpu` (5), `solve_viscosity_and_pressure_on_gpu` (10), `viscosity_passes_on_gpu` (8),
 `viscosity_stack_on_gpu` (3), `viscosity_scenes_on_gpu` (7: three scenes step by step against the CPU, the
@@ -2104,9 +2112,9 @@ Ruling 150).
 **Open owner questions.**
 - Ledger Ruling 121: accept pressure's per-piece one-entry state allocations and reads inside the outer loop on the
   GPU, or have pressure's forms take a held state so the loop reads one record only.
-- Ledger Ruling 124: a banned word (the stem "refus") in two commit messages (04e814b8, 8b895ed3), with c40ccfec's
-  "Lift", 96c96aab's "The other eleven" and 3b1b5a28's missing GPU line: approve one local rewrite of those messages
-  before the push, and widening the message hook.
+- Ledger Ruling 124: the messages were rewritten locally before the push (14 commits: the stem "refus", two false
+  "Lift" subjects, the missing GPU line, "The other eleven", and "row", "gap" and "kernel" in nine bodies), every tree
+  unchanged and every note kept. Open: widening the message hook, which let all of them through.
 - Ledger Ruling 127: the free surface's normal stress is off by `2 mu a f_above`. Weight the stretch points of an air
   cell by 0 (reverses decision 35), or give every cell with liquid a pressure weighted by its fill (design 05).
 - Ledger Ruling 129: confirm the A60 amendment (stretch points store the `R` of fixed and driven solids found by
@@ -2147,6 +2155,12 @@ Ruling 150).
 - Ledger Ruling 150 and `docs/gpu-runs.md`: the GPU forms of the section 7 tests listed as not written; and the inner
   limit (256) and outer direction (decision 36) to be decided on the pour's numbers or on the column's with that
   caveat.
+- The rate point stack (ledger, Task 41 device review): 10,256 bytes per thread, about 2.0 GB of stack reserve on an
+  RTX 4090. A count-only path for the count pass and moving the solid record out of the per-point structs should bring
+  it back under 7,776. And a gate step that parses the `ptxas` frames of each `*_gpu.cu` and compares them with its
+  `k<Op>StackBytes`, since two pins drifted unnoticed from CUDA check 24 to 28.
+- The GPU push bound (ledger, Task 41 fix round 2): `kPushToleranceFactor` 100 against about 88 derived on the n 16
+  shear channel; the cube and the sphere may need a looser bound after step 1 on the first hardware run.
 - The owner notes of the ledger: the wall rules are new method beyond `main` (owner W1, ledger Ruling 42); AGENTS.md
   names clang-format 19.1 while the repository pins 23.1.5 and the gate runs it; Task 0 m3, the 90-minute CUDA job
   timeout to watch on the first CI run.
