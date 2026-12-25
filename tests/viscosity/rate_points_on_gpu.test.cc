@@ -242,10 +242,10 @@ std::unique_ptr<RatePointFixture> BuildCoupledTerms() {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
 TEST(BuildRatePoints, OnGpu_MatchesCpu) {
   // The last two hold near faces and a free solid: the GPU build takes them with R and the records.
-  constexpr std::array<const char*, 4> names = {"channel", "liquid block", "springy layer", "coupled terms"};
+  constexpr std::array<const char*, 4> kNames = {"channel", "liquid block", "springy layer", "coupled terms"};
   int name_index = 0;
   for (const auto& build_fixture : {&BuildChannel, &BuildLiquidBlock, &BuildSpringyLayer, &BuildCoupledTerms}) {
-    const char* const name = names.at(name_index++);
+    const char* const name = kNames.at(name_index++);
     const std::unique_ptr<RatePointFixture> fixture = build_fixture();
     ASSERT_NE(fixture, nullptr) << name;
     ASSERT_TRUE(BuildRatePoints(fixture->inputs(), fixture->buffers()).has_value()) << name;
