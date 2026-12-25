@@ -35,6 +35,7 @@
 #include "fluidity/viscosity/rate_points_gpu.h"
 #include "fluidity/viscosity/testing/gpu_rate_point_mirror.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
+#include "fluidity/viscosity/testing/read_values.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
@@ -45,6 +46,7 @@ namespace {
 
 using testing::GpuRatePointMirror;
 using testing::RatePointFixture;
+using testing::ReadValues;
 
 // The arrays one build left, read to the CPU.
 struct Written {
@@ -63,26 +65,20 @@ struct Written {
   std::vector<std::int32_t> free_solid_entries;
 };
 
-template <typename Value>
-std::vector<Value> ReadValues(const Buffer<Value>& buffer, std::size_t count) {
-  std::vector<Value> on_cpu(count);
-  if (count > 0) {
-    EXPECT_TRUE(ReadBuffer<Value>(buffer, std::span<Value>(on_cpu)).has_value());
-  }
-  return on_cpu;
-}
-
 // Reads the arrays of `buffers` (on either processor) that a successful build wrote.
 Written ReadWritten(const ViscosityBuffers& buffers, const grid::StaggeredGrid& staggered_grid) {
   const ViscosityArrays& arrays = buffers.arrays();
   const auto point_count = static_cast<std::size_t>(buffers.rate_point_count());
   const auto coefficient_count = static_cast<std::size_t>(buffers.rate_coefficient_count());
+  const auto near_face_count = static_cast<std::size_t>(buffers.material_face_count());
   const std::size_t block_count = staggered_grid.counts().cell_blocks;
   Written written;
   written.points = ReadValues(arrays.points, point_count);
   written.coefficients = ReadValues(arrays.coefficients, coefficient_count);
   written.point_uses = ReadValues(arrays.point_uses, coefficient_count);
-  written.first_use_of_face = ReadValues(arrays.first_use_of_face, (block_count * grid::kFacePlacesPerBlock) + 1);
+  // The face places, then one unknown for each near face, then the end.
+  written.first_use_of_face =
+      ReadValues(arrays.first_use_of_face, (block_count * grid::kFacePlacesPerBlock) + near_face_count + 1);
   written.first_point_of_block = ReadValues(arrays.first_point_of_block, block_count + 1);
   written.cell_viscosity = ReadValues(arrays.cell_viscosity.buffer(), block_count * grid::kCellPlacesPerBlock);
   written.solid_index_of_point = ReadValues(arrays.solid_index_of_point, point_count);

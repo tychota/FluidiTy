@@ -210,6 +210,13 @@ fluidity_add_test(
 )
 
 fluidity_add_test(
+  viscosity_read_values_test
+  SOURCES testing/read_values.test.cc
+  LABEL cpu
+  LINKS fluidity_viscosity_test_support
+)
+
+fluidity_add_test(
   viscosity_scenes_test
   SOURCES testing/viscosity_scenes.test.cc
   LABEL cpu

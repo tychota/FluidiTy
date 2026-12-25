@@ -1,15 +1,17 @@
 // Needs a CUDA GPU: label gpu. Built in the CUDA container, run only on the owner's machine with a GPU.
 //
-// The repeat run of design 06 section 7 (GPU): two runs of the two-viscosity shear case give the same bytes, and the
-// list of the rate points by face lists the same pairs as the list by rate point.
+// The repeat run on the GPU: two runs of the two-viscosity shear case give the same bytes, and the list of the rate
+// points by face lists the same pairs as the list by rate point.
 //
 // The shear case is the channel of the CPU tests across a size change (n 32, ratio 10: two liquids of 1 and 10 Pa s,
 // the plate at 1 m/s, steps of 0.005 s) stepped five times on the GPU. Each run builds its scene, its copies to the GPU
 // and its buffers again, so the second run shares nothing with the first but the code. After each step the run keeps
-// the words of the pressure and of the velocity; after the last it reads the rate points of the buffers: every field of
-// every rate point (the kind, the axes, the cell, the place of its first coefficient, the count, the weight and the
-// rate from solids by bits), the coefficients by rate point, the uses by face and the first use of each face. The two
-// runs must give the same words in every array and the same iteration counts. The words of the first run go to
+// the words of the pressure, of the velocity and of the viscous push on each solid (the force and the turning push);
+// after the last it reads the rate points of the buffers: every field of every rate point (the kind, the axes, the
+// cell, the place of its first coefficient, the count, the weight and the rate from solids by bits), the coefficients
+// by rate point, the uses by face, the first use of each face, the solid each point touches with its stored
+// coefficients R, the viscosity of each cell place and the rate of each point. The two runs must give the same words
+// in every array and the same iteration counts. The words of the first run go to
 // WriteResultDigest, so the two runs of the owner's script (digests-first.txt and digests-second.txt) must agree as
 // well.
 //
@@ -23,7 +25,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -33,16 +34,19 @@
 #include <string>
 #include <vector>
 
-#include "fluidity/base/buffer.h"
 #include "fluidity/base/testing/base_support.h"
+#include "fluidity/base/vec3.h"
 #include "fluidity/grid/grid_ids.h"
 #include "fluidity/viscosity/deformation_rate.h"
+#include "fluidity/viscosity/rate_point_steps.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
 #include "fluidity/viscosity/testing/gpu_scene_run.h"
 #include "fluidity/viscosity/testing/rate_point_fixture.h"
+#include "fluidity/viscosity/testing/read_values.h"
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -51,26 +55,21 @@ namespace {
 
 using testing::GpuSceneRun;
 using testing::RatePointFixture;
+using testing::ReadValues;
+using testing::ToWord;
 
 constexpr int kRepeatStepCount = 5;
-
-template <typename Value>
-std::vector<Value> ReadValues(const Buffer<Value>& buffer, std::size_t count) {
-  std::vector<Value> on_cpu(count);
-  if (count > 0) {
-    EXPECT_TRUE(ReadBuffer<Value>(buffer, std::span<Value>(on_cpu)).has_value());
-  }
-  return on_cpu;
-}
-
-std::uint64_t ToWord(double value) {
-  return std::bit_cast<std::uint64_t>(value);
-}
 
 void CopyWordsToEnd(std::span<const double> values, std::vector<std::uint64_t>& words) {
   for (const double value : values) {
     words.push_back(ToWord(value));
   }
+}
+
+void CopyWordsToEnd(const Vec3& vector, std::vector<std::uint64_t>& words) {
+  words.push_back(ToWord(vector.x));
+  words.push_back(ToWord(vector.y));
+  words.push_back(ToWord(vector.z));
 }
 
 // The rate points and the lists of the last call, read from the GPU buffers.
@@ -79,11 +78,17 @@ struct RatePointLists {
   std::vector<FaceCoefficient> coefficients;
   std::vector<RatePointUse> point_uses;
   std::vector<std::uint32_t> first_use_of_face;
+  std::vector<std::int32_t> solid_index_of_point;
+  std::vector<double> solid_point_coefficients;  // R, kSolidCoefficientCount for each point.
+  std::vector<double> cell_viscosity;
+  std::vector<double> point_rate;
   std::size_t face_place_count = 0;
 };
 
-RatePointLists ReadRatePointLists(const ViscosityBuffers& buffers, std::size_t face_place_count) {
+RatePointLists ReadRatePointLists(const ViscosityBuffers& buffers, std::size_t block_count) {
   const ViscosityArrays& arrays = buffers.arrays();
+  const std::size_t face_place_count = block_count * grid::kFacePlacesPerBlock;
+  const std::size_t cell_place_count = block_count * grid::kCellPlacesPerBlock;
   const auto point_count = static_cast<std::size_t>(buffers.rate_point_count());
   const auto coefficient_count = static_cast<std::size_t>(buffers.rate_coefficient_count());
   const auto near_face_count = static_cast<std::size_t>(buffers.material_face_count());
@@ -93,6 +98,10 @@ RatePointLists ReadRatePointLists(const ViscosityBuffers& buffers, std::size_t f
   lists.coefficients = ReadValues(arrays.coefficients, coefficient_count);
   lists.point_uses = ReadValues(arrays.point_uses, coefficient_count);
   lists.first_use_of_face = ReadValues(arrays.first_use_of_face, face_place_count + near_face_count + 1);
+  lists.solid_index_of_point = ReadValues(arrays.solid_index_of_point, point_count);
+  lists.solid_point_coefficients = ReadValues(arrays.solid_point_coefficients, point_count * kSolidCoefficientCount);
+  lists.cell_viscosity = ReadValues(arrays.cell_viscosity.buffer(), cell_place_count);
+  lists.point_rate = ReadValues(arrays.point_rate, point_count);
   return lists;
 }
 
@@ -120,13 +129,20 @@ std::vector<std::uint64_t> ToWords(const RatePointLists& lists) {
   for (const std::uint32_t first_use : lists.first_use_of_face) {
     words.push_back(first_use);
   }
+  for (const std::int32_t solid_index : lists.solid_index_of_point) {
+    words.push_back(static_cast<std::uint64_t>(solid_index));
+  }
+  CopyWordsToEnd(lists.solid_point_coefficients, words);
+  CopyWordsToEnd(lists.cell_viscosity, words);
+  CopyWordsToEnd(lists.point_rate, words);
   return words;
 }
 
 // One scene, stepped on the GPU: its steps' counts and the words of everything it wrote.
 struct RepeatRun {
   bool is_ok = false;
-  std::vector<std::uint64_t> field_words;  // The pressure and the velocity after each step.
+  // The pressure, the velocity and the viscous push on each solid after each step.
+  std::vector<std::uint64_t> field_words;
   std::vector<std::uint64_t> rate_point_words;  // The rate points and the lists after the last step.
   std::vector<int> iteration_counts;  // Outer, inner solves and inner iterations of each step, in turn.
 };
@@ -176,10 +192,13 @@ RepeatRun BuildTwoViscosityShearRun() {
     run.iteration_counts.push_back(result->velocity_iteration_count);
     CopyWordsToEnd(gpu_run->pressure(), run.field_words);
     CopyWordsToEnd(gpu_run->velocity_after_pressure(), run.field_words);
+    for (const ViscousPushOnSolid& push_on_solid : result->viscous_push_on_solids) {
+      CopyWordsToEnd(push_on_solid.push, run.field_words);
+      CopyWordsToEnd(push_on_solid.turning_push, run.field_words);
+    }
   }
-  const std::size_t face_place_count =
-      std::size_t{fixture->staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
-  run.rate_point_words = ToWords(ReadRatePointLists(gpu_run->buffers(), face_place_count));
+  const std::size_t block_count = fixture->staggered_grid().counts().cell_blocks;
+  run.rate_point_words = ToWords(ReadRatePointLists(gpu_run->buffers(), block_count));
   run.is_ok = true;
   return run;
 }
@@ -196,7 +215,7 @@ TEST(RepeatRunOnGpu, TwoViscosityShear_SameBytesInEveryOutput) {
   EXPECT_EQ(first.rate_point_words.size(), second.rate_point_words.size());
   EXPECT_TRUE(first.rate_point_words == second.rate_point_words) << "the rate points or their lists differ";
   EXPECT_EQ(first.field_words.size(), second.field_words.size());
-  EXPECT_TRUE(first.field_words == second.field_words) << "the pressure or the velocity differ";
+  EXPECT_TRUE(first.field_words == second.field_words) << "the pressure, the velocity or the push on a solid differ";
   std::cout << "two-viscosity shear, " << kRepeatStepCount << " steps: " << first.rate_point_words.size()
             << " rate point words and " << first.field_words.size() << " field words equal in both runs\n";
   WriteResultDigest(
@@ -204,7 +223,7 @@ TEST(RepeatRunOnGpu, TwoViscosityShear_SameBytesInEveryOutput) {
       std::span<const std::uint64_t>(first.rate_point_words)
   );
   WriteResultDigest(
-      "Viscosity repeat run, two-viscosity shear, pressure and velocity",
+      "Viscosity repeat run, two-viscosity shear, pressure, velocity and push on solids",
       std::span<const std::uint64_t>(first.field_words)
   );
 }
@@ -220,6 +239,11 @@ std::vector<UsePair> ToPairsByRatePoint(const RatePointLists& lists) {
     const DeformationRatePoint& point = lists.points[point_index];
     for (std::int32_t entry = 0; entry < point.coefficient_count; ++entry) {
       const auto index = static_cast<std::size_t>(point.first_coefficient) + static_cast<std::size_t>(entry);
+      if (index >= lists.coefficients.size()) {
+        ADD_FAILURE() << "rate point " << point_index << " names coefficient " << index << " of "
+                      << lists.coefficients.size() << ": the list by rate point overruns";
+        return pairs;
+      }
       const FaceCoefficient& coefficient = lists.coefficients[index];
       const std::uint32_t named_place = coefficient.face_piece_index.value;
       // A near face's unknown, kFirstMaterialUnknown + m, is the place face_place_count + m of the list by face.
@@ -245,7 +269,12 @@ PairsByFace ToPairsByFace(const RatePointLists& lists) {
   for (std::size_t destination = 0; destination < destination_count; ++destination) {
     const std::uint32_t first_use = lists.first_use_of_face[destination];
     const std::uint32_t end_use = lists.first_use_of_face[destination + 1];
-    for (std::uint32_t use = first_use; use < end_use && use < lists.point_uses.size(); ++use) {
+    if (first_use > end_use || end_use > lists.point_uses.size()) {
+      ADD_FAILURE() << "face " << destination << " lists uses " << first_use << " to " << end_use << " of "
+                    << lists.point_uses.size() << ": the list by face overruns";
+      return by_face;
+    }
+    for (std::uint32_t use = first_use; use < end_use; ++use) {
       const RatePointUse& point_use = lists.point_uses[use];
       by_face.pairs.push_back({destination, point_use.point_index, ToWord(point_use.coefficient)});
       if (use > first_use && lists.point_uses[use - 1].point_index > point_use.point_index) {
@@ -264,9 +293,9 @@ void CheckListByFaceMatchesListByRatePoint(RatePointFixture& fixture, const std:
   const ViscositySettings settings;
   const std::expected<ViscosityResult, ViscosityFailure> result = gpu_run->SolveNextStep(settings);
   ASSERT_TRUE(result.has_value()) << name << ": error " << static_cast<int>(result.error().error);
-  const std::size_t face_place_count =
-      std::size_t{fixture.staggered_grid().counts().cell_blocks} * grid::kFacePlacesPerBlock;
-  const RatePointLists lists = ReadRatePointLists(gpu_run->buffers(), face_place_count);
+  const std::size_t block_count = fixture.staggered_grid().counts().cell_blocks;
+  const std::size_t face_place_count = block_count * grid::kFacePlacesPerBlock;
+  const RatePointLists lists = ReadRatePointLists(gpu_run->buffers(), block_count);
   ASSERT_FALSE(lists.points.empty()) << name;
   ASSERT_EQ(lists.first_use_of_face.size(), face_place_count + fixture.scene->material_faces.size() + 1) << name;
   EXPECT_EQ(lists.first_use_of_face.front(), 0U) << name;
@@ -281,8 +310,10 @@ void CheckListByFaceMatchesListByRatePoint(RatePointFixture& fixture, const std:
 }
 
 TEST(RepeatRunOnGpu, ListByFace_ListsTheSamePairsAsTheListByRatePoint) {
-  const std::unique_ptr<RatePointFixture> shear = testing::BuildRatePointFixture(BuildTwoViscosityShearSettings());
+  const testing::ShearChannelSettings shear_settings = BuildTwoViscosityShearSettings();
+  const std::unique_ptr<RatePointFixture> shear = testing::BuildRatePointFixture(shear_settings);
   ASSERT_NE(shear, nullptr);
+  ASSERT_TRUE(testing::ApplyTwoLiquids(*shear, shear_settings.ratio));
   CheckListByFaceMatchesListByRatePoint(*shear, "two-viscosity shear");
   const std::unique_ptr<RatePointFixture> layer =
       testing::BuildRatePointFixture(testing::SpringyLayerSettings{.viscosity = 1.0});
