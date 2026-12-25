@@ -560,7 +560,7 @@ TEST(ViscosityPasses, FaceArrayOnTheOtherProcessorThanTheBuffers_IsRunOnCallFail
   );
 }
 
-// kViscosityPassStackBytes is the measured frame of the pass functions (0 bytes on sm_86, sm_89 and sm_120); this
+// kViscosityPassStackBytes is the measured frame of the pass functions (512 bytes on sm_86, sm_89 and sm_120); this
 // compares the constant with the compiler's own figure: the functions keep at most the constant.
 TEST(ReadViscosityPassStackOnGpu, StackOfThePasses_IsWithinTheConstant) {
   std::uint64_t largest_bytes = 0;

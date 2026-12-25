@@ -384,7 +384,7 @@ struct MeasuredFileFrame {
 TEST(ViscosityStack, EntryIsAtLeastTheFrameOfEveryGpuFile) {
   const std::vector<MeasuredFileFrame> frames = {
       {.file = "rate_points_gpu", .constant_bytes = kRatePointStackBytes, .measured_bytes = 10256},
-      {.file = "viscosity_passes_gpu", .constant_bytes = kViscosityPassStackBytes, .measured_bytes = 0},
+      {.file = "viscosity_passes_gpu", .constant_bytes = kViscosityPassStackBytes, .measured_bytes = 512},
       // The push takes the tree sum of ComputeSolidPushValue: 512 bytes, as the record momentum's. The coordinator's
       // CUDA check measures the figure (viscous_push_gpu.h).
       {.file = "viscous_push_gpu", .constant_bytes = kViscousPushStackBytes, .measured_bytes = 512},

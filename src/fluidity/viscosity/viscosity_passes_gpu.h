@@ -18,9 +18,10 @@
 //
 // Stack: ptxas (-Xptxas=-v, release build, the build log of the CUDA container) gives each GPU function of
 //   viscosity/viscosity_passes_gpu.cu a stack frame for each thread. kViscosityPassStackBytes is the largest. Measured
-//   on the preset's three architectures (sm_86, sm_89, sm_120): every function keeps 0 bytes. That is
-//   below the driver's default stack of 1,024 bytes, and viscosity/viscosity_stack_gpu.h takes the largest of the
-//   constants of the module's GPU files for the stack it reserves once at setup.
+//   on the preset's three architectures (sm_86, sm_89, sm_120): ApplyRecordMomentumOfRecords, the tree sum of the
+//   record momentum, keeps 512 bytes and no spill; every other function keeps 0 bytes. That is below the driver's
+//   default stack of 1,024 bytes, and viscosity/viscosity_stack_gpu.h takes the largest of the constants of the
+//   module's GPU files for the stack it reserves once at setup.
 //
 // Owns:    kViscosityPassStackBytes, ReadViscosityPassStackOnGpu, ApplyPointRatesOnGpu, ApplyFaceMomentumOnGpu,
 //          ApplySolidPartialsOnGpu, ApplyRecordMomentumOnGpu, ApplyPowerPartialsOnGpu, WritePassFailureOnGpu
@@ -41,9 +42,10 @@
 namespace fluidity::viscosity {
 
 // The local bytes per thread that the stack paragraph of this file's header states, and that the GPU test pins: the
-// largest local memory any GPU function of the passes keeps. Bytes. Measured: ptxas (-Xptxas=-v) gave 0 for every
-// function of viscosity_passes_gpu.cu on sm_86, sm_89 and sm_120, so the largest function keeps 0 bytes.
-inline constexpr std::uint64_t kViscosityPassStackBytes = 0;
+// largest local memory any GPU function of the passes keeps. Bytes. Measured: ptxas (-Xptxas=-v) gave 512 for
+// ApplyRecordMomentumOfRecords (the tree sum of the record momentum) and 0 for every other function of
+// viscosity_passes_gpu.cu, on sm_86, sm_89 and sm_120.
+inline constexpr std::uint64_t kViscosityPassStackBytes = 512;
 
 // Raises *largest_bytes to the most local memory per thread that any GPU function of the passes keeps, as the compiler
 // sized it (cudaFuncGetAttributes, localSizeBytes).
