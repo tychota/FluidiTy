@@ -22,8 +22,10 @@
 #include "fluidity/grid/testing/grid_support.h"
 #include "fluidity/pressure/pressure_equations.h"
 #include "fluidity/pressure/pressure_error.h"
+#include "fluidity/pressure/pressure_error_message.h"
 #include "fluidity/pressure/pressure_solve.h"
 #include "fluidity/pressure/testing/gpu_equation_mirror.h"
+#include "fluidity/viscosity/pressure_failure_mapping.h"
 #include "fluidity/viscosity/rate_points.h"
 #include "fluidity/viscosity/solve_viscosity_and_pressure.h"
 #include "fluidity/viscosity/testing/gpu_rate_point_mirror.h"
@@ -69,7 +71,8 @@ std::unique_ptr<GpuSceneRun> GpuSceneRun::Build(RatePointFixture& fixture, RateP
   return run;
 }
 
-bool GpuSceneRun::BuildEquationTwin() {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): each GoogleTest check expands to a branch.
+std::expected<void, ViscosityFailure> GpuSceneRun::BuildEquationTwin() {
   // The arrays and the equations of the step before are pieces of the old twin: they go first, then the twin.
   gpu_velocity_.reset();
   gpu_pressure_.reset();
@@ -86,7 +89,8 @@ bool GpuSceneRun::BuildEquationTwin() {
   std::expected<grid::TestGrid, grid::GridFailure> twin_grid = grid::BuildTestGrid(grid_inputs, grid_settings);
   EXPECT_TRUE(twin_grid.has_value());
   if (!twin_grid.has_value()) {
-    return false;
+    // The CPU grid built, so a grid the GPU cannot rebuild from the same inputs is a fault of the harness.
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kInternalFault});
   }
   const pressure::EquationInputs cpu_inputs = BuildStepEquationInputs(*fixture_.scene);
   equation_twin_ = pressure::BuildGpuEquationMirror(
@@ -97,13 +101,16 @@ bool GpuSceneRun::BuildEquationTwin() {
   );
   EXPECT_NE(equation_twin_, nullptr);
   if (equation_twin_ == nullptr) {
-    return false;
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kOutOfMemory});
   }
   std::expected<pressure::PressureEquations, pressure::PressureFailure> equations =
       pressure::BuildPressureEquations(equation_twin_->inputs, *equation_twin_->held.buffers);
-  EXPECT_TRUE(equations.has_value());
+  EXPECT_TRUE(equations.has_value()) << "the equations of the twin: pressure error "
+                                     << (equations.has_value() ? 0 : static_cast<int>(equations.error().error)) << " "
+                                     << (equations.has_value() ? "" : ToName(equations.error().error));
   if (!equations.has_value()) {
-    return false;
+    // The mapping keeps the error: kBadInput for an input the equations reject, kOutOfMemory for a lack of memory.
+    return std::unexpected(ToViscosityFailure(equations.error()));
   }
   gpu_equations_ = *equations;
   const std::vector<double> cell_zeros(cell_place_count_, 0.0);
@@ -112,12 +119,12 @@ bool GpuSceneRun::BuildEquationTwin() {
   gpu_velocity_ = pressure::BuildGpuFaceValues<double>(*equation_twin_, face_zeros);
   EXPECT_TRUE(gpu_pressure_.has_value() && gpu_velocity_.has_value());
   if (!gpu_pressure_.has_value() || !gpu_velocity_.has_value()) {
-    return false;
+    return std::unexpected(ViscosityFailure{.error = ViscosityError::kOutOfMemory});
   }
   gpu_arrays_ = held_solved_->arrays;
   gpu_arrays_.pressure = &*gpu_pressure_;
   gpu_arrays_.velocity_after_pressure = &*gpu_velocity_;
-  return true;
+  return {};
 }
 
 bool GpuSceneRun::ReadSolvedArrays() {
@@ -164,9 +171,8 @@ std::expected<ViscosityResult, ViscosityFailure> GpuSceneRun::SolveNextStep(cons
   if (!started.has_value()) {
     return std::unexpected(started.error());
   }
-  // A twin that does not build or copy is a fault of the harness, not of the scene's input: the printed error says so.
-  if (!BuildEquationTwin()) {
-    return std::unexpected(ViscosityFailure{.error = ViscosityError::kOutOfMemory});
+  if (const std::expected<void, ViscosityFailure> twin = BuildEquationTwin(); !twin.has_value()) {
+    return std::unexpected(twin.error());
   }
   // The solve takes the face inertia and the free solids' motion from the equations, and the velocity before pressure
   // from the twin's array, which the equations view.

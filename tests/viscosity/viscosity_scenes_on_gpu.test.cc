@@ -89,7 +89,7 @@ using testing::SettlingSphereSettings;
 constexpr double kGravity = 9.81;  // m/s2, along -z.
 constexpr double kVelocityRelativeBound = 1e-7;  // Of the largest speed of the CPU's step.
 // A wall's push comes from a one-cell velocity difference (about mu A dt (v_wall - v_next) / w), so a velocity error
-// that the velocity bound admits is a larger share of it. In the shear channel (n 16, ratio 10) the upper liquid drops
+// that the velocity bound allows is a larger share of it. In the shear channel (n 16, ratio 10) the upper liquid drops
 // about 1 / 11 m/s over 8 cells, 0.011 m/s per cell, against a largest speed of 1 m/s: about 90 times. The push bound
 // is the velocity's relative bound times 100, so a GPU and a CPU that agree to the velocity bound pass.
 constexpr double kPushToleranceFactor = 100.0;

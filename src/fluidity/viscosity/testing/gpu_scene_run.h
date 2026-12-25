@@ -75,12 +75,13 @@ class GpuSceneRun {
   // pressure(), velocity_after_pressure() and free_solid_motion() hold the step's values; the step's viscous push is in
   // the result, a span over buffers() that the next step overwrites.
   //
-  // Fails: the failure of the step's start or of the solve, as RunViscousSceneSteps gives it; kOutOfMemory when the
-  //   equations' twin does not build or its inputs do not copy to the GPU, and kInternalFault when the solved values
-  //   do not read back (each with a gtest failure recorded, so the harness's faults differ from a scene's kBadInput).
-  //   A step that fails after its start has changed the
-  //   fixture's scene (gravity added, the carries applied) and step_count() does not advance, so a second call would
-  //   add them again: build a new run from a new fixture instead.
+  // Fails: the failure of the step's start or of the solve, as RunViscousSceneSteps gives it; from the equations' twin
+  //   (BuildEquationTwin) kOutOfMemory when it does not allocate or copy, kInternalFault when its grid does not build,
+  //   and the mapped failure of BuildPressureEquations (kBadInput for an input it rejects); kInternalFault when the
+  //   solved values do not read back. Each comes with a gtest failure recorded, so a fault of the harness differs from
+  //   a scene's kBadInput. A step that fails after its start has changed the fixture's scene (gravity added, the
+  //   carries applied) and step_count() does not advance, so a second call would add them again: build a new run from
+  //   a new fixture instead.
   std::expected<ViscosityResult, ViscosityFailure> SolveNextStep(const ViscositySettings& settings);
 
   // How many steps have succeeded.
@@ -120,9 +121,11 @@ class GpuSceneRun {
   explicit GpuSceneRun(RatePointFixture& fixture) : fixture_(fixture) {
   }
 
-  // Builds the twin of the equations of the held scene on the GPU, and the arrays one solve writes there. False, with a
-  // gtest failure recorded, when a copy fails.
-  bool BuildEquationTwin();
+  // Builds the twin of the equations of the held scene on the GPU, and the arrays one solve writes there. Fails, with a
+  // gtest failure recorded: kOutOfMemory when the twin or its arrays do not allocate or copy; kInternalFault when the
+  // twin's grid does not build; the mapped failure of BuildPressureEquations otherwise (kBadInput for an input it
+  // rejects, whose pressure error the gtest failure prints).
+  std::expected<void, ViscosityFailure> BuildEquationTwin();
 
   // Reads the pressure and the velocity the solve wrote on the GPU into the CPU arrays of `held_solved_`.
   bool ReadSolvedArrays();
