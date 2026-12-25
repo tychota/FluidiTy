@@ -1,15 +1,15 @@
 // Needs a CUDA GPU: label gpu. Built in the CUDA container, run only on the owner's machine with a GPU.
 //
-// The viscosity scenes of design 06 section 7, run for many steps on the GPU (testing/gpu_scene_run.h: each step starts
-// the held scene on the CPU, builds the equations on the GPU and calls SolveViscosityAndPressure there). Two kinds of
-// test:
+// The viscosity scenes, run for many steps on the GPU (testing/gpu_scene_run.h: each step starts the held scene on the
+// CPU, builds the equations on the GPU and calls SolveViscosityAndPressure there). Two kinds of test:
 //
 // 1. The scenes at the size of the CPU tests, each run on both processors: the two-viscosity shear channel, the
 //    settling cube and the settling sphere. Each step's solved velocity must be within 1e-9 m/s + 1e-7 x the largest
-//    speed of the CPU's, its pressure within 1e-6 Pa + 1e-6 x the largest pressure, and the free solids' motion within
-//    the velocity bound, one value at a time (design 06 section 6); the counts of the first step are equal exactly, and
-//    the counts of every step are printed with the largest differences, since the two runs may part by the solve
-//    tolerance after the first step.
+//    speed of the CPU's, its pressure within 1e-6 Pa + 1e-6 x the largest pressure, and the free solids' motion and the
+//    viscous push on each solid (force and turning push) within the velocity bound, one value at a time; the counts of
+//    the first step are equal exactly, and the counts of every step are printed with the largest differences, since
+//    the two runs may part by the solve tolerance after the first step. The push is compared because the design-size
+//    sphere and cylinder tests below measure their targets from it.
 //
 // 2. The design sizes that the CPU tests do not reach, on the GPU alone, each against the bound of its design test:
 //    - CubeSettlingInSyrup_StokesLinearity and NearWallCorrectedStokes at cells of 2.5 mm in the box
@@ -36,7 +36,7 @@
 // just off the lattice, their coefficients reach 825 / w, and the inner solve does not finish in 256 iterations. These
 // two tests keep the design's bounds, so the GPU run shows whether the design size and the GPU's iteration counts
 // change the CPU's finding; a failure of either is the CPU's known-open finding, not a fault of the GPU, unless the
-// GPU's numbers part from the CPU's at the size of the first kind of test.
+// GPU's numbers (the push on the solids among them) part from the CPU's at the size of the first kind of test.
 
 #include <gtest/gtest.h>
 
@@ -71,6 +71,7 @@
 #include "fluidity/viscosity/testing/viscosity_scenes.h"
 #include "fluidity/viscosity/viscosity_buffers.h"
 #include "fluidity/viscosity/viscosity_error.h"
+#include "fluidity/viscosity/viscous_solid_types.h"
 
 namespace fluidity::viscosity {
 namespace {
@@ -146,11 +147,13 @@ double ComputeMeanOverSteps(const std::vector<double>& values, std::size_t first
 
 // ---- The scenes at the size of the CPU tests, on both processors ----
 
-// What one step solved, copied: the pressure, the velocity, the free solids' motion and the counts.
+// What one step solved, copied: the pressure, the velocity, the free solids' motion, the viscous push on each solid and
+// the counts.
 struct StepValues {
   std::vector<double> pressure;
   std::vector<double> velocity;
   std::vector<double> free_solid_motion;
+  std::vector<double> viscous_push;  // For each solid, the push (N s) then the turning push (N m s), three values each.
   int outer_iteration_count = 0;
   int velocity_solve_count = 0;
   int velocity_iteration_count = 0;
@@ -160,6 +163,20 @@ std::vector<double> CopyValues(std::span<const double> values) {
   std::vector<double> copy(values.size());
   std::ranges::copy(values, copy.begin());
   return copy;
+}
+
+// The push on each solid as plain values: the force, then the turning push, of each solid in turn.
+std::vector<double> CopyPushValues(std::span<const ViscousPushOnSolid> pushes) {
+  std::vector<double> values;
+  for (const ViscousPushOnSolid& push : pushes) {
+    values.push_back(push.push.x);
+    values.push_back(push.push.y);
+    values.push_back(push.push.z);
+    values.push_back(push.turning_push.x);
+    values.push_back(push.turning_push.y);
+    values.push_back(push.turning_push.z);
+  }
+  return values;
 }
 
 // Runs `step_count` steps of `fixture`'s scene on the CPU, as the CPU tests do.
@@ -182,6 +199,13 @@ std::optional<std::vector<StepValues>> SolveStepsOnCpu(RatePointFixture& fixture
         values.velocity =
             CopyValues(std::span<const double>(solved->arrays.velocity_after_pressure->data(), face_place_count));
         values.free_solid_motion = CopyValues(solved->extra.free_solid_motion);
+        // The results of the steps all view the buffers' push array, which the next step overwrites: read it now.
+        values.viscous_push = CopyPushValues(
+            std::span<const ViscousPushOnSolid>(
+                fixture.buffers().arrays().push_on_solids_cpu.data(),
+                fixture.scene->solids.size()
+            )
+        );
         steps.push_back(std::move(values));
       });
   EXPECT_TRUE(results.has_value()) << (results.has_value() ? "" : ToFailureMessage(results.error()));
@@ -216,6 +240,7 @@ std::optional<std::vector<StepValues>> SolveStepsOnGpu(RatePointFixture& fixture
     values.pressure = CopyValues(run->pressure());
     values.velocity = CopyValues(run->velocity_after_pressure());
     values.free_solid_motion = CopyValues(run->free_solid_motion());
+    values.viscous_push = CopyPushValues(result->viscous_push_on_solids);
     values.outer_iteration_count = result->pressure_iteration_count;
     values.velocity_solve_count = result->velocity_solve_count;
     values.velocity_iteration_count = result->velocity_iteration_count;
@@ -264,6 +289,8 @@ void CheckSceneOnGpuMatchesCpu(const BuildFixture& build_fixture, int step_count
     const StepValues& cpu_step = (*cpu)[step];
     const StepValues& gpu_step = (*gpu)[step];
     const std::string step_name = name + " step " + std::to_string(step + 1);
+    // The first step's counts must be equal, on purpose: the GPU runs the CPU's steps with the same order of sums, so a
+    // count that differs by one, with every value within its bound, is reported here to be read and noted, not hidden.
     if (step == 0) {
       EXPECT_EQ(gpu_step.outer_iteration_count, cpu_step.outer_iteration_count) << step_name;
       EXPECT_EQ(gpu_step.velocity_solve_count, cpu_step.velocity_solve_count) << step_name;
@@ -280,12 +307,14 @@ void CheckSceneOnGpuMatchesCpu(const BuildFixture& build_fixture, int step_count
         1e-9,
         1e-7
     );
+    const double push_difference =
+        CheckValuesWithinBound(cpu_step.viscous_push, gpu_step.viscous_push, step_name + " viscous push", 1e-9, 1e-7);
     std::ostringstream line;
     line << step_name << ": outer " << cpu_step.outer_iteration_count << " (GPU " << gpu_step.outer_iteration_count
          << "), inner solves " << cpu_step.velocity_solve_count << " (GPU " << gpu_step.velocity_solve_count
          << "), inner iterations " << cpu_step.velocity_iteration_count << " (GPU " << gpu_step.velocity_iteration_count
          << "); largest GPU difference " << velocity_difference << " m/s, " << pressure_difference
-         << " Pa, free solids " << motion_difference << " m/s";
+         << " Pa, free solids " << motion_difference << " m/s, viscous push " << push_difference << " (N s, N m s)";
     WriteLineToNotes(line.str());
   }
 }
