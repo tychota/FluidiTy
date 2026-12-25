@@ -1,0 +1,22 @@
+tests/viscosity/viscosity_scenes_on_gpu.test.cc
+  s_3c9d154010e85d::t_b550656a9dd1e4 12
+  s_3c9d154010e85d::t_fa1b0e6fd0b64c 8-11,13-14,90-95,158-163,170,182-184,186-191,290,313-319,327-342,349-350
+docs/gpu-runs.md
+  s_3c9d154010e85d::t_c0b0c79c54b03a 570-571,573-578,607-612
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "64f777cc09793bde95b914d811bd8f3bcc6c850f",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
