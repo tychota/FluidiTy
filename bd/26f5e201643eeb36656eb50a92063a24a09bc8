@@ -1,0 +1,27 @@
+docs/gpu-runs.md
+  s_3c9d154010e85d::t_4ce9e8f593eea3 570,573-574,605,607-608,610,622-626
+src/fluidity/viscosity/testing/gpu_scene_run.cc
+  s_3c9d154010e85d::t_134fa90516fed3 167,169,181,196
+src/fluidity/viscosity/testing/gpu_scene_run.h
+  s_3c9d154010e85d::t_a924fe4632f32b 16-18,78-81
+src/fluidity/viscosity/testing/read_values.test.cc
+  s_3c9d154010e85d::t_bc2cd93afc95b0 12,42-43,67-68
+tests/viscosity/syrup_sizing_on_gpu.test.cc
+  s_3c9d154010e85d::t_97742348917fb8 3,8-10,18-21,33-34,67,78,109-111,119-121
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bd26f5e201643eeb36656eb50a92063a24a09bc8",
+  "prompts": {},
+  "sessions": {
+    "s_3c9d154010e85d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9bc14e01-a28d-4236-b3e3-e257883244d7",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Tycho Tatitscheff <tychot@bam.tech>"
+    }
+  }
+}
